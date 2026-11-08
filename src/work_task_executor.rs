@@ -11835,7 +11835,7 @@ fn source_product_changes_match_head(
     Ok(true)
 }
 
-fn ensure_no_non_fluent_worktree_changes(workspace_path: &Path) -> Result<()> {
+fn non_fluent_worktree_changes(workspace_path: &Path) -> Result<Vec<u8>> {
     let output = git_status_output(
         workspace_path,
         &[
@@ -11852,14 +11852,27 @@ fn ensure_no_non_fluent_worktree_changes(workspace_path: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    if output.stdout.is_empty() {
-        Ok(())
-    } else {
-        bail!(
-            "Review Task changed non-Fluent source files; source checkout must remain read-only:\n{}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-    }
+    Ok(output.stdout)
+}
+
+pub fn ensure_review_working_tree_ready(workspace_path: &Path) -> Result<()> {
+    let changes = non_fluent_worktree_changes(workspace_path)?;
+    anyhow::ensure!(
+        changes.is_empty(),
+        "review codebase --from-working-tree requires a clean working tree. Commit or stash these changes, or omit --from-working-tree to review the committed tree:\n{}",
+        String::from_utf8_lossy(&changes)
+    );
+    Ok(())
+}
+
+fn ensure_no_non_fluent_worktree_changes(workspace_path: &Path) -> Result<()> {
+    let changes = non_fluent_worktree_changes(workspace_path)?;
+    anyhow::ensure!(
+        changes.is_empty(),
+        "Review Task changed non-Fluent source files; source checkout must remain read-only:\n{}",
+        String::from_utf8_lossy(&changes)
+    );
+    Ok(())
 }
 
 fn ensure_head_matches_review_context(workspace_path: &Path, expected_head: &str) -> Result<()> {
