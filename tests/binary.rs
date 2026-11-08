@@ -30154,6 +30154,54 @@ fn work_review_requires_completed_write_output() {
 }
 
 #[test]
+fn review_only_attempt_uses_the_project_coder_mapping() {
+    let tmp = TempDir::new().unwrap();
+    let main_dir = setup_git_project(&tmp);
+    fs::create_dir_all(main_dir.join(".fluent")).unwrap();
+    fs::write(
+        main_dir.join(".fluent/config.yaml"),
+        "coders:\n  writer:\n    coder: pi\n    model: project-write\n  reviewer:\n    coder: pi\n    model: project-review\n",
+    )
+    .unwrap();
+    fluent_cmd()
+        .current_dir(&main_dir)
+        .args([
+            "work-item",
+            "create",
+            "work-1",
+            "--title",
+            "Review codebase",
+        ])
+        .assert()
+        .success();
+
+    fluent_cmd()
+        .current_dir(&main_dir)
+        .args([
+            "review",
+            "codebase",
+            "work-1",
+            "attempt-review",
+            "--from-working-tree",
+        ])
+        .assert()
+        .success();
+
+    let value = read_work_show_json(&main_dir, "work-1");
+    let mapping = &value["attempts"][0]["coder_mapping"];
+    assert_eq!(
+        mapping["write"]["coder"], "pi",
+        "review-only creation should store the project writer coder"
+    );
+    assert_eq!(mapping["write"]["model"], "project-write");
+    assert_eq!(
+        mapping["review"]["coder"], "pi",
+        "review-only creation should store the project reviewer coder"
+    );
+    assert_eq!(mapping["review"]["model"], "project-review");
+}
+
+#[test]
 fn work_review_codebase_creates_review_only_attempt() {
     let tmp = TempDir::new().unwrap();
     let main_dir = setup_git_project(&tmp);
