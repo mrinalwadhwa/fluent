@@ -1,7 +1,7 @@
 # Configure autonomous coder environments
 
 Read this guide when an autonomous role needs additional skills or when you
-need to inspect the managed home used by a Claude Writer.
+need to inspect the managed home used by a Claude Writer or an OpenCode role.
 
 ## Configure Codex skill roots
 
@@ -30,3 +30,13 @@ worker cannot access the rest of the operator's home.
 Autonomous Claude Writers use an Attempt-scoped managed home. Their sandbox
 blocks the operator's persistent Claude project and memory tree; do not copy
 state from `~/.claude/projects` into a Work Item manually.
+
+## Inspect the OpenCode role home
+
+Autonomous OpenCode roles require OpenCode 2 or newer and run with a private
+`HOME` under the Attempt's artifacts for a Writer, or under the role's artifact
+or handoff directory for a reviewer, Learner, or rebase. Fluent copies the
+operator's `~/.local/share/opencode/auth.json` when present. OpenCode reads
+project configuration from the role workspace. Set `FLUENT_OPENCODE_MODEL` to
+supply a provider-qualified model for Fluent, or configure a model in the
+project's OpenCode configuration.
