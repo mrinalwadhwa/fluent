@@ -1,6 +1,6 @@
 ---
 name: provider-readiness-crosses-reservation
-description: Shared provider admission remains a no-inference boundary whose prepared proof crosses reservation; configured init may add a separate pre-mutation live canary
+description: Retain prepared provider admission across reservation and recheck Writer readiness before consuming invocation or fallback eligibility
 metadata:
   type: architecture
 ---
@@ -29,14 +29,32 @@ login Keychain explicitly, then pass only the supported credential into the
 prepared provider environment. Never copy the Keychain or credential into the
 worker home.
 
-Run readiness before a phase records its durable in-progress reservation. If
-readiness prepares a launch capability, such as the private Codex worker
+Run initial readiness before a phase records its durable in-progress reservation.
+If readiness prepares a launch capability, such as the private Codex worker
 environment, retain the complete readiness object through the reserved launch
-rather than reconstructing a provider-specific subset. Rechecking after the
-reservation can turn a preflight failure into an already-reserved phase and
-creates divergent readiness semantics between providers.
+rather than reconstructing a provider-specific subset.
 
-Launch-route regressions must prove both properties: a readiness failure leaves
-the phase unreserved and does not invoke the coder, while a successful reserved
-run invokes the provider readiness check exactly once. See also
-[[atomic-task-start-reservation]] and [[route-tests-drive-real-launch-wiring]].
+Writer setup and the pre-Writer baseline can outlive that initial admission.
+Recheck volatile readiness and native capabilities before launch with the
+retained readiness object. `ProviderReadiness::recheck` must preserve the admitted
+Codex home and restored sessions rather than prepare a replacement worker.
+A late prerequisite failure pauses the same Task resumably and bypasses generic
+coder retries.
+
+Run these fallible launch checks before `claude_session::begin_invocation` or
+`reserve_fallback` writes invocation or fallback markers. Those durable markers
+consume recovery eligibility even when no provider process starts; a prerequisite
+failure must leave the one fresh-session fallback available for the same Task.
+The shared validator and admission/launch ownership are recorded in
+`decisions.md` under “Validate native Writer inputs before the baseline.”
+
+Launch-route regressions must distinguish the boundaries: initial admission
+failure leaves the phase unreserved and never starts the baseline or coder;
+a provider change after admission prevents launch. For continuation recovery,
+assert absent invocation/fallback markers after a late failure, then restore
+readiness and prove the same Task launches with its retained home and candidate
+ancestry. Do not require exactly one readiness probe across Writer setup.
+
+Related: [[atomic-task-start-reservation]],
+[[route-tests-drive-real-launch-wiring]],
+[[sandbox-preflight-uses-admitted-private-home]].
