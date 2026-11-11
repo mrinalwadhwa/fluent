@@ -6223,6 +6223,54 @@ mod coder_kind_tests {
     use super::*;
 
     #[test]
+    fn native_mapping_requires_only_provider_required_values() {
+        for provider in [CoderKind::Claude, CoderKind::Codex, CoderKind::Pi] {
+            assert!(
+                provider
+                    .validate_native_mapping(None, Some("high"))
+                    .is_err()
+            );
+            assert!(
+                provider
+                    .validate_native_mapping(Some(""), Some("high"))
+                    .is_err()
+            );
+            assert!(
+                provider
+                    .validate_native_mapping(Some("selected"), Some("high"))
+                    .is_ok()
+            );
+        }
+        assert!(
+            CoderKind::Codex
+                .validate_native_mapping(Some("selected"), None)
+                .is_ok()
+        );
+        for effort in [None, Some("")] {
+            assert!(
+                CoderKind::Claude
+                    .validate_native_mapping(Some("selected"), effort)
+                    .is_err()
+            );
+            assert!(
+                CoderKind::Pi
+                    .validate_native_mapping(Some("selected"), effort)
+                    .is_err()
+            );
+        }
+        assert!(
+            CoderKind::Pi
+                .validate_native_mapping(Some("selected"), Some("invalid"))
+                .is_err()
+        );
+        assert!(
+            CoderKind::Pi
+                .validate_native_mapping(Some("selected"), Some("off"))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn coder_kind_resolves_pi() {
         let kind = CoderKind::resolve(Some("pi")).unwrap();
         assert_eq!(kind, CoderKind::Pi);

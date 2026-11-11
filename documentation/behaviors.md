@@ -11708,3 +11708,10 @@ Test: tests/binary.rs (native_writer_rejects_extra_arguments_before_baseline)
 WHEN the selected Writer mapping and provider are ready, THE SYSTEM SHALL run the
 pre-Writer baseline before launching the first Writer.
 Test: tests/binary.rs (valid_writer_mapping_runs_baseline_before_writer)
+
+### B4
+
+IF provider readiness changes during the baseline, THE SYSTEM SHALL recheck it
+before launching the Writer and pause without recording a successful Writer.
+Test: src/work_task_executor.rs (writer_launch_rechecks_volatile_provider_readiness)
+Test: tests/binary.rs (writer_provider_change_during_baseline_prevents_launch)

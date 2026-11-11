@@ -1086,7 +1086,7 @@ fn run_write_task_with_coder(
         .iter()
         .find(|attempt| attempt.id == config.attempt_id)
         .expect("planned Writer Attempt exists");
-    let mapping = attempt.coder_mapping.for_task_kind(TaskKind::Write);
+    let mapping = attempt.coder_mapping.for_task_kind(TaskKind::Write).clone();
     if attempt.terminal_mode == crate::work_model::TerminalMode::Native {
         if let Err(error) = coder_kind
             .validate_native_mapping(Some(&mapping.model), mapping.effort.as_deref())
@@ -1313,6 +1313,12 @@ fn run_write_task_with_coder(
         config.task_id,
         &reservation.receipt,
         || {
+            anyhow::ensure!(
+                reservation.model.as_deref().unwrap_or_default() == mapping.model
+                    && reservation.effort == mapping.effort,
+                "selected Writer mapping changed after admission; retry this Task before running the baseline"
+            );
+
             crate::writer_cache::prepare_writer_dependency_cache_for_launch(
                 &writer_cache,
                 config.store,
@@ -1393,7 +1399,7 @@ fn run_write_task_with_coder(
             reservation.model.as_deref(),
             reservation.effort.as_deref(),
             &pump_config,
-            provider_readiness.codex_worker(),
+            &provider_readiness,
             claude_home.as_deref(),
             &writer_cache,
             sandbox_profile.as_ref(),
@@ -1455,7 +1461,7 @@ fn run_write_task_with_coder(
                 reservation.model.as_deref(),
                 reservation.effort.as_deref(),
                 &pump_config,
-                provider_readiness.codex_worker(),
+                &provider_readiness,
                 claude_home.as_deref(),
                 &writer_cache,
                 sandbox_profile.as_ref(),
@@ -1534,7 +1540,7 @@ fn run_write_task_with_coder(
                 reservation.model.as_deref(),
                 reservation.effort.as_deref(),
                 &pump_config,
-                provider_readiness.codex_worker(),
+                &provider_readiness,
                 claude_home.as_deref(),
                 &writer_cache,
                 sandbox_profile.as_ref(),
@@ -3751,11 +3757,10 @@ fn should_retry_coder_error(result: &Result<()>) -> bool {
             .as_ref()
             .err()
             .is_some_and(|error| error.is::<crate::native_agent::pi_runner::PiNativeTaskError>())
-        && !result.as_ref().err().is_some_and(|error| {
-            error
-                .downcast_ref::<crate::provider_readiness::ProviderReadinessError>()
-                .is_some_and(|readiness| readiness.claude_failure().is_some())
-        })
+        && !result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is::<crate::provider_readiness::ProviderReadinessError>())
         && !result
             .as_ref()
             .err()
@@ -3880,7 +3885,9 @@ fn classify_task_failure(error: &anyhow::Error) -> TaskFailure {
         } else if readiness.is_authentication_error() {
             TaskFailure::Auth(readiness.to_string())
         } else {
-            TaskFailure::Generic
+            TaskFailure::ProviderUnavailable(format!(
+                "{readiness}. Restore the selected provider prerequisite, then run 'fluent attempt run' to retry this same Task."
+            ))
         }
     } else if let Some(pump) = error.downcast_ref::<crate::transcript_pump::TranscriptPumpError>() {
         TaskFailure::TranscriptPump(pump.message().to_string())
@@ -5257,13 +5264,14 @@ fn run_task_coder_with_optional_coder(
     model: Option<&str>,
     effort: Option<&str>,
     pump_config: &crate::transcript_pump::TranscriptPumpConfig,
-    codex_worker: Option<&crate::codex_worker::CodexWorkerEnvironment>,
+    provider_readiness: &crate::provider_readiness::ProviderReadiness,
     claude_home: Option<&Path>,
     writer_cache: &crate::writer_cache::WriterDependencyCache,
     sandbox_profile: Option<&os::SandboxProfile>,
     coder_override: Option<&dyn Fn(CoderSandbox) -> Box<dyn crate::coder::Coder>>,
     handoff_feedback: Option<&str>,
 ) -> Result<()> {
+    let codex_worker = provider_readiness.codex_worker();
     run_task_coder_with_coder_with_feedback(
         item,
         attempt_id,
@@ -5283,6 +5291,7 @@ fn run_task_coder_with_optional_coder(
         writer_cache,
         sandbox_profile,
         handoff_feedback,
+        coder_override.is_none().then_some(provider_readiness),
         move |sandbox, _executable| match coder_override {
             Some(make) => make(sandbox),
             None => coder_kind.boxed_with_model_and_executable(
@@ -5335,6 +5344,7 @@ fn run_task_coder_with_coder(
         writer_cache,
         sandbox_profile,
         None,
+        None,
         make_coder,
     )
 }
@@ -5359,6 +5369,7 @@ fn run_task_coder_with_coder_with_feedback(
     writer_cache: &crate::writer_cache::WriterDependencyCache,
     sandbox_profile: Option<&os::SandboxProfile>,
     handoff_feedback: Option<&str>,
+    writer_readiness: Option<&crate::provider_readiness::ProviderReadiness>,
     make_coder: impl FnOnce(CoderSandbox, Option<&Path>) -> Box<dyn crate::coder::Coder>,
 ) -> Result<()> {
     let needs_sandbox_host_preparation =
@@ -5787,6 +5798,32 @@ fn run_task_coder_with_coder_with_feedback(
         .iter()
         .find(|attempt| attempt.id == attempt_id)
         .is_some_and(|attempt| attempt.terminal_mode == crate::work_model::TerminalMode::Native);
+    if let Some(readiness) = writer_readiness {
+        readiness.recheck(coder_kind)?;
+        if native {
+            coder_kind.validate_native_mapping(model, effort)?;
+            let result = match coder_kind {
+                CoderKind::Codex => crate::native_agent::codex::check_capability(
+                    readiness
+                        .codex_worker()
+                        .context("native Codex Task has no prepared worker")?
+                        .launcher()
+                        .execution_executable(),
+                ),
+                CoderKind::Claude => crate::native_agent::claude::check_capability(),
+                CoderKind::Pi => crate::native_agent::pi_runner::check_capability(
+                    model.unwrap_or_default(),
+                    effort,
+                ),
+            };
+            result.map_err(|error| {
+                crate::provider_readiness::ProviderReadinessError::Provider {
+                    provider: coder_kind,
+                    condition: format!("launch prerequisite changed: {error:#}"),
+                }
+            })?;
+        }
+    }
     let completed = if native {
         anyhow::ensure!(
             matches!(
@@ -26935,6 +26972,52 @@ while time.monotonic() < deadline:
         assert!(
             prompt.contains("conventions"),
             "Phase 1 should reference following the project's conventions"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn writer_launch_rechecks_volatile_provider_readiness() {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestorePath(Option<std::ffi::OsString>);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(path) => std::env::set_var("PATH", path),
+                        None => std::env::remove_var("PATH"),
+                    }
+                }
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pi = tmp.path().join("pi");
+        fs::write(&pi, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+        let _restore = RestorePath(std::env::var_os("PATH"));
+        unsafe {
+            std::env::set_var("PATH", tmp.path());
+        }
+        let ready = crate::provider_readiness::ProviderReadiness::prepare(CoderKind::Pi).unwrap();
+        ready.recheck(CoderKind::Pi).unwrap();
+        fs::remove_file(pi).unwrap();
+        let error = anyhow::Error::new(ready.recheck(CoderKind::Pi).unwrap_err());
+        assert!(error.to_string().contains("command is not installed"));
+        assert!(!should_retry_coder_error(&Err(error)));
+
+        drop(_restore);
+        // Codex retains its admitted private home and restored session bytes.
+        let ready =
+            crate::provider_readiness::ProviderReadiness::prepare(CoderKind::Codex).unwrap();
+        let worker = ready.codex_worker().unwrap();
+        let home = worker.home().to_path_buf();
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::write(home.join("sessions/retained.jsonl"), "restored session\n").unwrap();
+        ready.recheck(CoderKind::Codex).unwrap();
+        assert_eq!(ready.codex_worker().unwrap().home(), home);
+        assert_eq!(
+            fs::read_to_string(home.join("sessions/retained.jsonl")).unwrap(),
+            "restored session\n"
         );
     }
 

@@ -1,4 +1,3 @@
-#[cfg(not(test))]
 use std::process::Command;
 use std::time::Duration;
 
@@ -158,19 +157,7 @@ impl ProviderReadiness {
                 Ok(Self { codex_worker: None })
             }
             CoderKind::Pi => {
-                let status = Command::new("pi")
-                    .arg("--version")
-                    .status()
-                    .map_err(|error| ProviderReadinessError::Provider {
-                        provider,
-                        condition: format!("command is not installed: {error}"),
-                    })?;
-                if !status.success() {
-                    return Err(ProviderReadinessError::Provider {
-                        provider,
-                        condition: "command readiness check failed".to_string(),
-                    });
-                }
+                check_pi_command()?;
                 Ok(Self { codex_worker: None })
             }
         }
@@ -178,6 +165,27 @@ impl ProviderReadiness {
 
     pub fn codex_worker(&self) -> Option<&crate::codex_worker::CodexWorkerEnvironment> {
         self.codex_worker.as_ref()
+    }
+
+    /// Recheck volatile prerequisites without replacing the admitted worker home.
+    pub(crate) fn recheck(&self, provider: CoderKind) -> Result<(), ProviderReadinessError> {
+        match provider {
+            CoderKind::Codex => self
+                .codex_worker
+                .as_ref()
+                .ok_or_else(|| ProviderReadinessError::Provider {
+                    provider,
+                    condition: "admitted private worker home is unavailable".into(),
+                })?
+                .preflight()
+                .map_err(|error| {
+                    ProviderReadinessError::Codex(
+                        crate::codex_worker::CodexWorkerPreparationError::Authentication(error),
+                    )
+                }),
+            CoderKind::Claude => Self::prepare(provider).map(|_| ()),
+            CoderKind::Pi => check_pi_command(),
+        }
     }
 
     /// Require one real, tool-free Claude response for the selected model.
@@ -236,6 +244,24 @@ impl ProviderReadiness {
             Err(ProviderReadinessError::Claude(failure))
         }
     }
+}
+
+fn check_pi_command() -> Result<(), ProviderReadinessError> {
+    let provider = CoderKind::Pi;
+    let status = Command::new("pi")
+        .arg("--version")
+        .status()
+        .map_err(|error| ProviderReadinessError::Provider {
+            provider,
+            condition: format!("command is not installed: {error}"),
+        })?;
+    if !status.success() {
+        return Err(ProviderReadinessError::Provider {
+            provider,
+            condition: "command readiness check failed".into(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(not(test))]

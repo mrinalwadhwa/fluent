@@ -80578,3 +80578,59 @@ fn native_writer_rejects_extra_arguments_before_baseline() {
     assert_eq!(item.attempts[0].tasks[0].status, TaskStatus::NeedsUser);
     assert!(item.attempts[0].tasks[0].started_at.is_none());
 }
+
+#[test]
+fn writer_provider_change_during_baseline_prevents_launch() {
+    let tmp = TempDir::new().unwrap();
+    let project = writer_admission_project(&tmp, false, fluent::coder::CoderKind::Pi);
+    let bin = tmp.path().join("bin");
+    let launch = tmp.path().join("writer-launched");
+    write_mock_executable(
+        &bin,
+        "pi",
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = '--version' ] && exit 0\ntouch '{}'\nexit 0\n",
+            launch.display()
+        ),
+    );
+    // The baseline invalidates a provider that passed early admission.
+    fs::write(project.join(".fluent/tester.yaml"), format!(
+        "commands:\n  - command: \"echo baseline >> '{}'; printf '#!/bin/sh\\nexit 1\\n' > '{}'\"\n    test_harness: shell-harness\n",
+        tmp.path().join("launch-order").display(), bin.join("pi").display()
+    )).unwrap();
+    git::run(&project, &["add", "."], "stage volatile fixture").unwrap();
+    git::run(
+        &project,
+        &["commit", "-m", "Invalidate provider in baseline"],
+        "commit fixture",
+    )
+    .unwrap();
+    let output = fluent_cmd()
+        .current_dir(&project)
+        .env("PATH", mock_path(&bin))
+        .args([
+            "task",
+            "run",
+            "admission",
+            "attempt-1",
+            "attempt-1-write-1",
+            "--no-sandbox",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("pi: command readiness check failed"),
+        "{stderr}"
+    );
+    assert!(!launch.exists());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("launch-order")).unwrap(),
+        "baseline\n"
+    );
+    let item = WorkModelStore::new(&project)
+        .read_work_item("admission")
+        .unwrap();
+    assert_eq!(item.attempts[0].tasks[0].status, TaskStatus::NeedsUser);
+    assert!(item.attempts[0].tasks[0].output.is_none());
+}
