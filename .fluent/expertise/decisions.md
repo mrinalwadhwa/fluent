@@ -1068,6 +1068,24 @@ enter generic retry or handoff-correction budgets. Native adapter tests cover
 progress, conflicting diagnostics, and uncertain settlement; real-provider
 acceptance remains a separate host obligation.
 
+## Validate native Writer inputs before the baseline
+
+`CoderKind::validate_native_mapping` in `src/coder.rs` owns the required model
+and effort values shared by native adapters and Writer admission. Update this
+validator when an adapter's requirements change; keep both boundaries on the
+same contract. `work_task_executor` validates the selected mapping and launch
+settings before reserving the Writer or running its baseline, and binds the
+reservation to that admitted mapping.
+
+After setup, the executor rechecks volatile provider readiness and native
+capabilities before `claude_session::begin_invocation` or `reserve_fallback`
+can claim invocation evidence or spend the one fresh-session fallback. A failed
+prerequisite check must preserve that eligibility for a same-Task retry.
+`ProviderReadiness::recheck` retains the admitted Codex home and restored
+sessions instead of preparing a replacement worker. Readiness failures pause
+resumably and bypass generic coder retries. The exact-candidate final Tester
+and release-host checks keep their existing contracts.
+
 ## Recover invalid completion without replacing its history
 
 The neutral completion-retry contract also recognizes semantic matrix defects
