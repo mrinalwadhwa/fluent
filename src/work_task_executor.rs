@@ -1088,8 +1088,19 @@ fn run_write_task_with_coder(
         .expect("planned Writer Attempt exists");
     let mapping = attempt.coder_mapping.for_task_kind(TaskKind::Write);
     if attempt.terminal_mode == crate::work_model::TerminalMode::Native {
-        if let Err(error) =
-            coder_kind.validate_native_mapping(Some(&mapping.model), mapping.effort.as_deref())
+        if let Err(error) = coder_kind
+            .validate_native_mapping(Some(&mapping.model), mapping.effort.as_deref())
+            .and_then(|()| {
+                anyhow::ensure!(
+                    config.extra_args.is_empty(),
+                    "native Task does not support extra provider arguments"
+                );
+                anyhow::ensure!(
+                    !config.no_sandbox,
+                    "native Task requires a worker sandbox profile"
+                );
+                Ok(())
+            })
         {
             mark_task_failed_attempt_needs_user(
                 config.store,
@@ -1205,7 +1216,9 @@ fn run_write_task_with_coder(
                 config.work_item_id,
                 config.attempt_id,
                 config.task_id,
-                &classify_task_failure(&error),
+                &TaskFailure::ProviderUnavailable(format!(
+                    "{error:#}. Restore the selected Writer provider prerequisite, then run 'fluent attempt run' to retry this same Task."
+                )),
                 &crate::notify::notify,
             )?;
             return Err(error);

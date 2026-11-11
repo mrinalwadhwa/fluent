@@ -80419,3 +80419,162 @@ fn invalid_writer_mapping_pauses_before_baseline() {
         assert_eq!(store.read_work_item("admission").unwrap().attempts.len(), 1);
     }
 }
+
+fn writer_admission_project(
+    tmp: &TempDir,
+    native: bool,
+    provider: fluent::coder::CoderKind,
+) -> PathBuf {
+    use fluent::work_model::{CoderModelPair, TerminalMode};
+    let project = setup_git_project(tmp);
+    let marker = tmp.path().join("launch-order");
+    fs::write(
+        project.join(".fluent/tester.yaml"),
+        format!(
+            "commands:\n  - command: \"echo baseline >> '{}'\"\n    test_harness: shell-harness\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    git::run(&project, &["add", "."], "stage tester").unwrap();
+    git::run(
+        &project,
+        &["commit", "-m", "Record launch order"],
+        "commit tester",
+    )
+    .unwrap();
+    fluent_cmd()
+        .current_dir(&project)
+        .args([
+            "work-item",
+            "create",
+            "admission",
+            "--title",
+            "Check Writer admission",
+        ])
+        .assert()
+        .success();
+    fluent_cmd()
+        .current_dir(&project)
+        .args(["attempt", "create", "admission", "attempt-1"])
+        .assert()
+        .success();
+    let store = WorkModelStore::new(&project);
+    let mut item = store.read_work_item("admission").unwrap();
+    item.attempts[0].terminal_mode = if native {
+        TerminalMode::Native
+    } else {
+        TerminalMode::Headless
+    };
+    item.attempts[0].coder_mapping.write = CoderModelPair {
+        coder: provider,
+        model: "selected-model".into(),
+        effort: Some("high".into()),
+    };
+    store.write_work_item(&item).unwrap();
+    project
+}
+
+#[test]
+fn unavailable_writer_provider_pauses_before_baseline() {
+    use fluent::work_model::AttemptStatus;
+    for missing in ["executable", "models.json"] {
+        let tmp = TempDir::new().unwrap();
+        let project = writer_admission_project(&tmp, true, fluent::coder::CoderKind::Pi);
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        if missing == "models.json" {
+            write_mock_executable(
+                &bin,
+                "pi",
+                "#!/bin/sh\necho '--no-extensions --extension --session --thinking'\n",
+            );
+            write_mock_executable(&bin, "tmux", "#!/bin/sh\nexit 0\n");
+        }
+        let output = fluent_cmd()
+            .current_dir(&project)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PI_CODING_AGENT_DIR", tmp.path().join("absent-pi-config"))
+            .args(["task", "run", "admission", "attempt-1", "attempt-1-write-1"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(if missing == "executable" {
+                "command is not installed"
+            } else {
+                "models.json"
+            }),
+            "{stderr}"
+        );
+        assert!(!tmp.path().join("launch-order").exists());
+        let item = WorkModelStore::new(&project)
+            .read_work_item("admission")
+            .unwrap();
+        assert_eq!(item.attempts[0].status, AttemptStatus::NeedsUser);
+        assert!(item.attempts[0].tasks[0].started_at.is_none());
+    }
+}
+
+#[test]
+fn valid_writer_mapping_runs_baseline_before_writer() {
+    let tmp = TempDir::new().unwrap();
+    let project = writer_admission_project(&tmp, false, fluent::coder::CoderKind::Claude);
+    let bin = tmp.path().join("bin");
+    write_mock_claude(
+        &bin,
+        &format!(
+            "#!/bin/bash\necho writer >> '{}'\nexit 0\n",
+            tmp.path().join("launch-order").display()
+        ),
+    );
+    let _output = fluent_cmd()
+        .current_dir(&project)
+        .env("PATH", mock_path(&bin))
+        .args([
+            "task",
+            "run",
+            "admission",
+            "attempt-1",
+            "attempt-1-write-1",
+            "--no-sandbox",
+        ])
+        .output()
+        .unwrap();
+    let order = fs::read_to_string(tmp.path().join("launch-order")).unwrap();
+    let events: Vec<_> = order.lines().collect();
+    assert_eq!(events.first(), Some(&"baseline"), "{order}");
+    assert!(events[1..].contains(&"writer"), "{order}");
+}
+
+#[test]
+fn native_writer_rejects_extra_arguments_before_baseline() {
+    let tmp = TempDir::new().unwrap();
+    let project = writer_admission_project(&tmp, true, fluent::coder::CoderKind::Claude);
+    let bin = tmp.path().join("bin");
+    write_mock_claude(&bin, "#!/bin/bash\nexit 1\n");
+    fluent_cmd()
+        .current_dir(&project)
+        .env("PATH", mock_path(&bin))
+        .args([
+            "task",
+            "run",
+            "admission",
+            "attempt-1",
+            "attempt-1-write-1",
+            "--",
+            "--unsupported",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "native Task does not support extra provider arguments",
+        ));
+    assert!(!tmp.path().join("launch-order").exists());
+    let item = WorkModelStore::new(&project)
+        .read_work_item("admission")
+        .unwrap();
+    assert_eq!(item.attempts[0].tasks[0].status, TaskStatus::NeedsUser);
+    assert!(item.attempts[0].tasks[0].started_at.is_none());
+}

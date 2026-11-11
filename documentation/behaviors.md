@@ -11685,3 +11685,26 @@ explicitly supplied Work Item and Attempt's acceptance for the exact release
 HEAD while retaining every existing build, source, format, check, architecture,
 signature and checksum gate.
 Test: tests/behaviors/operations/test-release-script.sh
+
+
+## Admit Writer providers before the baseline
+
+### B1
+
+IF the selected native Writer mapping lacks its provider's required model or
+effort, THE SYSTEM SHALL identify that value and pause the same Attempt before
+starting the pre-Writer baseline.
+Test: tests/binary.rs (invalid_writer_mapping_pauses_before_baseline)
+
+### B2
+
+IF the selected Writer executable or required launch configuration is unavailable,
+THE SYSTEM SHALL report the prerequisite and pause before starting the baseline.
+Test: tests/binary.rs (unavailable_writer_provider_pauses_before_baseline)
+Test: tests/binary.rs (native_writer_rejects_extra_arguments_before_baseline)
+
+### B3
+
+WHEN the selected Writer mapping and provider are ready, THE SYSTEM SHALL run the
+pre-Writer baseline before launching the first Writer.
+Test: tests/binary.rs (valid_writer_mapping_runs_baseline_before_writer)

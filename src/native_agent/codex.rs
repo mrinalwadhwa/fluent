@@ -1832,7 +1832,7 @@ pub fn run(task: CodexNativeTask<'_>) -> Result<()> {
         task.private_home.is_dir(),
         "native Codex private home is absent"
     );
-    ensure!(!task.model.is_empty(), "native Codex model is unresolved");
+    crate::coder::CoderKind::Codex.validate_native_mapping(Some(task.model), task.effort)?;
     let assigned_workspace = prepare_native_config(task.private_home, task.workspace)?;
     ensure!(
         assigned_workspace == task.workspace,
