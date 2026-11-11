@@ -590,6 +590,83 @@ fn available_legacy_claude_home_keeps_its_conversation() {
 }
 
 #[test]
+fn late_readiness_failure_preserves_missing_session_fallback() {
+    let fixture = Fixture::new();
+    fixture.run_writer("attempt-1-write-1");
+    let (task, candidate, _) = fixture.correction();
+    let home = PathBuf::from(fixture.launches()[0]["home"].as_str().unwrap());
+    fs::remove_dir_all(home.join("projects")).unwrap();
+    let area = fixture.area(&task);
+    let provider = fixture.root.path().join("bin/claude");
+    let script = fs::read_to_string(&provider).unwrap().replace(
+        "if args == ['auth', 'status', '--json']:\n",
+        "if args == ['auth', 'status', '--json']:\n    if os.environ.get('SESSION_PROBE_READINESS_COUNT'):\n        counter = pathlib.Path(os.environ['SESSION_PROBE_READINESS_COUNT'])\n        count = int(counter.read_text()) + 1 if counter.exists() else 1\n        counter.write_text(str(count))\n        if count == 2:\n            print('late readiness unavailable', file=sys.stderr)\n            sys.exit(1)\n",
+    );
+    fs::write(&provider, script).unwrap();
+    let counter = fixture.root.path().join("readiness-count");
+    let failed = fixture
+        .command()
+        .env("SESSION_PROBE_READINESS_COUNT", &counter)
+        .args([
+            "task",
+            "run",
+            &fixture.work,
+            "attempt-1",
+            &task,
+            "--no-sandbox",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success(), "{stderr}");
+    assert!(stderr.contains("late readiness unavailable"), "{stderr}");
+    assert_eq!(fs::read_to_string(counter).unwrap(), "2");
+    assert_eq!(fixture.launches().len(), 1, "no corrective Writer launched");
+    for marker in ["claude-session-invoked", "claude-session-fallback.json"] {
+        assert!(
+            !area.join(marker).exists(),
+            "readiness failure consumed {marker}"
+        );
+    }
+    let store = WorkModelStore::new(&fixture.project);
+    let paused = store.read_work_item_snapshot(&fixture.work).unwrap();
+    assert_eq!(
+        paused.attempts[0].tasks.last().unwrap().status,
+        fluent::work_model::TaskStatus::NeedsUser
+    );
+
+    let resumed = fixture.resume().output().unwrap();
+    let item = store.read_work_item_snapshot(&fixture.work).unwrap();
+    let writer = item.attempts[0]
+        .tasks
+        .iter()
+        .find(|t| t.id == task)
+        .unwrap();
+    assert_eq!(
+        writer.status,
+        fluent::work_model::TaskStatus::Complete,
+        "same Task must launch after readiness returns: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 2);
+    assert!(
+        launches[1]["resume"].is_null(),
+        "missing session uses its one fresh fallback"
+    );
+    assert_eq!(launches[1]["home"], launches[0]["home"]);
+    assert!(area.join("claude-session-invoked").is_file());
+    assert!(area.join("claude-session-fallback.json").is_file());
+    let output = writer.output.as_ref().unwrap();
+    git::run(
+        &fixture.project.join(&output.workspace_path),
+        &["merge-base", "--is-ancestor", &candidate, &output.commit],
+        "retain candidate after readiness recovery",
+    )
+    .unwrap();
+}
+
+#[test]
 fn missing_claude_session_falls_back_once_without_losing_work() {
     for local_missing in [true, false] {
         let fixture = Fixture::new();

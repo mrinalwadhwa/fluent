@@ -5732,6 +5732,39 @@ fn run_task_coder_with_coder_with_feedback(
                 codex_snapshot_available,
             )
         });
+    // A failed prerequisite check must leave the one-fallback budget untouched.
+    // Only claim invocation evidence after the provider is ready to launch.
+    let native = item
+        .attempts
+        .iter()
+        .find(|attempt| attempt.id == attempt_id)
+        .is_some_and(|attempt| attempt.terminal_mode == crate::work_model::TerminalMode::Native);
+    if let Some(readiness) = writer_readiness {
+        readiness.recheck(coder_kind)?;
+        if native {
+            coder_kind.validate_native_mapping(model, effort)?;
+            let result = match coder_kind {
+                CoderKind::Codex => crate::native_agent::codex::check_capability(
+                    readiness
+                        .codex_worker()
+                        .context("native Codex Task has no prepared worker")?
+                        .launcher()
+                        .execution_executable(),
+                ),
+                CoderKind::Claude => crate::native_agent::claude::check_capability(),
+                CoderKind::Pi => crate::native_agent::pi_runner::check_capability(
+                    model.unwrap_or_default(),
+                    effort,
+                ),
+            };
+            result.map_err(|error| {
+                crate::provider_readiness::ProviderReadinessError::Provider {
+                    provider: coder_kind,
+                    condition: format!("launch prerequisite changed: {error:#}"),
+                }
+            })?;
+        }
+    }
     let mut used_claude_fallback = false;
     let claude_fallback_eligible = if coder_kind == CoderKind::Claude {
         transcript_path
@@ -5793,37 +5826,6 @@ fn run_task_coder_with_coder_with_feedback(
     }
     let _handoff_correction =
         crate::execution::HandoffCorrection::enter(handoff_feedback.is_some());
-    let native = item
-        .attempts
-        .iter()
-        .find(|attempt| attempt.id == attempt_id)
-        .is_some_and(|attempt| attempt.terminal_mode == crate::work_model::TerminalMode::Native);
-    if let Some(readiness) = writer_readiness {
-        readiness.recheck(coder_kind)?;
-        if native {
-            coder_kind.validate_native_mapping(model, effort)?;
-            let result = match coder_kind {
-                CoderKind::Codex => crate::native_agent::codex::check_capability(
-                    readiness
-                        .codex_worker()
-                        .context("native Codex Task has no prepared worker")?
-                        .launcher()
-                        .execution_executable(),
-                ),
-                CoderKind::Claude => crate::native_agent::claude::check_capability(),
-                CoderKind::Pi => crate::native_agent::pi_runner::check_capability(
-                    model.unwrap_or_default(),
-                    effort,
-                ),
-            };
-            result.map_err(|error| {
-                crate::provider_readiness::ProviderReadinessError::Provider {
-                    provider: coder_kind,
-                    condition: format!("launch prerequisite changed: {error:#}"),
-                }
-            })?;
-        }
-    }
     let completed = if native {
         anyhow::ensure!(
             matches!(
