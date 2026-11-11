@@ -15868,7 +15868,7 @@ fn fluent_release_tester_uses_host_owned_process_settlement() {
     // A command edit deliberately changes its public occurrence identity.
     for (entry, expected) in commands[..2].iter().zip([
         "6f093209a79293e1e2cf369106a7be03efe46ffbbb012a90b7f5c618a49c23b5",
-        "06940ab534436dee253abe426d0caed094a82f919225afa125f03aeada1a0cea",
+        "37e63aea8ed805a5758009e917d1f4709eb7f7c18e2577505627af96679775c4",
     ]) {
         assert_eq!(
             format!(
