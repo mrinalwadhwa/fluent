@@ -80328,3 +80328,94 @@ fn tester_verify_rejects_advisory_baseline_substitution() {
         ));
     assert_eq!(snapshot_tree(&project.join(".fluent/work")), before);
 }
+
+#[test]
+fn invalid_writer_mapping_pauses_before_baseline() {
+    use fluent::work_model::{AttemptStatus, CoderModelPair, TerminalMode};
+    for missing in ["model", "effort"] {
+        let tmp = TempDir::new().unwrap();
+        let project = setup_git_project(&tmp);
+        let marker = tmp.path().join("baseline-started");
+        fs::write(
+            project.join(".fluent/tester.yaml"),
+            format!(
+                "commands:\n  - command: \"touch '{}'\"\n    test_harness: shell-harness\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        git::run(&project, &["add", "."], "stage tester").unwrap();
+        git::run(
+            &project,
+            &["commit", "-m", "Record baseline marker"],
+            "commit tester",
+        )
+        .unwrap();
+        fluent_cmd()
+            .current_dir(&project)
+            .args([
+                "work-item",
+                "create",
+                "admission",
+                "--title",
+                "Check Writer admission",
+            ])
+            .assert()
+            .success();
+        fluent_cmd()
+            .current_dir(&project)
+            .args(["attempt", "create", "admission", "attempt-1"])
+            .assert()
+            .success();
+        let store = WorkModelStore::new(&project);
+        let mut item = store.read_work_item("admission").unwrap();
+        item.attempts[0].terminal_mode = TerminalMode::Native;
+        item.attempts[0].coder_mapping.write = CoderModelPair {
+            coder: fluent::coder::CoderKind::Claude,
+            model: if missing == "model" {
+                String::new()
+            } else {
+                "selected-model".into()
+            },
+            effort: if missing == "effort" {
+                None
+            } else {
+                Some("high".into())
+            },
+        };
+        store.write_work_item(&item).unwrap();
+        let bin = tmp.path().join("bin");
+        // No capability support: a corrected mapping must reach this next gate.
+        write_mock_claude(&bin, "#!/bin/bash\nexit 1\n");
+        let output = fluent_cmd()
+            .current_dir(&project)
+            .env("PATH", mock_path(&bin))
+            .args(["task", "run", "admission", "attempt-1", "attempt-1-write-1"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("native Claude {missing} is unresolved")),
+            "{stderr}"
+        );
+        assert!(!marker.exists(), "invalid mapping started the baseline");
+        let mut paused = store.read_work_item("admission").unwrap();
+        assert_eq!(paused.attempts.len(), 1);
+        assert_eq!(paused.attempts[0].status, AttemptStatus::NeedsUser);
+        assert!(paused.attempts[0].tasks[0].started_at.is_none());
+        paused.attempts[0].coder_mapping.write.model = "selected-model".into();
+        paused.attempts[0].coder_mapping.write.effort = Some("high".into());
+        store.write_work_item(&paused).unwrap();
+        let output = fluent_cmd()
+            .current_dir(&project)
+            .env("PATH", mock_path(&bin))
+            .args(["attempt", "run", "admission", "attempt-1"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("native Claude requires Code"), "{stderr}");
+        assert!(!marker.exists());
+        assert_eq!(store.read_work_item("admission").unwrap().attempts.len(), 1);
+    }
+}

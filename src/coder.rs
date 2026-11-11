@@ -268,6 +268,38 @@ pub enum CoderSandbox {
 }
 
 impl CoderKind {
+    /// Validate the resolved values shared by native admission and launch.
+    pub(crate) fn validate_native_mapping(
+        self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let provider = match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Pi => "Pi",
+        };
+        anyhow::ensure!(
+            model.is_some_and(|value| !value.is_empty()),
+            "native {provider} model is unresolved"
+        );
+        match self {
+            Self::Claude => anyhow::ensure!(
+                effort.is_some_and(|value| !value.is_empty()),
+                "native Claude effort is unresolved"
+            ),
+            Self::Pi => anyhow::ensure!(
+                matches!(
+                    effort,
+                    Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+                ),
+                "native Pi effort (thinking level) is unresolved or unsupported"
+            ),
+            Self::Codex => {}
+        }
+        Ok(())
+    }
+
     pub fn resolve(value: Option<&str>) -> Result<Self> {
         let value = value
             .map(str::to_string)
@@ -746,11 +778,8 @@ impl SandboxedClaudeCode {
     }
 
     fn validate_native_task(&self, private_home: &Path, owned_settings: &Path) -> Result<()> {
-        if self.model_override.as_deref().is_none_or(str::is_empty)
-            || self.effort.as_deref().is_none_or(str::is_empty)
-        {
-            bail!("native Claude Task requires its resolved model and effort");
-        }
+        CoderKind::Claude
+            .validate_native_mapping(self.model_override.as_deref(), self.effort.as_deref())?;
         if !private_home.is_absolute() || !private_home.is_dir() {
             bail!("native Claude Task requires an existing private home");
         }
@@ -1220,9 +1249,8 @@ impl CodexCode {
         if !private_home.is_absolute() || !private_home.is_dir() {
             bail!("native Codex Task requires an existing private home");
         }
-        if self.model_override.as_deref().is_none_or(str::is_empty) {
-            bail!("native Codex Task requires its resolved model");
-        }
+        CoderKind::Codex
+            .validate_native_mapping(self.model_override.as_deref(), self.effort.as_deref())?;
         // The remote client inherits permissions from its assigned app-server
         // thread. Codex rejects client permission overrides on remote resume.
         let mut command = self.build_command_with_session(
@@ -1560,9 +1588,7 @@ impl PiCode {
         if !private_home.is_absolute() || !private_home.is_dir() {
             bail!("native Pi Task requires an existing private home");
         }
-        if self.model_override.as_deref().is_none_or(str::is_empty) || thinking.is_empty() {
-            bail!("native Pi Task requires its resolved model and thinking level");
-        }
+        CoderKind::Pi.validate_native_mapping(self.model_override.as_deref(), Some(thinking))?;
         if !extension.is_file()
             || !extension
                 .canonicalize()?

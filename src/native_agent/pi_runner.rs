@@ -83,14 +83,7 @@ fn selected_model_config(model: &str) -> Result<Value> {
 }
 
 pub fn check_capability(model: &str, thinking: Option<&str>) -> Result<()> {
-    ensure!(!model.is_empty(), "native Pi model is unresolved");
-    ensure!(
-        matches!(
-            thinking,
-            Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
-        ),
-        "native Pi thinking level is unresolved or unsupported"
-    );
+    crate::coder::CoderKind::Pi.validate_native_mapping(Some(model), thinking)?;
     let output = Command::new("pi").arg("--help").output()?;
     ensure!(output.status.success(), "native Pi capability query failed");
     let help = String::from_utf8_lossy(&output.stdout);

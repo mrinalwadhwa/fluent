@@ -682,10 +682,7 @@ pub fn run(task: ClaudeNativeTask<'_>) -> Result<()> {
         task.private_home.is_dir(),
         "native Claude private home is absent"
     );
-    ensure!(
-        !task.model.is_empty() && !task.effort.is_empty(),
-        "native Claude model or effort is unresolved"
-    );
+    crate::coder::CoderKind::Claude.validate_native_mapping(Some(task.model), Some(task.effort))?;
     let sockets = tempfile::Builder::new()
         .prefix("fluent-na-")
         .tempdir_in("/private/tmp")?;

@@ -1081,6 +1081,30 @@ fn run_write_task_with_coder(
     // Verify the selected provider before reserving execution. A readiness failure
     // leaves this Task unstarted and pauses the existing Attempt for recovery.
     let coder_kind = plan_coder_kind(&item, config.attempt_id, TaskKind::Write)?;
+    let attempt = item
+        .attempts
+        .iter()
+        .find(|attempt| attempt.id == config.attempt_id)
+        .expect("planned Writer Attempt exists");
+    let mapping = attempt.coder_mapping.for_task_kind(TaskKind::Write);
+    if attempt.terminal_mode == crate::work_model::TerminalMode::Native {
+        if let Err(error) =
+            coder_kind.validate_native_mapping(Some(&mapping.model), mapping.effort.as_deref())
+        {
+            mark_task_failed_attempt_needs_user(
+                config.store,
+                config.project_root,
+                config.work_item_id,
+                config.attempt_id,
+                config.task_id,
+                &TaskFailure::ProviderArguments(format!(
+                    "{error:#}. Correct the selected Writer mapping, then run 'fluent attempt run' to retry this same Task in the same Attempt."
+                )),
+                &crate::notify::notify,
+            )?;
+            return Err(error);
+        }
+    }
     let mut provider_readiness = match prepare_provider_readiness(coder_kind, config.project_root) {
         Ok(worker) => worker,
         Err(error) => {
