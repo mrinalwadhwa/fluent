@@ -190,6 +190,13 @@ evidence; a later terminal generation or unrelated notification cannot change it
 Native Codex bootstrap has one 60-second deadline across socket creation,
 the WebSocket handshake, initialization, configuration, and thread start or
 resume. Socket read timeouts poll the original request without resending it.
+During bootstrap, Fluent also ignores well-formed `remoteControl/status/changed`
+notifications on that connection without extending the deadline. Codex 0.164.0
+identifies these as connection status: `disabled`, `connecting`, `connected`, or
+`errored`, with string `installationId` and `serverName` fields and an optional
+string or null `environmentId`. Fluent rejects request IDs, extra fields, and
+invalid status fields on these notifications; unknown methods and model activity
+retain the strict failure boundary.
 After the existing two Task retries, a reviewer startup timeout pauses the same
 Review Task as `provider-unavailable` only when no prompt or model activity
 occurred, terminal cleanup succeeded, and no review artifact exists. Resume with

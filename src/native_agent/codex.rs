@@ -459,10 +459,35 @@ fn request_before(
             "Codex bootstrap response is not an object"
         );
         if let Some(method) = message["method"].as_str() {
+            let params = &message["params"];
+            // Codex 0.164.0 defines this as connection status, not model work.
+            let control_status = method == "remoteControl/status/changed"
+                && message
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "method" | "params"))
+                && params.as_object().is_some_and(|params| {
+                    params.keys().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            "status" | "installationId" | "serverName" | "environmentId"
+                        )
+                    })
+                })
+                && params["installationId"].is_string()
+                && params["serverName"].is_string()
+                && matches!(
+                    params["status"].as_str(),
+                    Some("disabled" | "connecting" | "connected" | "errored")
+                )
+                && params
+                    .get("environmentId")
+                    .is_none_or(|value| value.is_null() || value.is_string());
             ensure!(
-                method == "thread/started"
-                    && message.get("id").is_none()
-                    && message["params"].is_object(),
+                message.get("id").is_none()
+                    && params.is_object()
+                    && (method == "thread/started" || control_status),
                 "Codex emitted activity or uncertain evidence during bootstrap: {method}"
             );
             continue;
@@ -4382,6 +4407,97 @@ mod tests {
             settle_bootstrap_timeout(Err(error), Ok(()))
                 .unwrap_err()
                 .is::<CodexBootstrapTimeout>()
+        );
+    }
+
+    #[test]
+    fn codex_bootstrap_allows_remote_control_status_without_resetting_deadline() {
+        for status in ["disabled", "connecting", "connected", "errored"] {
+            for environment in [None, Some(Value::Null), Some(json!("environment"))] {
+                let (owner, provider) = UnixStream::pair().unwrap();
+                let fake = std::thread::spawn(move || {
+                    let mut socket = tungstenite::accept(provider).unwrap();
+                    let request: Value =
+                        serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
+                    assert_eq!(
+                        request,
+                        json!({"id": 7, "method": "initialize", "params": {}})
+                    );
+                    let mut params = json!({
+                        "status": status, "installationId": "installation", "serverName": "server"
+                    });
+                    if let Some(environment) = environment {
+                        params["environmentId"] = environment;
+                    }
+                    socket
+                        .send(Message::Text(
+                            json!({
+                                "method": "remoteControl/status/changed", "params": params
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                    socket
+                        .send(Message::Text(
+                            json!({
+                                "id": 7, "result": {"original": true}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                    assert!(socket.read().is_err(), "must not resend the request");
+                });
+                let (mut owner, _) = tungstenite::client("ws://localhost/", owner).unwrap();
+                let result = request_before(
+                    &mut owner,
+                    7,
+                    "initialize",
+                    json!({}),
+                    Instant::now() + Duration::from_secs(2),
+                    Duration::from_millis(10),
+                );
+                drop(owner);
+                fake.join().unwrap();
+                assert_eq!(
+                    result.unwrap(),
+                    json!({"id": 7, "result": {"original": true}})
+                );
+            }
+        }
+
+        let (owner, provider) = UnixStream::pair().unwrap();
+        let fake = std::thread::spawn(move || {
+            let mut socket = tungstenite::accept(provider).unwrap();
+            socket.read().unwrap();
+            let limit = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < limit {
+                if socket.send(Message::Text(json!({
+                    "method": "remoteControl/status/changed",
+                    "params": {"status": "connecting", "installationId": "i", "serverName": "s"}
+                }).to_string())).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let (mut owner, _) = tungstenite::client("ws://localhost/", owner).unwrap();
+        let start = Instant::now();
+        let error = request_before(
+            &mut owner,
+            1,
+            "initialize",
+            json!({}),
+            start + Duration::from_millis(100),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        drop(owner);
+        fake.join().unwrap();
+        assert!(error.is::<BootstrapDeadlineExpired>(), "{error:#}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "notifications extended the deadline: {elapsed:?}"
         );
     }
 
