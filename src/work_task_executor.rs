@@ -18128,6 +18128,12 @@ mod tests {
             let mut launches = self.launches.lock().unwrap();
             *launches += 1;
             let parent = _capture.unwrap().path().parent().unwrap();
+            if *launches > 3 {
+                // A completed invocation may report findings; bootstrap recovery
+                // must retain that ordinary verdict exactly once.
+                fs::write(parent.join("review.md"), "Verdict: fail\n").unwrap();
+                return Ok(0);
+            }
             fs::write(
                 parent.join(format!("bootstrap-failure-{launches}.log")),
                 "settled pre-prompt timeout",
@@ -29117,6 +29123,49 @@ workspace_path: &workspace,
         }
         assert!(!artifact_dir.join("review.md").exists());
         assert!(handoff.contains("fluent attempt run"));
+        store
+            .mutate_work_item("bootstrap-work", |item| {
+                crate::work_model::reopen_attempt(&mut item.attempts[0]);
+                Ok(())
+            })
+            .unwrap();
+        run_review_task_with_coder(
+            WorkTaskRunConfig {
+                project_root,
+                store: &store,
+                work_item_id: "bootstrap-work",
+                attempt_id: "bootstrap-attempt",
+                task_id: &task_id,
+                resolver: &resolver,
+                extra_args: &[],
+                no_sandbox: true,
+                store_lock: None,
+            },
+            Some(&make_coder),
+            &FilesystemReviewerCacheAdmission,
+            &report_reviewer_cache,
+        )
+        .expect("a later successful launch completes the same review");
+        let saved = store.read_work_item("bootstrap-work").unwrap();
+        assert_eq!(*launches.lock().unwrap(), 4);
+        assert_eq!(saved.attempts[0].tasks.len(), 1);
+        assert_eq!(saved.attempts[0].tasks[0].id, task_id);
+        assert_eq!(saved.attempts[0].tasks[0].status, TaskStatus::Complete);
+        assert_eq!(
+            saved.attempts[0]
+                .artifacts
+                .iter()
+                .filter(|artifact| artifact.path.ends_with("/review.md"))
+                .count(),
+            1
+        );
+        for index in 1..=3 {
+            assert!(
+                artifact_dir
+                    .join(format!("bootstrap-failure-{index}.log"))
+                    .is_file()
+            );
+        }
     }
 
     #[test]

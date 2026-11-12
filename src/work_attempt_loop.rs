@@ -29688,6 +29688,120 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
     }
 
     #[test]
+    fn codex_bootstrap_review_resume_preserves_candidate_and_gates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = make_interpret_reviews_fixture(tmp.path(), "PASS", None);
+        let mut item = remove_round_tester(tmp.path(), &store);
+        let output = item.attempts[0].tasks[0].output.clone().unwrap();
+        let review_id = item.attempts[0].tasks[1].id.clone();
+        let area = tmp.path().join(
+            &item.attempts[0].tasks[1]
+                .artifact_area
+                .as_ref()
+                .unwrap()
+                .path,
+        );
+        fs::remove_file(area.join("review.md")).unwrap();
+        fs::write(
+            area.join("native-provider-stderr.log"),
+            "first bootstrap timeout",
+        )
+        .unwrap();
+        for task in &mut item.attempts[0].tasks[1..] {
+            task.status = TaskStatus::Complete;
+        }
+        item.attempts[0].tasks[1].status = TaskStatus::Executing;
+        item.attempts[0].tasks[1].depends_on = Some("missing-predecessor".into());
+        item.attempts[0].status = AttemptStatus::Reviewing;
+        store.write_work_item(&item).unwrap();
+        crate::work_task_executor::pause_bootstrap_review_for_test(
+            &store,
+            tmp.path(),
+            "work-1",
+            "attempt-1",
+            &review_id,
+        )
+        .unwrap();
+        let resolver = ContentResolver::new(Some(tmp.path()));
+        let error = run_attempt(WorkAttemptRunConfig {
+            project_root: tmp.path(),
+            store: &store,
+            work_item_id: "work-1",
+            attempt_id: "attempt-1",
+            resolver: &resolver,
+            extra_args: &[],
+            no_sandbox: true,
+            tester_no_sandbox: false,
+            resume_cancellation_requested_at: None,
+            coder_mapping_inputs: None,
+            learner_run_coder: None,
+        })
+        .expect_err(
+            "the public resume reopens the pause before the blocked dependency stops dispatch",
+        );
+        assert!(
+            error.to_string().contains("no planned transition"),
+            "{error:#}"
+        );
+        let reopened = store.read_work_item("work-1").unwrap();
+        assert_eq!(reopened.attempts[0].tasks[1].status, TaskStatus::Planned);
+        assert_eq!(
+            reopened.attempts[0].tasks[0].output.as_ref().unwrap(),
+            &output
+        );
+        assert!(
+            reopened.attempts[0].tasks[2..]
+                .iter()
+                .all(|task| task.status == TaskStatus::Complete)
+        );
+        assert_eq!(
+            fs::read_to_string(area.join("native-provider-stderr.log")).unwrap(),
+            "first bootstrap timeout"
+        );
+        assert!(reopened.merge_candidates.is_empty());
+        // A successful retry supplies exactly the missing verdict. Ordinary review
+        // interpretation must still schedule the exact-candidate final Tester.
+        fs::write(area.join("review.md"), "Verdict: PASS\n").unwrap();
+        store
+            .mutate_work_item("work-1", |item| {
+                item.attempts[0].tasks[1].status = TaskStatus::Complete;
+                item.attempts[0].tasks[1].depends_on = None;
+                item.attempts[0].status = AttemptStatus::Reviewing;
+                Ok(())
+            })
+            .unwrap();
+        let item = store.read_work_item("work-1").unwrap();
+        let outcome = interpret_reviews(tmp.path(), &store, item, "attempt-1", true, None).unwrap();
+        assert!(matches!(
+            outcome,
+            WorkAttemptRunOutcome::PlannedFinalTester { .. }
+        ));
+        let saved = store.read_work_item("work-1").unwrap();
+        assert!(
+            saved.merge_candidates.is_empty(),
+            "Tester and Learner still gate readiness"
+        );
+        let tester = saved.attempts[0]
+            .tasks
+            .iter()
+            .find(|task| task.kind == TaskKind::Tester)
+            .unwrap();
+        assert_eq!(tester.status, TaskStatus::Planned);
+        assert_eq!(
+            tester.review_context.as_ref().unwrap().candidate_commit,
+            output.commit
+        );
+        assert_eq!(
+            saved.attempts[0]
+                .tasks
+                .iter()
+                .filter(|task| task.kind == TaskKind::Write)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn provider_pause_resumes_exact_unfinished_tasks() {
         let tmp = tempfile::tempdir().unwrap();
         let store = WorkModelStore::new(tmp.path());
