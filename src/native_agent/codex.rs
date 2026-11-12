@@ -4423,6 +4423,14 @@ mod tests {
                         request,
                         json!({"id": 7, "method": "initialize", "params": {}})
                     );
+                    socket
+                        .send(Message::Text(
+                            json!({
+                                "method": "thread/started", "params": {"thread": {"id": "assigned"}}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
                     let mut params = json!({
                         "status": status, "installationId": "installation", "serverName": "server"
                     });
@@ -4499,6 +4507,108 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "notifications extended the deadline: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn codex_bootstrap_rejects_invalid_control_or_model_activity() {
+        let valid = json!({
+            "method": "remoteControl/status/changed",
+            "params": {"status": "connected", "installationId": "i", "serverName": "s"}
+        });
+        let mut invalid = Vec::new();
+        for id in [Value::Null, json!(1), json!(99), json!("request")] {
+            let mut frame = valid.clone();
+            frame["id"] = id;
+            invalid.push(frame);
+        }
+        for field in ["status", "installationId", "serverName"] {
+            let mut missing = valid.clone();
+            missing["params"].as_object_mut().unwrap().remove(field);
+            invalid.push(missing);
+            for value in [Value::Null, json!(12), json!({}), json!([]), json!(false)] {
+                let mut frame = valid.clone();
+                frame["params"][field] = value;
+                invalid.push(frame);
+            }
+        }
+        for status in ["unknown", "Connected", "", "working"] {
+            let mut frame = valid.clone();
+            frame["params"]["status"] = json!(status);
+            invalid.push(frame);
+        }
+        let mut missing_params = valid.clone();
+        missing_params.as_object_mut().unwrap().remove("params");
+        invalid.push(missing_params);
+        for params in [Value::Null, json!([]), json!("connected"), json!(1)] {
+            let mut frame = valid.clone();
+            frame["params"] = params;
+            invalid.push(frame);
+        }
+        for environment in [json!(1), json!(false), json!([]), json!({})] {
+            let mut frame = valid.clone();
+            frame["params"]["environmentId"] = environment;
+            invalid.push(frame);
+        }
+        for method in [
+            "unknown/activity",
+            "remoteControl/status/read",
+            "item/started",
+            "item/agentMessage/delta",
+            "turn/started",
+            "turn/completed",
+        ] {
+            let mut frame = valid.clone();
+            frame["method"] = json!(method);
+            invalid.push(frame);
+        }
+        // Neither the envelope nor its params may hide activity or verdict evidence.
+        for field in ["delta", "item", "turn", "verdict", "result", "error"] {
+            for in_params in [false, true] {
+                let mut frame = valid.clone();
+                let target = if in_params {
+                    &mut frame["params"]
+                } else {
+                    &mut frame
+                };
+                target[field] = json!({"text": "model work"});
+                invalid.push(frame);
+            }
+        }
+        invalid.push(json!({"method": "thread/started", "id": 1, "params": {}}));
+        invalid.push(json!({"method": "thread/started", "params": null}));
+
+        for frame in invalid {
+            let (owner, provider) = UnixStream::pair().unwrap();
+            let frames = [valid.clone(), frame.clone(), json!({"id": 1, "result": {}})];
+            let fake = std::thread::spawn(move || {
+                let mut socket = tungstenite::accept(provider).unwrap();
+                socket.read().unwrap();
+                for frame in frames {
+                    if socket.send(Message::Text(frame.to_string())).is_err() {
+                        return;
+                    }
+                }
+                assert!(socket.read().is_err(), "must not resend the request");
+            });
+            let (mut owner, _) = tungstenite::client("ws://localhost/", owner).unwrap();
+            let result = request_before(
+                &mut owner,
+                1,
+                "initialize",
+                json!({}),
+                Instant::now() + Duration::from_secs(2),
+                Duration::from_millis(10),
+            );
+            drop(owner);
+            fake.join().unwrap();
+            let error = result.expect_err(&format!("accepted invalid frame: {frame}"));
+            assert!(
+                error.to_string().contains("activity or uncertain evidence"),
+                "{frame}: {error:#}"
+            );
+            let error = settle_bootstrap_timeout(Err(error), Ok(())).unwrap_err();
+            assert!(!error.is::<CodexBootstrapTimeout>(), "{frame}");
+        }
     }
 
     #[test]
