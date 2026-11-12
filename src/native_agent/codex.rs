@@ -4520,9 +4520,23 @@ mod tests {
     fn codex_bootstrap_rejects_invalid_control_or_model_activity() {
         let valid = json!({
             "method": "remoteControl/status/changed",
+            "emittedAtMs": 1_794_499_200_000_i64,
             "params": {"status": "connected", "installationId": "i", "serverName": "s"}
         });
         let mut invalid = Vec::new();
+        for timestamp in [
+            Value::Null,
+            json!(false),
+            json!("1794499200000"),
+            json!(1.5),
+            json!(1.0),
+            json!([]),
+            json!({}),
+        ] {
+            let mut frame = valid.clone();
+            frame["emittedAtMs"] = timestamp;
+            invalid.push(frame);
+        }
         for id in [Value::Null, json!(1), json!(99), json!("request")] {
             let mut frame = valid.clone();
             frame["id"] = id;
