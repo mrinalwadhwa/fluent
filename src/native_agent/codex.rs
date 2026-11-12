@@ -466,7 +466,10 @@ fn request_before(
                     .as_object()
                     .unwrap()
                     .keys()
-                    .all(|key| matches!(key.as_str(), "method" | "params"))
+                    .all(|key| matches!(key.as_str(), "method" | "params" | "emittedAtMs"))
+                && message
+                    .get("emittedAtMs")
+                    .is_none_or(|value| value.is_i64() || value.is_u64())
                 && params.as_object().is_some_and(|params| {
                     params.keys().all(|key| {
                         matches!(
@@ -4437,14 +4440,17 @@ mod tests {
                     if let Some(environment) = environment {
                         params["environmentId"] = environment;
                     }
-                    socket
-                        .send(Message::Text(
-                            json!({
-                                "method": "remoteControl/status/changed", "params": params
-                            })
-                            .to_string(),
-                        ))
-                        .unwrap();
+                    for timestamp in [None, Some(0), Some(-1), Some(1_794_499_200_000_i64)] {
+                        let mut notification = json!({
+                            "method": "remoteControl/status/changed", "params": params
+                        });
+                        if let Some(timestamp) = timestamp {
+                            notification["emittedAtMs"] = json!(timestamp);
+                        }
+                        socket
+                            .send(Message::Text(notification.to_string()))
+                            .unwrap();
+                    }
                     socket
                         .send(Message::Text(
                             json!({
@@ -4481,6 +4487,7 @@ mod tests {
             while Instant::now() < limit {
                 if socket.send(Message::Text(json!({
                     "method": "remoteControl/status/changed",
+                    "emittedAtMs": 1_794_499_200_000_i64,
                     "params": {"status": "connecting", "installationId": "i", "serverName": "s"}
                 }).to_string())).is_err() {
                     return;
