@@ -16,3 +16,11 @@ to have a different build.
 
 Keep the separate paths in shell harnesses and tests that inspect the declared
 Tester commands. Related: [[shared-service-ownership-spans-drain]].
+
+Direct `std::process::Command` launches in Rust fixtures must honor
+`FLUENT_BIN_OVERRIDE`, with `CARGO_BIN_EXE_fluent` as the fallback, just as
+`fluent_cmd()` does. Otherwise setup and execution can select different builds
+and runtime behavior. When a fixture must own unread pipes, retain that launch
+mechanism and select the executable consistently. A wrapper that records launches
+while running the actual fixtures can verify executable selection without
+weakening their pressure or completion assertions.

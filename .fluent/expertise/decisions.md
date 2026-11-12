@@ -1209,3 +1209,17 @@ candidate checkout after landing retires the Writer workspace. Ordinary
 recovery still requires the original managed workspace because it authorizes
 further execution. Keep this exception confined to the release verifier; see
 [[release-verification-uses-exact-clean-checkout]] for its validation boundary.
+
+## Keep reviewer bootstrap history under host authority
+
+Native Codex bootstrap recovery depends on the whole Review Task's launch
+history, not just the last adapter error. Keep `.codex-bootstrap-history` beside
+the host-owned Task record, outside provider-writable artifacts. Record unproven
+history before launch and publish settled-timeouts-only proof only after
+workspace confinement succeeds. Earlier ordinary failures, retained progress,
+and missing or malformed history for a previously started Task exclude recovery.
+This conservative boundary prevents a later startup timeout from hiding an
+earlier invocation's activity. See the [native Codex architecture contract](../../documentation/architecture.md)
+and `codex_bootstrap_recovery_rejects_prior_launches_and_retained_progress` in
+`src/work_task_executor.rs`. Related:
+[[reviewer-bootstrap-proof-spans-task-history]].
