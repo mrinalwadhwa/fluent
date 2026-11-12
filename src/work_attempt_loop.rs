@@ -15164,6 +15164,75 @@ mod tests {
     }
 
     #[test]
+    fn parallel_codex_bootstrap_timeouts_pause_without_round_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WorkModelStore::new(tmp.path());
+        let mut item = WorkItem::planned("bootstrap-wave", "Pause bootstrap wave");
+        item.add_initial_attempt("attempt-1").unwrap();
+        item.attempts[0].tasks[0].status = TaskStatus::Complete;
+        item.attempts[0].tasks[0].output = Some(TaskOutput {
+            workspace_id: "candidate".into(),
+            workspace_path: "candidate".into(),
+            source_branch: "work/attempt-1".into(),
+            base_commit: None,
+            commit: "candidate".into(),
+            no_change: None,
+            learner_canonicalization: None,
+        });
+
+        let ids = item
+            .add_next_review_tasks(
+                "attempt-1",
+                &[
+                    "behaviors",
+                    "architecture",
+                    "documentation",
+                    "skills",
+                    "tests",
+                ],
+            )
+            .unwrap();
+        item.attempts[0].status = AttemptStatus::Reviewing;
+        for task in &mut item.attempts[0].tasks[1..] {
+            task.status = TaskStatus::Executing;
+        }
+        store.create_work_item(&item).unwrap();
+        std::thread::scope(|scope| {
+            for id in &ids {
+                let store = &store;
+                let root = tmp.path();
+                scope.spawn(move || {
+                    crate::work_task_executor::pause_bootstrap_review_for_test(
+                        store,
+                        root,
+                        "bootstrap-wave",
+                        "attempt-1",
+                        id,
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        settle_parallel_review_task_failures(&store, "bootstrap-wave", "attempt-1", &ids).unwrap();
+        let saved = store.read_work_item("bootstrap-wave").unwrap();
+        let attempt = &saved.attempts[0];
+        assert_eq!(attempt.status, AttemptStatus::NeedsUser);
+        assert_eq!(attempt.pause_kind, Some(PauseKind::ProviderUnavailable));
+        assert_eq!(attempt.tasks.len(), 6);
+        for task in &attempt.tasks[1..] {
+            assert_eq!(task.status, TaskStatus::NeedsUser);
+            assert!(task.output.is_none());
+            assert!(
+                !tmp.path()
+                    .join(&task.artifact_area.as_ref().unwrap().path)
+                    .join("review.md")
+                    .exists()
+            );
+        }
+        assert!(saved.merge_candidates.is_empty());
+    }
+
+    #[test]
     fn parallel_review_failure_terminalizes_only_at_join_boundary() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = WorkModelStore::new(tmp.path());

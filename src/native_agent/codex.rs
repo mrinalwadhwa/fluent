@@ -387,6 +387,15 @@ pub(crate) fn settled_bootstrap_timeout_for_test() -> anyhow::Error {
 }
 
 #[cfg(test)]
+pub(crate) fn unsettled_bootstrap_timeout_for_test() -> anyhow::Error {
+    settle_bootstrap_timeout(
+        Err(anyhow::Error::new(BootstrapDeadlineExpired)),
+        Err(anyhow::anyhow!("terminal stop unconfirmed")),
+    )
+    .unwrap_err()
+}
+
+#[cfg(test)]
 fn request(
     socket: &mut WebSocket<UnixStream>,
     id: u64,
@@ -445,15 +454,27 @@ fn request_before(
             "Codex app-server response is oversized"
         );
         let message: Value = serde_json::from_str(&line)?;
+        ensure!(
+            message.is_object(),
+            "Codex bootstrap response is not an object"
+        );
         if let Some(method) = message["method"].as_str() {
             ensure!(
-                method == "thread/started",
+                method == "thread/started"
+                    && message.get("id").is_none()
+                    && message["params"].is_object(),
                 "Codex emitted activity or uncertain evidence during bootstrap: {method}"
             );
-        }
-        if message["id"].as_u64() != Some(id) {
             continue;
         }
+        ensure!(
+            message["id"].as_u64() == Some(id),
+            "Codex bootstrap response has an unexpected request id"
+        );
+        ensure!(
+            message.get("result").is_some() || message.get("error").is_some(),
+            "Codex bootstrap response omitted its result"
+        );
         ensure!(
             message.get("error").is_none(),
             "Codex app-server {method} failed: {}",
@@ -504,6 +525,11 @@ fn bootstrap_protocol_before(
         deadline,
         poll,
     )?;
+    socket.get_mut().set_write_timeout(Some(
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(BootstrapDeadlineExpired)?,
+    ))?;
     socket.send(Message::Text("{\"method\":\"initialized\"}".into()))?;
     let config = request_before(
         socket,
@@ -645,25 +671,47 @@ fn bootstrap_stream(
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .ok_or(BootstrapDeadlineExpired)?;
-    stream.set_read_timeout(Some(remaining))?;
+    stream.set_read_timeout(Some(poll.min(remaining)))?;
     stream.set_write_timeout(Some(remaining))?;
-    let (mut socket, _) = tungstenite::client::client_with_config(
+    let mut handshake = tungstenite::client::client_with_config(
         "ws://localhost/",
         stream,
         Some(native_websocket_config()),
-    )
-    .map_err(|error| match error {
-        tungstenite::HandshakeError::Failure(tungstenite::Error::Io(ref io))
-            if Instant::now() >= deadline
-                && matches!(
-                    io.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-        {
-            anyhow::Error::new(BootstrapDeadlineExpired)
+    );
+    let (mut socket, _) = loop {
+        match handshake {
+            Ok(connected) => break connected,
+            Err(tungstenite::HandshakeError::Interrupted(mut pending)) => {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(BootstrapDeadlineExpired)?;
+                pending
+                    .get_mut()
+                    .get_mut()
+                    .set_read_timeout(Some(poll.min(remaining)))?;
+                pending
+                    .get_mut()
+                    .get_mut()
+                    .set_write_timeout(Some(remaining))?;
+                // Resume the partially completed handshake on its original stream.
+                handshake = pending.handshake();
+            }
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Io(error)))
+                if Instant::now() >= deadline
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Err(BootstrapDeadlineExpired.into());
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "Codex app-server WebSocket handshake failed: {error}"
+                ));
+            }
         }
-        other => anyhow::anyhow!("Codex app-server WebSocket handshake failed: {other}"),
-    })?;
+    };
     let (thread_id, result, initialized) = bootstrap_protocol_before(
         &mut socket,
         workspace,
@@ -4296,6 +4344,79 @@ mod tests {
         .unwrap_err();
         assert!(!error.is::<CodexBootstrapTimeout>());
         assert!(format!("{error:#}").contains("cleanup unconfirmed"));
+    }
+
+    #[test]
+    fn codex_bootstrap_timeout_bounds_socket_and_handshake_waits() {
+        let workspace = tempfile::tempdir().unwrap();
+        let error = bootstrap_with_timeout(
+            &workspace.path().join("absent.sock"),
+            workspace.path(),
+            "gpt-assigned",
+            Some("medium"),
+            CoderSession::Ephemeral,
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(error.is::<BootstrapDeadlineExpired>());
+        let (owner, mut provider) = UnixStream::pair().unwrap();
+        let fake = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            provider.read_to_end(&mut bytes).unwrap();
+            assert!(String::from_utf8_lossy(&bytes).starts_with("GET / HTTP/1.1"));
+        });
+        let error = bootstrap_stream(
+            owner,
+            workspace.path(),
+            "gpt-assigned",
+            Some("medium"),
+            CoderSession::Ephemeral,
+            Instant::now() + Duration::from_millis(100),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(error.is::<BootstrapDeadlineExpired>(), "{error:#}");
+        fake.join().unwrap();
+        assert!(
+            settle_bootstrap_timeout(Err(error), Ok(()))
+                .unwrap_err()
+                .is::<CodexBootstrapTimeout>()
+        );
+    }
+
+    #[test]
+    fn codex_bootstrap_recovery_rejects_activity_and_malformed_frames() {
+        for message in [
+            "{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"work\"}}",
+            "{\"method\":\"item/started\",\"params\":{\"type\":\"commandExecution\"}}",
+            "{\"method\":\"unknown/activity\"}",
+            "malformed evidence",
+            "null",
+            "{\"id\":1}",
+            "{\"id\":99,\"result\":{}}",
+        ] {
+            let (owner, provider) = UnixStream::pair().unwrap();
+            let fake = std::thread::spawn(move || {
+                let mut socket = tungstenite::accept(provider).unwrap();
+                socket.read().unwrap();
+                socket.send(Message::Text(message.into())).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+            });
+            let (mut owner, _) = tungstenite::client("ws://localhost/", owner).unwrap();
+            let error = request_before(
+                &mut owner,
+                1,
+                "initialize",
+                json!({}),
+                Instant::now() + Duration::from_millis(100),
+                Duration::from_millis(10),
+            )
+            .unwrap_err();
+            let error = settle_bootstrap_timeout(Err(error), Ok(())).unwrap_err();
+            assert!(!error.is::<CodexBootstrapTimeout>(), "{message}");
+            fake.join().unwrap();
+        }
     }
 
     #[test]

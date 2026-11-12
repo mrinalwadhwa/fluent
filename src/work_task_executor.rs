@@ -3745,6 +3745,9 @@ fn acquire_task_provider_capacity(
 /// also bypasses this outer budget.
 fn should_retry_coder_error(result: &Result<()>) -> bool {
     result.is_err()
+        && !result.as_ref().err().is_some_and(|error| {
+            error.is::<crate::native_agent::codex::CodexBootstrapCleanupUnconfirmed>()
+        })
         && !result
             .as_ref()
             .err()
@@ -3908,6 +3911,15 @@ fn classify_task_failure(error: &anyhow::Error) -> TaskFailure {
 /// has produced its review artifact. Writer and post-artifact Reviewer errors
 /// remain ordinary failures because they are outside the launch frontier.
 fn classify_reviewer_launch_failure(error: &anyhow::Error, review_path: &Path) -> TaskFailure {
+    if error.is::<crate::native_agent::codex::CodexBootstrapTimeout>() {
+        return if !review_path.try_exists().unwrap_or(true) {
+            TaskFailure::ProviderUnavailable(format!(
+                "{error:#}. Run 'fluent attempt run' to retry this same Review Task in the same Attempt."
+            ))
+        } else {
+            TaskFailure::Generic
+        };
+    }
     if !review_path.exists()
         && let Some(provider) = error.downcast_ref::<crate::coder::ProviderArgumentError>()
     {
@@ -3917,6 +3929,19 @@ fn classify_reviewer_launch_failure(error: &anyhow::Error, review_path: &Path) -
     } else {
         classify_task_failure(error)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn pause_bootstrap_review_for_test(
+    store: &WorkModelStore,
+    project: &Path,
+    work: &str,
+    attempt: &str,
+    task: &str,
+) -> Result<()> {
+    let error = crate::native_agent::codex::settled_bootstrap_timeout_for_test();
+    let failure = classify_reviewer_launch_failure(&error, &project.join(task).join("review.md"));
+    mark_task_failed_attempt_needs_user(store, project, work, attempt, task, &failure, &|_, _| {})
 }
 
 fn provider_pause_error(
@@ -3943,6 +3968,8 @@ fn provider_pause_error(
                 || error.is::<crate::coder::CodexResponseLivenessExhaustedError>()
                 || error.is::<crate::coder::CodexResponseCleanupUnconfirmedError>()
                 || error.is::<crate::native_agent::pi_runner::PiNativeTaskError>()
+                || error.is::<crate::native_agent::codex::CodexBootstrapTimeout>()
+                || error.is::<crate::native_agent::codex::CodexBootstrapCleanupUnconfirmed>()
             {
                 return Err(error);
             }
@@ -13823,6 +13850,114 @@ mod tests {
     }
 
     #[test]
+    fn codex_reviewer_bootstrap_timeout_pauses_same_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WorkModelStore::new(tmp.path());
+        let mut item = WorkItem::planned("work-1", "Pause bootstrap timeout");
+        item.add_initial_attempt("attempt-1").unwrap();
+        item.attempts[0].tasks[0].status = TaskStatus::Complete;
+        item.attempts[0].tasks[0].output = Some(TaskOutput {
+            workspace_id: "candidate".into(),
+            workspace_path: "candidate".into(),
+            source_branch: "work/attempt-1".into(),
+            base_commit: None,
+            commit: "candidate".into(),
+            no_change: None,
+            learner_canonicalization: None,
+        });
+
+        item.add_review_tasks("attempt-1", &["architecture"])
+            .unwrap();
+        let task_id = item.attempts[0].tasks[1].id.clone();
+        store.create_work_item(&item).unwrap();
+        let result = provider_pause_error(
+            Err(crate::native_agent::codex::settled_bootstrap_timeout_for_test()),
+            CoderKind::Codex,
+            None,
+        );
+        assert!(
+            should_retry_coder_error(&result),
+            "bootstrap uses the bounded outer retries"
+        );
+        assert_eq!(max_task_retries(), 2);
+        let failure = classify_reviewer_launch_failure(
+            result.as_ref().unwrap_err(),
+            &tmp.path().join("review.md"),
+        );
+        assert!(
+            matches!(&failure, TaskFailure::ProviderUnavailable(message) if message.contains("startup timed out"))
+        );
+        mark_task_failed_attempt_needs_user(
+            &store,
+            tmp.path(),
+            "work-1",
+            "attempt-1",
+            &task_id,
+            &failure,
+            &|_, _| {},
+        )
+        .unwrap();
+        let stored = store.read_work_item("work-1").unwrap();
+        assert_eq!(stored.attempts[0].tasks.len(), 2);
+        assert_eq!(stored.attempts[0].tasks[1].id, task_id);
+        assert_eq!(stored.attempts[0].tasks[1].status, TaskStatus::NeedsUser);
+        assert_eq!(
+            stored.attempts[0].pause_kind,
+            Some(PauseKind::ProviderUnavailable)
+        );
+        assert!(stored.attempts[0].tasks[1].output.is_none());
+        let handoff = fs::read_to_string(tmp.path().join(work_artifact_path(
+            "work-1",
+            "attempt-1",
+            "needs-user.md",
+        )))
+        .unwrap();
+        assert!(handoff.contains("fluent attempt run"));
+        assert!(handoff.contains("startup timed out"));
+    }
+
+    #[test]
+    fn codex_bootstrap_recovery_rejects_progress_or_uncertain_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let review = tmp.path().join("review.md");
+        let error = crate::native_agent::codex::settled_bootstrap_timeout_for_test();
+        assert!(
+            matches!(classify_task_failure(&error), TaskFailure::Generic),
+            "only Review Tasks admit bootstrap recovery"
+        );
+        fs::write(&review, "Verdict: pass\n").unwrap();
+        assert!(matches!(
+            classify_reviewer_launch_failure(&error, &review),
+            TaskFailure::Generic
+        ));
+        fs::remove_file(&review).unwrap();
+        let result = provider_pause_error(
+            Err(crate::native_agent::codex::unsettled_bootstrap_timeout_for_test()),
+            CoderKind::Codex,
+            None,
+        );
+        assert!(
+            !should_retry_coder_error(&result),
+            "uncertain cleanup must not launch a peer"
+        );
+        assert!(matches!(
+            classify_reviewer_launch_failure(result.as_ref().unwrap_err(), &review),
+            TaskFailure::Generic
+        ));
+        for detail in [
+            "Resource temporarily unavailable (os error 35)",
+            "bootstrap timeout cleanup unconfirmed",
+            "post-prompt transport failed",
+            "malformed bootstrap evidence",
+        ] {
+            assert!(matches!(
+                classify_reviewer_launch_failure(&anyhow::anyhow!("{detail}"), &review),
+                TaskFailure::Generic
+            ));
+        }
+    }
+
+    #[test]
     fn provider_unavailable_pauses_exact_task_without_writer_charge() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = WorkModelStore::new(tmp.path());
@@ -17918,6 +18053,54 @@ mod tests {
             )
             .unwrap();
             Ok(1)
+        }
+
+        fn run_interactive(
+            &self,
+            _system_prompt: &str,
+            _working_dir: &Path,
+            _extra_args: &[String],
+            _extra_env: &[(String, String)],
+        ) -> Result<i32> {
+            unreachable!("the review route never runs interactively")
+        }
+    }
+
+    struct BootstrapTimeoutCoder {
+        launches: Arc<Mutex<usize>>,
+    }
+
+    impl crate::coder::Coder for BootstrapTimeoutCoder {
+        fn run(
+            &self,
+            _prompt: &str,
+            _system_prompt: &str,
+            _working_dir: &Path,
+            _extra_args: &[String],
+            _extra_env: &[(String, String)],
+            _transcript_file: Option<&Path>,
+        ) -> Result<i32> {
+            unreachable!("the review route launches through run_captured")
+        }
+
+        fn run_captured(
+            &self,
+            _prompt: &str,
+            _system_prompt: &str,
+            _working_dir: &Path,
+            _extra_args: &[String],
+            _extra_env: &[(String, String)],
+            _capture: Option<&crate::coder::TranscriptCapture<'_>>,
+        ) -> Result<i32> {
+            let mut launches = self.launches.lock().unwrap();
+            *launches += 1;
+            let parent = _capture.unwrap().path().parent().unwrap();
+            fs::write(
+                parent.join(format!("bootstrap-failure-{launches}.log")),
+                "settled pre-prompt timeout",
+            )
+            .unwrap();
+            Err(crate::native_agent::codex::settled_bootstrap_timeout_for_test())
         }
 
         fn run_interactive(
@@ -28797,6 +28980,110 @@ workspace_path: &workspace,
             !capture.effectively_sandboxed(requested_no_sandbox),
             "capture honors --no-sandbox and runs unconfined"
         );
+    }
+
+    #[test]
+    fn codex_bootstrap_timeout_retries_through_review_execution() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project_root = tmp.path();
+        crate::git::run(project_root, &["init", "-q", "-b", "main"], "init fixture").unwrap();
+        crate::git::run(
+            project_root,
+            &["config", "user.email", "t@t.co"],
+            "configure fixture",
+        )
+        .unwrap();
+        crate::git::run(
+            project_root,
+            &["config", "user.name", "t"],
+            "configure fixture",
+        )
+        .unwrap();
+        fs::write(project_root.join("tracked.txt"), "baseline").unwrap();
+        crate::git::run(project_root, &["add", "."], "add fixture").unwrap();
+        crate::git::run(
+            project_root,
+            &["commit", "-q", "-m", "Add fixture"],
+            "commit fixture",
+        )
+        .unwrap();
+        let head =
+            crate::git::run_stdout(project_root, &["rev-parse", "HEAD"], "resolve head").unwrap();
+        let store = WorkModelStore::new(project_root);
+        let mut item = WorkItem {
+            id: "bootstrap-work".to_string(),
+            title: "Pause reviewer bootstrap timeout".to_string(),
+            ..Default::default()
+        };
+        item.add_review_only_attempt(
+            "bootstrap-attempt",
+            &["architecture"],
+            "main",
+            head.trim(),
+            true,
+        )
+        .unwrap();
+        item.attempts[0].coder_mapping.review.coder = CoderKind::Claude;
+        let task_id = item.attempts[0].tasks[0].id.clone();
+        store.create_work_item(&item).unwrap();
+        let resolver = ContentResolver::new(Some(project_root));
+        let launches = Arc::new(Mutex::new(0));
+        let launches_for_coder = Arc::clone(&launches);
+        let make_coder = move |_sandbox| {
+            Box::new(BootstrapTimeoutCoder {
+                launches: Arc::clone(&launches_for_coder),
+            }) as Box<dyn crate::coder::Coder>
+        };
+
+        run_review_task_with_coder(
+            WorkTaskRunConfig {
+                project_root,
+                store: &store,
+                work_item_id: "bootstrap-work",
+                attempt_id: "bootstrap-attempt",
+                task_id: &task_id,
+                resolver: &resolver,
+                extra_args: &[],
+                no_sandbox: true,
+                store_lock: None,
+            },
+            Some(&make_coder),
+            &FilesystemReviewerCacheAdmission,
+            &report_reviewer_cache,
+        )
+        .expect_err("bootstrap retry exhaustion pauses the same Review Task");
+
+        assert_eq!(*launches.lock().unwrap(), 3);
+        let stored = store.read_work_item("bootstrap-work").unwrap();
+        let attempt = &stored.attempts[0];
+        assert_eq!(attempt.status, AttemptStatus::NeedsUser);
+        assert_eq!(attempt.pause_kind, Some(PauseKind::ProviderUnavailable));
+        assert_eq!(attempt.tasks[0].status, TaskStatus::NeedsUser);
+        let artifact_dir = project_root.join(
+            attempt.tasks[0]
+                .artifact_area
+                .as_ref()
+                .unwrap()
+                .path
+                .clone(),
+        );
+        assert!(!artifact_dir.join("review.md").exists());
+        let handoff = fs::read_to_string(project_root.join(work_artifact_path(
+            "bootstrap-work",
+            "bootstrap-attempt",
+            "needs-user.md",
+        )))
+        .unwrap();
+        assert!(handoff.contains("startup timed out"));
+        for index in 1..=3 {
+            assert!(
+                artifact_dir
+                    .join(format!("bootstrap-failure-{index}.log"))
+                    .is_file()
+            );
+        }
+        assert!(!artifact_dir.join("review.md").exists());
+        assert!(handoff.contains("fluent attempt run"));
     }
 
     #[test]

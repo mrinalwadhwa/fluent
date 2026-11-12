@@ -187,6 +187,17 @@ conversation and turn IDs, and admitted input sequence. The transcript feed and
 usage reader recognize these records alongside existing headless transcripts.
 Writer continuation reads the assigned provider conversation ID from native
 evidence; a later terminal generation or unrelated notification cannot change it.
+Native Codex bootstrap has one 60-second deadline across socket creation,
+the WebSocket handshake, initialization, configuration, and thread start or
+resume. Socket read timeouts poll the original request without resending it.
+After the existing two Task retries, a reviewer startup timeout pauses the same
+Review Task as `provider-unavailable` only when no prompt or model activity
+occurred, terminal cleanup succeeded, and no review artifact exists. Resume with
+`fluent attempt run` after restoring provider readiness. Each launch retains its
+provider stderr archive. Unconfirmed cleanup, uncertain bootstrap evidence, and
+post-prompt errors retain their applicable failure paths. This contract does not
+reclassify historical failed Attempts or bypass review, final Tester, or Learner
+gates.
 The Task declares role `author`, copies explicit Work Item instructions
 or derives instructions from Work Item planning context into optional
 `Task.instructions`, and declares one writable workspace reference at
