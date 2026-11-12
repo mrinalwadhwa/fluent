@@ -2290,7 +2290,7 @@ fn run_review_task_with_coder(
         Some(transcript.clone()),
     );
     let mut retries = 0;
-    while should_retry_coder_error(&run_result) && retries < max_task_retries() {
+    while should_retry_reviewer_error(&run_result, &review_path) && retries < max_task_retries() {
         if let Err(error) = ensure_task_attempt_not_canceled(&config) {
             run_result = Err(error);
             break;
@@ -3789,6 +3789,17 @@ fn should_retry_coder_error(result: &Result<()>) -> bool {
             .is_some_and(|error| error.is::<crate::coder::ProviderArgumentError>())
 }
 
+/// Keep an existing or uncertain review artifact outside bootstrap relaunches.
+fn should_retry_reviewer_error(result: &Result<()>, review_path: &Path) -> bool {
+    should_retry_coder_error(result)
+        && (!result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is::<crate::native_agent::codex::CodexBootstrapTimeout>())
+            || matches!(fs::symlink_metadata(review_path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound))
+}
+
 /// How a Task's terminal failure should be recorded in durable Attempt state and
 /// resumed. The classification decides the pause kind, the operator handoff, and
 /// whether a supported resume may retry.
@@ -3912,7 +3923,9 @@ fn classify_task_failure(error: &anyhow::Error) -> TaskFailure {
 /// remain ordinary failures because they are outside the launch frontier.
 fn classify_reviewer_launch_failure(error: &anyhow::Error, review_path: &Path) -> TaskFailure {
     if error.is::<crate::native_agent::codex::CodexBootstrapTimeout>() {
-        return if !review_path.try_exists().unwrap_or(true) {
+        return if matches!(fs::symlink_metadata(review_path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
             TaskFailure::ProviderUnavailable(format!(
                 "{error:#}. Run 'fluent attempt run' to retry this same Review Task in the same Attempt."
             ))
@@ -13929,6 +13942,26 @@ mod tests {
         assert!(matches!(
             classify_reviewer_launch_failure(&error, &review),
             TaskFailure::Generic
+        ));
+        assert!(
+            !should_retry_reviewer_error(
+                &Err(crate::native_agent::codex::settled_bootstrap_timeout_for_test()),
+                &review,
+            ),
+            "a recorded verdict must survive the bootstrap retry loop"
+        );
+        fs::remove_file(&review).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("missing-verdict"), &review).unwrap();
+        assert!(
+            matches!(
+                classify_reviewer_launch_failure(&error, &review),
+                TaskFailure::Generic
+            ),
+            "a dangling review artifact is uncertain evidence"
+        );
+        assert!(!should_retry_reviewer_error(
+            &Err(crate::native_agent::codex::settled_bootstrap_timeout_for_test()),
+            &review,
         ));
         fs::remove_file(&review).unwrap();
         let result = provider_pause_error(
