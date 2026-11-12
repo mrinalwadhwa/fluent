@@ -26,6 +26,9 @@ writer, failing the test.
 
 ## Mechanism
 
+- Honor `FLUENT_BIN_OVERRIDE` when selecting the executable, as fixture setup
+  does. The canonical Tester builds production and test-support binaries in
+  separate targets; mixing those paths can exercise different runtime behavior.
 - Launch the writer with `std::process::Command` (not `assert_cmd`) so
   the test owns the child's pipes. Pipe stderr and **never read it** —
   that is the pressure condition the regression is about.
@@ -41,7 +44,9 @@ writer, failing the test.
 ## Example
 
 ```rust
-let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fluent"))
+let executable = std::env::var_os("FLUENT_BIN_OVERRIDE")
+    .unwrap_or_else(|| env!("CARGO_BIN_EXE_fluent").into());
+let mut child = std::process::Command::new(executable)
     .args(["task", "run", "work-1", "attempt-1", "attempt-1-write-1", "--no-sandbox"])
     .env("PATH", mock_path(&bin_dir))
     .stdout(Stdio::piped())

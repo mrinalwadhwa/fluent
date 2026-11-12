@@ -22258,6 +22258,50 @@ fn wait_with_timeout(
 
 #[cfg(unix)]
 #[test]
+fn console_fixtures_honor_configured_fluent_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let wrapper = tmp.path().join("selected-fluent");
+    let trace = tmp.path().join("task-launches");
+    let selected = std::env::var_os("FLUENT_BIN_OVERRIDE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_fluent").into());
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    fs::write(&wrapper, format!(
+        "#!/bin/sh\nif [ \"$1 $2\" = \"task run\" ]; then printf '%s\\n' \"$5\" >> {}; fi\nexec {} \"$@\"\n",
+        quote(&trace), quote(Path::new(&selected)),
+    )).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Run the actual pressure fixtures in child test processes. Only the
+    // selected Fluent executable is wrapped; their unread pipes, real Writer
+    // route, mock provider output, and completion assertions remain intact.
+    for name in [
+        "writer_completes_when_oversized_transcript_record_cannot_be_mirrored",
+        "writer_completes_under_sustained_previews_on_an_unread_console",
+    ] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("FLUENT_BIN_OVERRIDE", &wrapper)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let launches = fs::read_to_string(trace).unwrap_or_default();
+    assert_eq!(
+        launches.lines().collect::<Vec<_>>(),
+        ["attempt-1-write-1", "attempt-1-write-1"],
+        "both unread-console Writers must use the same configured executable as fixture setup"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn writer_completes_when_oversized_transcript_record_cannot_be_mirrored() {
     // Reproduce the original failure comfortably above any plausible host pipe
     // capacity: a transcript record larger than 1 MiB followed by another
@@ -22296,7 +22340,11 @@ exit 0
     // drained, so the console sink cannot be emptied while the coder streams its
     // oversized record. stdout is drained on a thread: it carries unrelated
     // inherited coder output and is not the console path under test.
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fluent"));
+    // Match fluent_cmd() so canonical setup and execution use the selected
+    // test-support binary rather than mixing independently built executables.
+    let binary = std::env::var_os("FLUENT_BIN_OVERRIDE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_fluent").into());
+    let mut command = std::process::Command::new(binary);
     command
         .current_dir(&main_dir)
         .args([
@@ -22398,7 +22446,11 @@ exit 0
 
     // Pipe stderr and never drain it: that is the saturated-console condition.
     // stdout is drained on a thread; it carries unrelated inherited output.
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fluent"));
+    // Match fluent_cmd() so canonical setup and execution use the selected
+    // test-support binary rather than mixing independently built executables.
+    let binary = std::env::var_os("FLUENT_BIN_OVERRIDE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_fluent").into());
+    let mut command = std::process::Command::new(binary);
     command
         .current_dir(&main_dir)
         .args([
