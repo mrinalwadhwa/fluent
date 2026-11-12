@@ -312,7 +312,7 @@ pub fn pane_script(
     )?;
     let client_exit_tmp = client_exit.with_extension("tmp");
     Ok(format!(
-        "#!/bin/sh\nset -eu\numask 077\n{} >{} 2>&1 &\nserver=$!\nfor n in $(seq 1 200); do\n  [ -S {} ] && break\n  kill -0 \"$server\" 2>/dev/null || exit 1\n  sleep 0.05\ndone\n[ -S {} ] || exit 1\nfor n in $(seq 1 1200); do\n  [ -f {} ] && break\n  kill -0 \"$server\" 2>/dev/null || exit 1\n  sleep 0.05\ndone\n[ -f {} ] || exit 1\nassigned_thread=$(cat {})\nassigned_generation=$(cat {})\n[ -n \"$assigned_thread\" ] && [ -n \"$assigned_generation\" ] || exit 1\nif {}; then client_status=0; else client_status=$?; fi\nprintf '%s\\t%s\\t%d\\n' \"$assigned_generation\" \"$assigned_thread\" \"$client_status\" >{}\nmv {} {}\n# Keep the pane briefly so its final native display can be classified.\nsleep 5\nexit \"$client_status\"\n",
+        "#!/bin/sh\nset -eu\numask 077\n{} >{} 2>&1 &\nserver=$!\nfor n in $(seq 1 1200); do\n  [ -S {} ] && break\n  kill -0 \"$server\" 2>/dev/null || exit 1\n  sleep 0.05\ndone\n[ -S {} ] || exit 1\nfor n in $(seq 1 1200); do\n  [ -f {} ] && break\n  kill -0 \"$server\" 2>/dev/null || exit 1\n  sleep 0.05\ndone\n[ -f {} ] || exit 1\nassigned_thread=$(cat {})\nassigned_generation=$(cat {})\n[ -n \"$assigned_thread\" ] && [ -n \"$assigned_generation\" ] || exit 1\nif {}; then client_status=0; else client_status=$?; fi\nprintf '%s\\t%s\\t%d\\n' \"$assigned_generation\" \"$assigned_thread\" \"$client_status\" >{}\nmv {} {}\n# Keep the pane briefly so its final native display can be classified.\nsleep 5\nexit \"$client_status\"\n",
         command_line(&server)?,
         quote(&provider_log.display().to_string()),
         quote(&app_socket.display().to_string()),
@@ -328,16 +328,114 @@ pub fn pane_script(
     ))
 }
 
+/// Proof created only after a pre-prompt bootstrap deadline and terminal stop.
+#[derive(Debug)]
+pub struct CodexBootstrapTimeout {
+    _settled: (),
+}
+
+impl std::fmt::Display for CodexBootstrapTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "native Codex startup timed out before prompt delivery; provider execution settled",
+        )
+    }
+}
+impl std::error::Error for CodexBootstrapTimeout {}
+
+/// A bootstrap timeout whose terminal could not be proven stopped.
+#[derive(Debug)]
+pub struct CodexBootstrapCleanupUnconfirmed(String);
+impl std::fmt::Display for CodexBootstrapCleanupUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CodexBootstrapCleanupUnconfirmed {}
+
+#[derive(Debug)]
+struct BootstrapDeadlineExpired;
+impl std::fmt::Display for BootstrapDeadlineExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native Codex bootstrap deadline expired")
+    }
+}
+impl std::error::Error for BootstrapDeadlineExpired {}
+
+fn settle_bootstrap_timeout(outcome: Result<()>, stop: Result<()>) -> Result<()> {
+    match (outcome, stop) {
+        (Err(error), Ok(())) if error.is::<BootstrapDeadlineExpired>() => {
+            Err(anyhow::Error::new(CodexBootstrapTimeout { _settled: () }).context(error))
+        }
+        (Err(error), Err(stop)) if error.is::<BootstrapDeadlineExpired>() => {
+            Err(CodexBootstrapCleanupUnconfirmed(format!(
+                "{error:#}; native Codex terminal cleanup unconfirmed: {stop:#}"
+            ))
+            .into())
+        }
+        (Err(error), Err(stop)) => Err(error.context(format!(
+            "native Codex terminal cleanup unconfirmed: {stop:#}"
+        ))),
+        (outcome, Ok(())) => outcome,
+        (Ok(()), Err(stop)) => Err(stop),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn settled_bootstrap_timeout_for_test() -> anyhow::Error {
+    settle_bootstrap_timeout(Err(anyhow::Error::new(BootstrapDeadlineExpired)), Ok(())).unwrap_err()
+}
+
+#[cfg(test)]
 fn request(
     socket: &mut WebSocket<UnixStream>,
     id: u64,
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    request_before(
+        socket,
+        id,
+        method,
+        params,
+        Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(12),
+    )
+}
+
+fn request_before(
+    socket: &mut WebSocket<UnixStream>,
+    id: u64,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+    poll: Duration,
+) -> Result<Value> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or(BootstrapDeadlineExpired)?;
+    socket.get_mut().set_write_timeout(Some(remaining))?;
     let payload = json!({"id": id, "method": method, "params": params});
     socket.send(Message::Text(payload.to_string()))?;
     loop {
-        let frame = socket.read().context("reading Codex app-server response")?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(BootstrapDeadlineExpired)?;
+        socket
+            .get_mut()
+            .set_read_timeout(Some(poll.min(remaining)))?;
+        let frame = match socket.read() {
+            Ok(frame) => frame,
+            Err(tungstenite::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error).context("reading Codex app-server response"),
+        };
         let Message::Text(line) = frame else {
             ensure!(!frame.is_close(), "Codex app-server closed during {method}");
             continue;
@@ -347,6 +445,12 @@ fn request(
             "Codex app-server response is oversized"
         );
         let message: Value = serde_json::from_str(&line)?;
+        if let Some(method) = message["method"].as_str() {
+            ensure!(
+                method == "thread/started",
+                "Codex emitted activity or uncertain evidence during bootstrap: {method}"
+            );
+        }
         if message["id"].as_u64() != Some(id) {
             continue;
         }
@@ -359,6 +463,7 @@ fn request(
     }
 }
 
+#[cfg(test)]
 fn bootstrap_protocol(
     socket: &mut WebSocket<UnixStream>,
     workspace: &Path,
@@ -366,9 +471,29 @@ fn bootstrap_protocol(
     effort: Option<&str>,
     session: CoderSession<'_>,
 ) -> Result<(String, Value, Value)> {
+    bootstrap_protocol_before(
+        socket,
+        workspace,
+        model,
+        effort,
+        session,
+        Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(12),
+    )
+}
+
+fn bootstrap_protocol_before(
+    socket: &mut WebSocket<UnixStream>,
+    workspace: &Path,
+    model: &str,
+    effort: Option<&str>,
+    session: CoderSession<'_>,
+    deadline: Instant,
+    poll: Duration,
+) -> Result<(String, Value, Value)> {
     // The native TUI uses this same connection after bootstrap, including its
     // experimental thread and turn requests.
-    let initialized = request(
+    let initialized = request_before(
         socket,
         1,
         "initialize",
@@ -376,9 +501,18 @@ fn bootstrap_protocol(
             "clientInfo": {"name": "fluent-native-task", "version": env!("CARGO_PKG_VERSION")},
             "capabilities": {"experimentalApi": true}
         }),
+        deadline,
+        poll,
     )?;
     socket.send(Message::Text("{\"method\":\"initialized\"}".into()))?;
-    let config = request(socket, 2, "config/read", json!({"cwd": workspace}))?;
+    let config = request_before(
+        socket,
+        2,
+        "config/read",
+        json!({"cwd": workspace}),
+        deadline,
+        poll,
+    )?;
     let canonical = workspace
         .canonicalize()
         .context("resolve assigned Codex worktree")?;
@@ -417,16 +551,18 @@ fn bootstrap_protocol(
                 !thread_id.is_empty(),
                 "native Codex resume identity is empty"
             );
-            request(
+            request_before(
                 socket,
                 3,
                 "thread/resume",
                 json!({
                     "threadId": thread_id, "cwd": workspace,
                 }),
+                deadline,
+                poll,
             )?
         }
-        CoderSession::FreshPersistent | CoderSession::Ephemeral => request(
+        CoderSession::FreshPersistent | CoderSession::Ephemeral => request_before(
             socket,
             3,
             "thread/start",
@@ -441,6 +577,8 @@ fn bootstrap_protocol(
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
             }),
+            deadline,
+            poll,
         )?,
     };
     let thread_id = result["result"]["thread"]["id"]
@@ -462,25 +600,79 @@ fn bootstrap(
     effort: Option<&str>,
     session: CoderSession<'_>,
 ) -> Result<(String, Value, Value, WebSocket<UnixStream>)> {
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while !app_socket.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    bootstrap_with_timeout(
+        app_socket,
+        workspace,
+        model,
+        effort,
+        session,
+        Duration::from_secs(60),
+        Duration::from_secs(12),
+    )
+}
+
+fn bootstrap_with_timeout(
+    app_socket: &Path,
+    workspace: &Path,
+    model: &str,
+    effort: Option<&str>,
+    session: CoderSession<'_>,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<(String, Value, Value, WebSocket<UnixStream>)> {
+    let deadline = Instant::now() + timeout;
+    while !app_socket.exists() {
+        if Instant::now() >= deadline {
+            return Err(BootstrapDeadlineExpired.into());
+        }
+        std::thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    ensure!(
-        app_socket.exists(),
-        "Codex app-server did not create its private socket"
-    );
     let stream = UnixStream::connect(app_socket).context("connect to private Codex app-server")?;
-    stream.set_read_timeout(Some(Duration::from_secs(12)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(12)))?;
+    bootstrap_stream(stream, workspace, model, effort, session, deadline, poll)
+}
+
+fn bootstrap_stream(
+    stream: UnixStream,
+    workspace: &Path,
+    model: &str,
+    effort: Option<&str>,
+    session: CoderSession<'_>,
+    deadline: Instant,
+    poll: Duration,
+) -> Result<(String, Value, Value, WebSocket<UnixStream>)> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or(BootstrapDeadlineExpired)?;
+    stream.set_read_timeout(Some(remaining))?;
+    stream.set_write_timeout(Some(remaining))?;
     let (mut socket, _) = tungstenite::client::client_with_config(
         "ws://localhost/",
         stream,
         Some(native_websocket_config()),
     )
-    .map_err(|error| anyhow::anyhow!("Codex app-server WebSocket handshake failed: {error}"))?;
-    let (thread_id, result, initialized) =
-        bootstrap_protocol(&mut socket, workspace, model, effort, session)?;
+    .map_err(|error| match error {
+        tungstenite::HandshakeError::Failure(tungstenite::Error::Io(ref io))
+            if Instant::now() >= deadline
+                && matches!(
+                    io.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+        {
+            anyhow::Error::new(BootstrapDeadlineExpired)
+        }
+        other => anyhow::anyhow!("Codex app-server WebSocket handshake failed: {other}"),
+    })?;
+    let (thread_id, result, initialized) = bootstrap_protocol_before(
+        &mut socket,
+        workspace,
+        model,
+        effort,
+        session,
+        deadline,
+        poll,
+    )?;
     Ok((thread_id, result, initialized, socket))
 }
 
@@ -2117,9 +2309,11 @@ pub fn run(task: CodexNativeTask<'_>) -> Result<()> {
         File::open(&transcript)?.sync_all()?;
         Ok(())
     })();
-    if outcome.is_err() {
-        let _ = terminal.stop();
-    }
+    let outcome = if outcome.is_err() {
+        settle_bootstrap_timeout(outcome, terminal.stop())
+    } else {
+        outcome
+    };
     archive_native_result(outcome, &provider_log, artifact)
 }
 
@@ -4087,6 +4281,109 @@ mod tests {
             fs::read_to_string(unrelated).unwrap(),
             "[tui]\nnotifications = []\n"
         );
+    }
+
+    #[test]
+    fn codex_bootstrap_timeout_requires_settled_provider() {
+        let error =
+            settle_bootstrap_timeout(Err(anyhow::Error::new(BootstrapDeadlineExpired)), Ok(()))
+                .unwrap_err();
+        assert!(error.is::<CodexBootstrapTimeout>());
+        let error = settle_bootstrap_timeout(
+            Err(anyhow::Error::new(BootstrapDeadlineExpired)),
+            Err(anyhow::anyhow!("cleanup unconfirmed")),
+        )
+        .unwrap_err();
+        assert!(!error.is::<CodexBootstrapTimeout>());
+        assert!(format!("{error:#}").contains("cleanup unconfirmed"));
+    }
+
+    #[test]
+    fn codex_bootstrap_timeout_waits_on_original_request() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (owner, stream) = UnixStream::pair().unwrap();
+        let fake = std::thread::spawn(move || {
+            let mut socket = tungstenite::accept(stream).unwrap();
+            assert!(
+                socket
+                    .read()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .contains("initialize")
+            );
+            std::thread::sleep(Duration::from_millis(80));
+            socket
+                .send(Message::Text("{\"id\":1,\"result\":{}}".into()))
+                .unwrap();
+            assert!(
+                socket
+                    .read()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .contains("initialized")
+            );
+            answer_config_read(&mut socket, "gpt-assigned");
+            let start: Value =
+                serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
+            assert_eq!(start["method"], "thread/start");
+            std::thread::sleep(Duration::from_millis(80));
+            socket
+                .send(Message::Text(
+                    "{\"id\":3,\"result\":{\"thread\":{\"id\":\"assigned\"}}}".into(),
+                ))
+                .unwrap();
+        });
+        let result = bootstrap_stream(
+            owner,
+            workspace.path(),
+            "gpt-assigned",
+            Some("medium"),
+            CoderSession::Ephemeral,
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(result.0, "assigned");
+        fake.join().unwrap();
+    }
+
+    #[test]
+    fn codex_bootstrap_timeout_expires_without_response() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (owner, stream) = UnixStream::pair().unwrap();
+        let fake = std::thread::spawn(move || {
+            let mut socket = tungstenite::accept(stream).unwrap();
+            assert!(
+                socket
+                    .read()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .contains("initialize")
+            );
+            assert!(
+                socket.read().is_err(),
+                "deadline drops the provider connection"
+            );
+        });
+        let error = bootstrap_stream(
+            owner,
+            workspace.path(),
+            "gpt-assigned",
+            Some("medium"),
+            CoderSession::Ephemeral,
+            Instant::now() + Duration::from_millis(100),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(error.is::<BootstrapDeadlineExpired>());
+        assert!(
+            !error.is::<CodexBootstrapTimeout>(),
+            "cleanup must happen first"
+        );
+        fake.join().unwrap();
     }
 
     #[test]
