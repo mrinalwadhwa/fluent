@@ -1990,6 +1990,13 @@ fn run_review_task_with_coder(
     // candidate fails byte-identically before the reservation.
     let artifact_dir = resolve_managed_artifact_area_path(config.project_root, &artifact_area)?;
     let review_path = artifact_dir.join("review.md");
+    let retained_bootstrap_evidence_clean =
+        [artifact_dir.join("transcript.jsonl"), review_path.clone()]
+            .iter()
+            .all(|path| {
+                matches!(fs::symlink_metadata(path),
+        Err(error) if error.kind() == ErrorKind::NotFound)
+            });
     let review_inspection_path =
         artifact_dir.join(crate::review_inspection::REVIEW_INSPECTION_FILE);
     let input_artifacts =
@@ -2139,6 +2146,20 @@ fn run_review_task_with_coder(
     };
 
     let reviewer_coder = plan_coder_kind(&planned_item, config.attempt_id, TaskKind::Review)?;
+    // Keep host proof beside the Task record, outside the provider's writable
+    // artifact area. Existing Tasks without this proof remain conservative.
+    let bootstrap_history =
+        if (reviewer_coder == CoderKind::Codex && native_review) || coder_override.is_some() {
+            Some(
+                config
+                    .store
+                    .work_task_path(config.work_item_id, config.attempt_id, config.task_id)?
+                    .with_extension("codex-bootstrap-history"),
+            )
+        } else {
+            None
+        };
+
     // Preserve reviewer parallelism while the shared pool bounds actual provider
     // use across Attempts, processes, and projects.
     let _provider_lease = acquire_task_provider_capacity(&config, reviewer_coder, "Reviewer")?;
@@ -2169,7 +2190,7 @@ fn run_review_task_with_coder(
     // Executing. Materialization happens BEFORE the source-checkout review guard
     // snapshots the workspace; otherwise the guard treats these Fluent-managed files
     // as reviewer-induced changes when diffing against its baseline.
-    let item = with_reservation_rollback(
+    let (item, mut bootstrap_history) = with_reservation_rollback(
         config.store,
         config.work_item_id,
         config.attempt_id,
@@ -2190,7 +2211,17 @@ fn run_review_task_with_coder(
                 &format!("review-{role}"),
                 &review_skills_dir(config.project_root),
             )?;
-            Ok(item)
+            let history = bootstrap_history
+                .as_deref()
+                .map(|path| {
+                    ReviewBootstrapHistory::begin(
+                        path,
+                        plan.task.started_at.is_none(),
+                        retained_bootstrap_evidence_clean,
+                    )
+                })
+                .transpose()?;
+            Ok((item, history))
         },
     )?;
 
@@ -2263,45 +2294,8 @@ fn run_review_task_with_coder(
     // change between retries can never swap this role's capture mid-run.
     let pump_config = crate::transcript_pump::resolve_config(config.project_root);
     let transcript = artifact_dir.join("transcript.jsonl");
-    let mut run_result = provider_pause_error(
-        run_review_coder(
-            &item,
-            config.attempt_id,
-            config.task_id,
-            config.project_root,
-            &artifact_dir,
-            &review_path,
-            &readable_workspace_paths,
-            &input_artifacts,
-            attempt_kind.is_review_only_like(),
-            config.resolver,
-            config.extra_args,
-            reservation.coder,
-            config.no_sandbox && !native_review,
-            reservation.model.as_deref(),
-            reservation.effort.as_deref(),
-            &pump_config,
-            provider_readiness.codex_worker(),
-            sandbox_profile,
-            selected_reviewer_cache.as_deref(),
-            coder_override,
-        ),
-        reservation.coder,
-        Some(transcript.clone()),
-    );
-    let mut retries = 0;
-    while should_retry_reviewer_error(&run_result, &review_path) && retries < max_task_retries() {
-        if let Err(error) = ensure_task_attempt_not_canceled(&config) {
-            run_result = Err(error);
-            break;
-        }
-        retries += 1;
-        eprintln!(
-            "  Retrying coder (attempt {}/{})",
-            retries + 1,
-            max_task_retries() + 1
-        );
-        run_result = provider_pause_error(
+    let launch = || {
+        provider_pause_error(
             run_review_coder(
                 &item,
                 config.attempt_id,
@@ -2326,7 +2320,29 @@ fn run_review_task_with_coder(
             ),
             reservation.coder,
             Some(transcript.clone()),
+        )
+    };
+    let mut run_launch = || {
+        let result = launch();
+        match bootstrap_history.as_mut() {
+            Some(history) => history.observe(result, &artifact_dir),
+            None => result,
+        }
+    };
+    let mut run_result = run_launch();
+    let mut retries = 0;
+    while should_retry_reviewer_error(&run_result, &review_path) && retries < max_task_retries() {
+        if let Err(error) = ensure_task_attempt_not_canceled(&config) {
+            run_result = Err(error);
+            break;
+        }
+        retries += 1;
+        eprintln!(
+            "  Retrying coder (attempt {}/{})",
+            retries + 1,
+            max_task_retries() + 1
         );
+        run_result = run_launch();
     }
 
     // Compose the coder/pump primary with the workspace-confinement cleanup
@@ -2334,6 +2350,18 @@ fn run_review_task_with_coder(
     // failure must never mask or erase a coder/pump failure, and no raw `?` after
     // the reservation may leave the Task Executing.
     let cleanup_result = readable_workspaces.finish();
+    if cleanup_result.is_ok()
+        && let Some(history) = bootstrap_history.as_ref()
+        && let Err(error) = history.finish(&run_result)
+    {
+        let prior = run_result
+            .as_ref()
+            .err()
+            .map(|error| format!("{error:#}"))
+            .unwrap_or_default();
+        run_result = Err(error.context(format!("reviewer launch result: {prior}")));
+    }
+
     let outcome = finalize_review_outcome(
         &config,
         run_result,
@@ -3789,9 +3817,91 @@ fn should_retry_coder_error(result: &Result<()>) -> bool {
             .is_some_and(|error| error.is::<crate::coder::ProviderArgumentError>())
 }
 
+#[derive(Debug)]
+struct ReviewerBootstrapRecoveryIneligible(String);
+
+impl std::fmt::Display for ReviewerBootstrapRecoveryIneligible {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for ReviewerBootstrapRecoveryIneligible {}
+
+/// Keep host proof outside the provider's writable artifacts. Begin before the
+/// source guard snapshots host state, and finish only after confinement settles.
+struct ReviewBootstrapHistory {
+    path: PathBuf,
+    eligible: bool,
+}
+
+impl ReviewBootstrapHistory {
+    const SETTLED: &[u8] = b"settled-bootstrap-timeouts-only\n";
+    const UNPROVEN: &[u8] = b"unproven-review-launch\n";
+
+    fn begin(path: &Path, fresh_task: bool, retained_evidence_clean: bool) -> Result<Self> {
+        let (prior_safe, replace_history) = match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == Self::SETTLED.len() as u64 => {
+                let safe = fs::read(path).is_ok_and(|bytes| bytes == Self::SETTLED);
+                (safe, safe)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => (fresh_task, true),
+            _ => (false, false),
+        };
+        if replace_history {
+            crate::atomic_write::atomic_write(path, Self::UNPROVEN)
+                .context("record unproven Review Task before provider execution")?;
+            fs::File::open(path)?.sync_all()?;
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            eligible: prior_safe && retained_evidence_clean,
+        })
+    }
+
+    fn observe(&mut self, result: Result<()>, artifact_dir: &Path) -> Result<()> {
+        match result {
+            Err(error) if error.is::<crate::native_agent::codex::CodexBootstrapTimeout>() => {
+                let evidence_absent = ["transcript.jsonl", "review.md"].iter().all(|name| {
+                    matches!(fs::symlink_metadata(artifact_dir.join(name)),
+                        Err(error) if error.kind() == ErrorKind::NotFound)
+                });
+                if self.eligible && evidence_absent {
+                    Err(error)
+                } else {
+                    self.eligible = false;
+                    Err(ReviewerBootstrapRecoveryIneligible(format!(
+                        "Codex bootstrap recovery refused: earlier Review Task activity or launch evidence is unproven; {error:#}"
+                    )).into())
+                }
+            }
+            other => {
+                self.eligible = false;
+                other
+            }
+        }
+    }
+
+    fn finish(&self, result: &Result<()>) -> Result<()> {
+        if self.eligible
+            && result.as_ref().err().is_some_and(|error| {
+                error.is::<crate::native_agent::codex::CodexBootstrapTimeout>()
+            })
+        {
+            crate::atomic_write::atomic_write(&self.path, Self::SETTLED)
+                .context("record settled Review Task bootstrap timeouts")?;
+            fs::File::open(&self.path)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
 /// Keep an existing or uncertain review artifact outside bootstrap relaunches.
 fn should_retry_reviewer_error(result: &Result<()>, review_path: &Path) -> bool {
     should_retry_coder_error(result)
+        && !result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is::<ReviewerBootstrapRecoveryIneligible>())
         && (!result
             .as_ref()
             .err()
@@ -18099,6 +18209,62 @@ mod tests {
         }
     }
 
+    struct BootstrapProgressCoder {
+        launches: Arc<Mutex<usize>>,
+        initial_failure: Option<&'static str>,
+    }
+
+    impl crate::coder::Coder for BootstrapProgressCoder {
+        fn run(
+            &self,
+            _prompt: &str,
+            _system_prompt: &str,
+            _working_dir: &Path,
+            _extra_args: &[String],
+            _extra_env: &[(String, String)],
+            _transcript_file: Option<&Path>,
+        ) -> Result<i32> {
+            unreachable!("the review route launches through run_captured")
+        }
+
+        fn run_captured(
+            &self,
+            _prompt: &str,
+            _system_prompt: &str,
+            _working_dir: &Path,
+            _extra_args: &[String],
+            _extra_env: &[(String, String)],
+            _capture: Option<&crate::coder::TranscriptCapture<'_>>,
+        ) -> Result<i32> {
+            let mut launches = self.launches.lock().unwrap();
+            *launches += 1;
+            let parent = _capture.unwrap().path().parent().unwrap();
+            if *launches == 1
+                && let Some(detail) = self.initial_failure
+            {
+                if detail == "post-prompt activity" {
+                    fs::write(
+                        parent.join("transcript.jsonl"),
+                        "{\"method\":\"item/agentMessage/delta\"}\n",
+                    )
+                    .unwrap();
+                }
+                return Err(anyhow::anyhow!("{detail}"));
+            }
+            Err(crate::native_agent::codex::settled_bootstrap_timeout_for_test())
+        }
+
+        fn run_interactive(
+            &self,
+            _system_prompt: &str,
+            _working_dir: &Path,
+            _extra_args: &[String],
+            _extra_env: &[(String, String)],
+        ) -> Result<i32> {
+            unreachable!("the review route never runs interactively")
+        }
+    }
+
     struct BootstrapTimeoutCoder {
         launches: Arc<Mutex<usize>>,
     }
@@ -29019,6 +29185,200 @@ workspace_path: &workspace,
             !capture.effectively_sandboxed(requested_no_sandbox),
             "capture honors --no-sandbox and runs unconfined"
         );
+    }
+
+    #[test]
+    fn codex_bootstrap_recovery_rejects_prior_launches_and_retained_progress() {
+        for case in [
+            "post-prompt activity",
+            "malformed bootstrap evidence",
+            "uncertain bootstrap failure",
+            "resume-progress",
+            "resume-malformed",
+            "resume-uncertain",
+            "resume-pending",
+            "resume-corrupt",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let project_root = tmp.path();
+            crate::git::run(project_root, &["init", "-q", "-b", "main"], "init fixture").unwrap();
+            crate::git::run(
+                project_root,
+                &["config", "user.email", "t@t.co"],
+                "configure fixture",
+            )
+            .unwrap();
+            crate::git::run(
+                project_root,
+                &["config", "user.name", "t"],
+                "configure fixture",
+            )
+            .unwrap();
+            fs::write(project_root.join("tracked.txt"), "baseline").unwrap();
+            crate::git::run(project_root, &["add", "."], "add fixture").unwrap();
+            crate::git::run(
+                project_root,
+                &["commit", "-q", "-m", "Add fixture"],
+                "commit fixture",
+            )
+            .unwrap();
+            let head = crate::git::run_stdout(project_root, &["rev-parse", "HEAD"], "resolve head")
+                .unwrap();
+            let store = WorkModelStore::new(project_root);
+            let mut item = WorkItem {
+                id: "bootstrap-work".to_string(),
+                title: "Pause reviewer bootstrap timeout".to_string(),
+                ..Default::default()
+            };
+            item.add_review_only_attempt(
+                "bootstrap-attempt",
+                &["architecture"],
+                "main",
+                head.trim(),
+                true,
+            )
+            .unwrap();
+            item.attempts[0].coder_mapping.review.coder = CoderKind::Claude;
+            let task_id = item.attempts[0].tasks[0].id.clone();
+            store.create_work_item(&item).unwrap();
+            let resolver = ContentResolver::new(Some(project_root));
+            let launches = Arc::new(Mutex::new(0));
+            let launches_for_coder = Arc::clone(&launches);
+            let initial_failure = (!case.starts_with("resume-")).then_some(case);
+            let make_coder = move |_sandbox| {
+                Box::new(BootstrapProgressCoder {
+                    launches: Arc::clone(&launches_for_coder),
+                    initial_failure,
+                }) as Box<dyn crate::coder::Coder>
+            };
+
+            let first_error = run_review_task_with_coder(
+                WorkTaskRunConfig {
+                    project_root,
+                    store: &store,
+                    work_item_id: "bootstrap-work",
+                    attempt_id: "bootstrap-attempt",
+                    task_id: &task_id,
+                    resolver: &resolver,
+                    extra_args: &[],
+                    no_sandbox: true,
+                    store_lock: None,
+                },
+                Some(&make_coder),
+                &FilesystemReviewerCacheAdmission,
+                &report_reviewer_cache,
+            )
+            .expect_err("bootstrap retry exhaustion pauses the same Review Task");
+
+            if !case.starts_with("resume-") {
+                assert!(
+                    first_error.is::<ReviewerBootstrapRecoveryIneligible>(),
+                    "{case}: {first_error:#}"
+                );
+                assert_eq!(
+                    *launches.lock().unwrap(),
+                    2,
+                    "one ordinary failure followed by one bootstrap timeout"
+                );
+            }
+            if case.starts_with("resume-") {
+                assert_eq!(
+                    *launches.lock().unwrap(),
+                    3,
+                    "pure bootstrap timeouts keep their bounded retry budget"
+                );
+                let saved = store.read_work_item("bootstrap-work").unwrap();
+                assert_eq!(
+                    saved.attempts[0].pause_kind,
+                    Some(PauseKind::ProviderUnavailable)
+                );
+                let area = project_root.join(
+                    &saved.attempts[0].tasks[0]
+                        .artifact_area
+                        .as_ref()
+                        .unwrap()
+                        .path,
+                );
+                let history = store
+                    .work_task_path("bootstrap-work", "bootstrap-attempt", &task_id)
+                    .unwrap()
+                    .with_extension("codex-bootstrap-history");
+                assert!(
+                    !history.starts_with(&area),
+                    "provider artifacts cannot own host proof"
+                );
+                assert_eq!(fs::read(&history).unwrap(), ReviewBootstrapHistory::SETTLED);
+                if case == "resume-pending" || case == "resume-corrupt" {
+                    fs::write(
+                        &history,
+                        if case == "resume-pending" {
+                            ReviewBootstrapHistory::UNPROVEN
+                        } else {
+                            b"malformed proof"
+                        },
+                    )
+                    .unwrap();
+                } else if case != "resume-uncertain" {
+                    fs::write(area.join("transcript.jsonl"),
+                    if case == "resume-progress" { "{\"method\":\"item/started\",\"params\":{\"type\":\"commandExecution\"}}\n" } else { "malformed retained evidence\n" }
+                ).unwrap();
+                } else {
+                    // Missing current-run proof cannot certify earlier launches.
+                    if history.exists() {
+                        fs::remove_file(history).unwrap();
+                    }
+                }
+                store
+                    .mutate_work_item("bootstrap-work", |item| {
+                        crate::work_model::reopen_attempt(&mut item.attempts[0]);
+                        Ok(())
+                    })
+                    .unwrap();
+                let resume_error = run_review_task_with_coder(
+                    WorkTaskRunConfig {
+                        project_root,
+                        store: &store,
+                        work_item_id: "bootstrap-work",
+                        attempt_id: "bootstrap-attempt",
+                        task_id: &task_id,
+                        resolver: &resolver,
+                        extra_args: &[],
+                        no_sandbox: true,
+                        store_lock: None,
+                    },
+                    Some(&make_coder),
+                    &FilesystemReviewerCacheAdmission,
+                    &report_reviewer_cache,
+                )
+                .expect_err("retained progress or uncertain history forbids bootstrap recovery");
+                assert!(
+                    resume_error.is::<ReviewerBootstrapRecoveryIneligible>(),
+                    "{case}: {resume_error:#}"
+                );
+                assert_eq!(
+                    *launches.lock().unwrap(),
+                    4,
+                    "resume retries only the same review once before refusing recovery"
+                );
+            }
+            let saved = store.read_work_item("bootstrap-work").unwrap();
+            assert_eq!(
+                saved.attempts[0].tasks[0].status,
+                TaskStatus::Failed,
+                "{case}"
+            );
+            assert_ne!(
+                saved.attempts[0].pause_kind,
+                Some(PauseKind::ProviderUnavailable),
+                "{case}"
+            );
+            assert!(
+                saved.attempts[0]
+                    .artifacts
+                    .iter()
+                    .all(|a| !a.path.ends_with("/review.md"))
+            );
+        }
     }
 
     #[test]

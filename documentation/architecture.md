@@ -198,6 +198,13 @@ provider stderr archive. Unconfirmed cleanup, uncertain bootstrap evidence, and
 post-prompt errors retain their applicable failure paths. This contract does not
 reclassify historical failed Attempts or bypass review, final Tester, or Learner
 gates.
+The Task executor retains bootstrap eligibility across all reviewer launches.
+Before executing a native Codex review, it records an unproven launch beside the
+host-owned Task record, outside the provider's writable artifact area. Only a
+sequence consisting entirely of settled bootstrap timeouts may restore that
+proof, after workspace confinement succeeds. Any earlier error or retained
+transcript prevents a later timeout from becoming a bootstrap recovery pause.
+Resume also rejects missing or malformed proof for a previously started Task.
 The Task declares role `author`, copies explicit Work Item instructions
 or derives instructions from Work Item planning context into optional
 `Task.instructions`, and declares one writable workspace reference at
