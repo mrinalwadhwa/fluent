@@ -200,6 +200,7 @@
 - [shell-printed-commands-quote-paths](shell-printed-commands-quote-paths.md) — Shell paths interpolated into user-facing commands must be escaped with printf %q
 - [shell-test-evidence-uses-script-path](shell-test-evidence-uses-script-path.md) — Match shell Test references by exact committed script path while treating parentheticals and harness labels as descriptive text
 - [shell-test-pipelines-fail-under-pipefail](shell-test-pipelines-fail-under-pipefail.md) — Avoid false failures under pipefail by matching captured strings in Bash or consuming streamed command output completely
+- [shell-tester-selection-executes-configured-loop](shell-tester-selection-executes-configured-loop.md) — Verify canonical shell Tester selection by executing its configured loop and comparing exact script multiplicities
 - [shell-tests-invisible-to-compiler](shell-tests-invisible-to-compiler.md) — Shell behavior tests query JSON via jq and are not caught by the compiler when serialized field names change
 - [skill-reference-files-keep-main-bundle-small](skill-reference-files-keep-main-bundle-small.md) — Keep the full skill under its line budget and move low-frequency procedures into explicitly discoverable reference files
 - [smoke-root-identity-binding](smoke-root-identity-binding.md) — A multi-phase manifest must record and verify the smoke root so copied or moved roots are rejected
@@ -222,6 +223,7 @@
 - [terminal-input-flags-use-independent-description](terminal-input-flags-use-independent-description.md) — Open full-screen input separately so nonblocking reads cannot change PTY output flags
 - [terminal-revocation-precedes-cleanup](terminal-revocation-precedes-cleanup.md) — Revoke attachment access before terminal cleanup waits for Control, retaining execution authority until settlement is verified
 - [terminal-session-cleanup-covers-partial-setup](terminal-session-cleanup-covers-partial-setup.md) — Arm terminal cleanup before enabling raw mode or alternate-screen features so every setup failure restores prior terminal state
+- [termination-fixtures-require-successful-delays](termination-fixtures-require-successful-delays.md) — Require successful shell delays before side-effect markers in coder process-group termination fixtures
 - [test-fixtures-use-production-state](test-fixtures-use-production-state.md) — Reproduce production states and persisted aggregates in lifecycle fixtures; use explicit historical evidence for compatibility tests
 - [test-names-match-assertions](test-names-match-assertions.md) — Test function names must describe the behavior the test actually asserts, not what a behavior statement claims
 - [tester-failure-routing-requires-proven-cause](tester-failure-routing-requires-proven-cause.md) — Distinguish established defects, verified unmet prerequisites, and unexplained Tester exits when choosing recovery
