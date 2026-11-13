@@ -116,8 +116,13 @@ try:
         assert remote(host, ['git', '-C', project, 'rev-parse', 'HEAD']).strip() == candidate
     native['require_ssh_journeys'](observations)
     clean()
-    assert run(['git', 'rev-parse', 'HEAD']).strip() == candidate
+    final_candidate = run(['git', 'rev-parse', 'HEAD']).strip()
+    assert final_candidate == candidate
+    packager = runpy.run_path(str(Path(__file__).with_name('ssh-evidence-package.py')))
+    packager['package'](output, final_candidate)
     (output / 'result.txt').write_text('Recorded all provider journeys. Targeted Tests Review must inspect captures and action/result evidence before accepting this required check.\n')
 except BaseException as error:
+    for name in ('result.txt', 'host-evidence.json'):
+        (output / name).unlink(missing_ok=True)
     (output / 'incomplete.txt').write_text(str(error) + '\n')
     raise
