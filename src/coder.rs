@@ -4375,13 +4375,15 @@ mod pump_supervision_tests {
         // Delay startup to exercise the readiness barrier. The leader records
         // both PIDs; each process waits for the test before its delayed side effect.
         // Nothing reads or writes stdout, so neither dies incidentally from SIGPIPE.
+        // Require each delay to succeed: a group SIGKILL can reach sleep before
+        // its waiting shell, which must not turn that interruption into a marker.
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg(format!(
             "sleep 0.1; echo $$ > {d}/leader.pid; \
              ( while [ ! -f {d}/ready ]; do sleep 0.01; done; \
-               sleep 1; : > {d}/descendant-ran ) & echo $! > {d}/descendant.pid; \
+               sleep 1 && : > {d}/descendant-ran ) & echo $! > {d}/descendant.pid; \
              while [ ! -f {d}/ready ]; do sleep 0.01; done; \
-             sleep 1; : > {d}/leader-ran"
+             sleep 1 && : > {d}/leader-ran"
         ));
         {
             use std::os::unix::process::CommandExt;
