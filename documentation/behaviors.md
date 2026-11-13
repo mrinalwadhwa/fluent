@@ -11715,3 +11715,18 @@ IF provider readiness changes during the baseline, THE SYSTEM SHALL recheck it
 before launching the Writer and pause without recording a successful Writer.
 Test: src/work_task_executor.rs (writer_launch_rechecks_volatile_provider_readiness)
 Test: tests/binary.rs (writer_provider_change_during_baseline_prevents_launch)
+
+
+## Canonical shell Tester selection
+
+### B1
+
+WHEN the canonical shell Tester selects its operation and skill scripts,
+THE SYSTEM SHALL run the first-run smoke harness once, while still running every
+other selected operation and skill script once except the first-run compatibility
+wrapper.
+Test: {"kind":"named-test","path":"tests/behaviors/operations/test-shell-tester-selection.sh","name":"canonical_shell_selection_runs_first_run_harness_once"}
+Example: Select `test-first-run-smoke-harness.sh` once and omit only
+`test-first-run-smoke.sh`; direct invocation of the wrapper remains available.
+Derived: The wrapper immediately executes the same harness selected directly by
+the canonical glob.

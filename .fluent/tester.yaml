@@ -70,6 +70,7 @@ commands:
         exit_code=0
         for script in tests/behaviors/operations/*.sh tests/behaviors/skills/*.sh; do
           [ -f "$script" ] || continue
+          [ "$script" != tests/behaviors/operations/test-first-run-smoke.sh ] || continue
           echo "--- $script ---"
           if bash "$script"; then
             echo "ok $script"
