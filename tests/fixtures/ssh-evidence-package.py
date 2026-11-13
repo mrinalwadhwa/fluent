@@ -131,7 +131,9 @@ def assemble(directory, candidate):
         require(matches and json.loads(texts[provider + '-invocations.json']) == matches, provider + ': inconsistent invocation identities')
         observations = {}
         for scenario in SCENARIOS:
-            observation = texts[provider + '-' + scenario + '.txt'].strip()
+            # The driver adds exactly one newline. Preserve every observation
+            # character so unsafe trailing controls cannot disappear in strip().
+            observation = texts[provider + '-' + scenario + '.txt'].removesuffix('\n')
             require(observation.startswith('pass ') and len(observation) > 10, provider + ': unfinished observation')
             require(not any(unicodedata.category(c).startswith('C') for c in observation), provider + ': unsafe observation controls')
             require(not any(value in observation for value in private), provider + ': observation contains private source identity')

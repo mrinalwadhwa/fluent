@@ -1,10 +1,12 @@
 """Verify packaging without SSH, providers, or a candidate build."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class PackageTests(unittest.TestCase):
@@ -71,6 +73,8 @@ class PackageTests(unittest.TestCase):
             self.assertNotIn(secret, raw.decode())
 
     def assert_incomplete(self):
+        # Each mutation must reach validation, independently of earlier failures.
+        (self.output / 'incomplete.txt').unlink(missing_ok=True)
         with self.assertRaises((ValueError, OSError)):
             self.assemble()
         self.assertTrue((self.output / 'incomplete.txt').exists())
@@ -92,6 +96,8 @@ class PackageTests(unittest.TestCase):
                  ('codex-after.json', '{}'), ('codex-invocations.json', '[]'),
                  ('codex-sources.txt', 'fail unfinished'), ('codex-sources.txt', 'pass ' + 'x' * (256 * 1024)),
                  ('codex-sources.txt', 'pass unsafe\x1b[2J observation'),
+                 ('codex-sources.txt', 'pass unsafe observation\t\n'),
+                 ('codex-sources.txt', 'pass unsafe observation\x00\n'),
                  ('codex-sources.txt', 'pass secret-host.example observed'),
                  ('codex-sources.txt', 'pass /private/remote/project observed')]
         for name, content in cases:
@@ -99,20 +105,69 @@ class PackageTests(unittest.TestCase):
                 path = self.output / name
                 original = path.read_bytes()
                 path.write_text(content)
-                (self.output / 'result.txt').write_text('stale pass')
-                (self.output / 'host-evidence.json').write_text('stale pass')
                 self.assert_incomplete()
                 self.assertEqual(path.read_text(), content)
                 path.write_bytes(original)
 
+    def test_invalid_package_removes_stale_passing_artifacts(self):
+        (self.output / 'candidate.txt').write_text('wrong candidate')
+        (self.output / 'result.txt').write_text('stale pass')
+        (self.output / 'host-evidence.json').write_text('stale pass')
+        self.assert_incomplete()
+
+    def test_empty_required_files_fail_independently(self):
+        for name in sorted(self.required):
+            path = self.output / name
+            original = path.read_bytes()
+            path.write_bytes(b'')
+            with self.subTest(name=name):
+                self.assert_incomplete()
+            path.write_bytes(original)
+
+    def test_changed_file_is_detected_before_publication(self):
+        assemble = self.package['assemble']
+        reader = assemble.__globals__['read_file']
+        changed = False
+        def read_and_change(*args, **kwargs):
+            nonlocal changed
+            result = reader(*args, **kwargs)
+            if args[1] == 'local-host.txt' and not changed:
+                (self.output / 'local-host.txt').write_text('tampered host inventory')
+                changed = True
+            return result
+        with patch.dict(assemble.__globals__, {'read_file': read_and_change}):
+            self.assert_incomplete()
+        self.assertTrue(changed)
+        self.assertEqual((self.output / 'local-host.txt').read_text(), 'tampered host inventory')
+
+    def test_prior_incomplete_marker_cannot_be_promoted(self):
+        (self.output / 'incomplete.txt').write_text('prior journey failure')
+        with self.assertRaises(ValueError):
+            self.assemble()
+        self.assertFalse((self.output / 'host-evidence.json').exists())
+        self.assertEqual((self.output / 'incomplete.txt').read_text(), 'prior journey failure')
+
     def test_symlinks_and_nonregular_files_are_rejected(self):
+        for name in sorted(self.required):
+            path = self.output / name
+            original = path.read_bytes()
+            path.unlink()
+            path.symlink_to(self.output / 'dashboard-home/secret')
+            with self.subTest(name=name):
+                self.assert_incomplete()
+            path.unlink()
+            path.write_bytes(original)
         path = self.output / 'codex.typescript'
-        path.unlink()
-        path.symlink_to(self.output / 'local-version.txt')
-        self.assert_incomplete()
-        path.unlink()
-        path.mkdir()
-        self.assert_incomplete()
+        for kind in ('directory', 'fifo'):
+            path.unlink()
+            if kind == 'directory':
+                path.mkdir()
+            else:
+                os.mkfifo(path)
+            self.assert_incomplete()
+            if kind == 'directory':
+                path.rmdir()
+                path.write_text('restore before fifo test')
 
     def test_aggregate_limit_does_not_truncate_observations(self):
         for provider in self.package['PROVIDERS']:
