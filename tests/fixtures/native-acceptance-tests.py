@@ -523,6 +523,10 @@ class NativeAcceptance(unittest.TestCase):
                     args = native.shlex.split(args[-1])
                     if args[:2] == ['uname', '-s']:
                         return b'Darwin\n'
+                    if args[:2] == ['sh', '-c']:
+                        return ('b' * 64 + '  /fixture/bin/fluent\n').encode()
+                    if args[:2] == ['fluent', 'status']:
+                        return b'fixture Work completed\n'
                     if args[:3] == ['fluent', 'agent-source', 'snapshot']:
                         project = args[-1]
                         provider = project.rsplit('/', 1)[-1]
@@ -532,24 +536,37 @@ class NativeAcceptance(unittest.TestCase):
                     return (candidate + '\n').encode()
                 if '--version' in args:
                     return ('fluent 0.6.0 ' + candidate[:8] + '\n').encode()
+                if args == ['sw_vers']:
+                    return b'macOS fixture\n'
+                if args == ['tmux', '-V']:
+                    return b'tmux fixture\n'
                 return b''
             def dashboard(args, **kwargs):
                 dashboards.append(kwargs['env'])
                 Path(args[2]).write_text('retained terminal capture')
-            for complete in (False, True):
-                output = root / ('complete' if complete else 'incomplete')
+                if outcome == 'package-failure' and Path(args[2]).name == 'pi.typescript':
+                    Path(args[2]).unlink()
+            for outcome in ('journey-failure', 'complete', 'package-failure'):
+                complete = outcome != 'journey-failure'
+                output = root / outcome
                 env['FLUENT_SSH_HOST_OUTPUT'] = str(output)
                 answers = iter(['pass concrete action and evidence'] * (24 if complete else 1) + ['fail missing journey'])
                 with patch.dict(os.environ, env), patch('subprocess.check_output', side_effect=query), \
                      patch('subprocess.run', side_effect=dashboard), patch('builtins.input', side_effect=lambda _: next(answers)):
-                    if complete:
+                    if outcome == 'complete':
                         runpy.run_path(str(journey))
                         self.assertTrue((output / 'result.txt').exists())
+                        evidence = json.loads((output / 'host-evidence.json').read_text())
+                        self.assertEqual(evidence['result'], 'pass')
+                        summary = json.loads(evidence['output'])
+                        self.assertEqual(summary['candidate'], candidate)
+                        self.assertEqual(sum(len(p['observations']) for p in summary['providers'].values()), 24)
                     else:
-                        with self.assertRaises(AssertionError):
+                        with self.assertRaises(AssertionError if not complete else FileNotFoundError) as failure:
                             runpy.run_path(str(journey))
-                        self.assertTrue((output / 'incomplete.txt').exists())
+                        self.assertTrue((output / 'incomplete.txt').exists(), str(failure.exception))
                         self.assertFalse((output / 'result.txt').exists())
+                        self.assertFalse((output / 'host-evidence.json').exists())
                         self.assertEqual((output / 'codex.typescript').read_text(), 'retained terminal capture')
                 self.assertEqual(config.read_text(), original)
                 self.assertEqual(dashboards[-1]['HOME'], str(output / 'dashboard-home'))

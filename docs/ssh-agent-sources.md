@@ -122,6 +122,42 @@ terminal captures and observations remain in the external evidence directory.
 Targeted Tests Review must inspect that evidence before this required host row
 can pass. A passing script exit alone does not establish acceptance.
 
+After all three providers complete all eight scenarios and the candidate is
+still clean and unchanged, the driver writes `manifest.json` and
+`host-evidence.json` under `FLUENT_SSH_HOST_OUTPUT`. The schema-version-1
+attachment names the exact candidate and command, records the run time, and
+embeds all 24 written action/result observations. Its review text includes the
+manifest and its SHA-256 digest. The manifest lists each required retained file
+by relative path, byte size, and SHA-256, including captures, source snapshots,
+binary hashes, versions, and observations. It excludes `dashboard-home`.
+
+The attachment contains source identity digests rather than source configuration.
+It includes at most twelve recognized interface labels from the first 32 KiB
+of each terminal capture, with byte offsets into the hashed original capture.
+These selections strip terminal controls and omit surrounding provider text;
+they do not show complete terminal frames or prove the operator's observations.
+Raw captures and configuration stay in the external directory, which the driver
+creates with private permissions. Keep that directory private. Reviewers receive
+only the attached JSON snapshot and may request a bounded follow-up when they
+need a particular frame or other proof.
+
+Packaging rejects missing, empty, symlinked, changed, or inconsistent required
+files, unsafe observation controls, and observations containing the configured
+source names, host addresses, or remote project paths. It never truncates the
+required observations. The serialized attachment must fit within 256 KiB,
+below Fluent's one-megabyte attachment limit. On failure, the run retains raw
+observations and `incomplete.txt`, and withholds both `result.txt` and the
+passing attachment. Use a new output directory for a new authorized run.
+
+Inspect `host-evidence.json` before attaching it: free-text observations can
+still disclose arbitrary secrets that the generator cannot recognize. Use the
+receiving Work Item's exact evidence handoff, preserving its selector and exact
+candidate, and supply `--evidence-file "$FLUENT_SSH_HOST_OUTPUT/host-evidence.json"`
+to `fluent attempt evidence attach`. Do not substitute a raw capture path for
+the document or choose a different selector. Attachment snapshots the document
+and schedules Targeted Tests Review; package creation and attachment do not
+grant release acceptance.
+
 The focused Rust tests use real generation records, ownership, leases and PTYs.
 A test-support-only external client stand-in lets them run in Writer sandboxes
 that prohibit Unix socket binding. It applies only to fixture sessions without
