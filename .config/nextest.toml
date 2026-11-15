@@ -1,3 +1,10 @@
+# Run SSH integration tests first and give each case the full test pool so
+# unrelated fixtures do not consume its attachment and transport deadlines.
+[[profile.default.overrides]]
+filter = 'binary(=ssh_agent_sources)'
+priority = 100
+threads-required = "num-test-threads"
+
 # These process and relay cases have short deadlines that measure their own
 # work. Give each case the full test pool so unrelated fixture processes do
 # not consume that deadline.
