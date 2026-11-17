@@ -2917,6 +2917,7 @@ fn assert_codex_required_frame_recovery(validate_response: impl FnOnce(&str)) {
 #[test]
 fn codex_websocket_backpressure_preserves_evidence_and_completion() {
     use fluent::native_agent::codex::relay_codex_websockets_with_trace;
+    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
@@ -2924,6 +2925,20 @@ fn codex_websocket_backpressure_preserves_evidence_and_completion() {
 
     let (tui_stream, relay_client) = UnixStream::pair().unwrap();
     let (relay_server, provider_stream) = UnixStream::pair().unwrap();
+    // Bound the unread display independently of the host's socket defaults.
+    let buffer: libc::c_int = 4096;
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                relay_client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&buffer as *const libc::c_int).cast(),
+                std::mem::size_of_val(&buffer) as libc::socklen_t,
+            )
+        },
+        0
+    );
     let directory = tempfile::tempdir().unwrap();
     let evidence_path = directory.path().join("evidence.jsonl");
     let evidence = std::fs::File::create(&evidence_path).unwrap();
@@ -2999,7 +3014,11 @@ fn codex_websocket_backpressure_preserves_evidence_and_completion() {
     let detached = records
         .iter()
         .find(|record| record["outcome"] == "display-detached")
-        .expect("display overflow must retain its rejection reason");
+        .unwrap_or_else(|| {
+            panic!(
+                "display overflow must retain its rejection reason; actual trace:\n{diagnostics}"
+            )
+        });
     let rejection = &detached["display_rejection"];
     assert_eq!(rejection["reason"], "ordinary-byte-limit");
     let queued = rejection["queued_ordinary_bytes"].as_u64().unwrap();
