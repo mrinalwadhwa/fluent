@@ -79789,10 +79789,13 @@ fn assert_release_verification(project: &Path, candidate: &str, passes: bool) {
 
 #[test]
 fn release_verify_rejects_missing_or_truncated_host_contract() {
-    for contract in std::iter::once(ReleaseHostFixture::Absent)
-        .chain((0..7).map(ReleaseHostFixture::Truncated))
-        .chain(std::iter::once(ReleaseHostFixture::Altered))
-    {
+    // Unit tests cover every omitted command through the production validator.
+    // Keep these full journeys to check public verification and read-only state.
+    for contract in [
+        ReleaseHostFixture::Absent,
+        ReleaseHostFixture::Truncated(0),
+        ReleaseHostFixture::Altered,
+    ] {
         let tmp = TempDir::new().unwrap();
         let (project, _, candidate, _) =
             release_acceptance_fixture_with_host_contract(&tmp, false, false, contract);

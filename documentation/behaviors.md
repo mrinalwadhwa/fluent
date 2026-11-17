@@ -34,6 +34,7 @@ Removing the manifest or any command SHALL block verification. A historical
 candidate whose committed Tester contains all seven commands SHALL remain
 verifiable without a separate manifest.
 Test: tests/binary.rs (release_verify_rejects_missing_or_truncated_host_contract)
+Test: src/release_acceptance.rs (host_contract_rejects_each_missing_command)
 
 ## Native Codex startup
 
