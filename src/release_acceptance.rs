@@ -286,23 +286,7 @@ fn verify_host_contract(
     )?;
     let config: crate::tester::TesterConfig =
         serde_yaml::from_str(&bytes).context("parse release host contract")?;
-    ensure!(
-        config.commands.len() == REQUIRED_HOST_CHECKS.len()
-            && REQUIRED_HOST_CHECKS.iter().all(|(command, harness)| {
-                config
-                    .commands
-                    .iter()
-                    .filter(|check| {
-                        check.command == *command
-                            && check.test_harness == *harness
-                            && check.reject_process_leaks
-                            && check.applicability.is_default()
-                    })
-                    .count()
-                    == 1
-            }),
-        "release host contract must contain every required host command with its required harness and process settlement"
-    );
+    validate_host_contract(&config)?;
     let (writer, source, mut matrix) =
         recovery_contracts::owned_host_completion_matrix_at(root, attempt, Some(root))?
             .context("release host contract requires host-owned Plan rows and accepted evidence")?;
@@ -335,4 +319,86 @@ fn verify_host_contract(
         );
     }
     Ok(())
+}
+
+/// Validate the mandatory commands before checking their accepted evidence.
+fn validate_host_contract(config: &crate::tester::TesterConfig) -> Result<()> {
+    ensure!(
+        config.commands.len() == REQUIRED_HOST_CHECKS.len()
+            && REQUIRED_HOST_CHECKS.iter().all(|(command, harness)| {
+                config
+                    .commands
+                    .iter()
+                    .filter(|check| {
+                        check.command == *command
+                            && check.test_harness == *harness
+                            && check.reject_process_leaks
+                            && check.applicability.is_default()
+                    })
+                    .count()
+                    == 1
+            }),
+        "release host contract must contain every required host command with its required harness and process settlement"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host_contract() -> crate::tester::TesterConfig {
+        serde_yaml::from_str(include_str!("../.fluent/release-host.yaml")).unwrap()
+    }
+
+    #[test]
+    fn host_contract_rejects_each_missing_command() {
+        let config = host_contract();
+        // Keep the fixture complete so each iteration removes a distinct check.
+        assert_eq!(config.commands.len(), 7);
+        for index in 0..config.commands.len() {
+            let mut truncated = config.clone();
+            let missing = truncated.commands.remove(index);
+            let error = validate_host_contract(&truncated).unwrap_err();
+            assert!(
+                error.to_string().contains("every required host command"),
+                "missing {}: {error:#}",
+                missing.command
+            );
+        }
+
+        let mut altered = config;
+        altered.commands[0].command = "true".into();
+        assert!(validate_host_contract(&altered).is_err());
+    }
+
+    #[test]
+    fn host_contract_requires_exact_command_properties() {
+        let config = host_contract();
+        validate_host_contract(&config).unwrap();
+        for index in 0..config.commands.len() {
+            let mut wrong_harness = config.clone();
+            wrong_harness.commands[index].test_harness = "unknown-harness".into();
+            assert!(validate_host_contract(&wrong_harness).is_err());
+
+            let mut no_settlement = config.clone();
+            no_settlement.commands[index].reject_process_leaks = false;
+            assert!(validate_host_contract(&no_settlement).is_err());
+
+            let mut conditional = config.clone();
+            conditional.commands[index]
+                .applicability
+                .environment
+                .insert("OPTIONAL".into(), "1".into());
+            assert!(validate_host_contract(&conditional).is_err());
+        }
+
+        let mut duplicate = config.clone();
+        duplicate.commands[0] = duplicate.commands[1].clone();
+        assert!(validate_host_contract(&duplicate).is_err());
+
+        let mut extra = config;
+        extra.commands.push(extra.commands[0].clone());
+        assert!(validate_host_contract(&extra).is_err());
+    }
 }
