@@ -359,7 +359,8 @@ mod tests {
         for index in 0..config.commands.len() {
             let mut truncated = config.clone();
             let missing = truncated.commands.remove(index);
-            let error = validate_host_contract(&truncated).unwrap_err();
+            let error = validate_host_contract(&truncated)
+                .expect_err(&format!("missing {}", missing.command));
             assert!(
                 error.to_string().contains("every required host command"),
                 "missing {}: {error:#}",
