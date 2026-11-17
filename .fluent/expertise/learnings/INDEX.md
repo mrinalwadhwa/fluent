@@ -145,6 +145,7 @@
 - [provider-readiness-crosses-reservation](provider-readiness-crosses-reservation.md) — Retain prepared provider admission across reservation and recheck Writer readiness before consuming invocation or fallback eligibility
 - [provider-standard-streams-are-task-artifacts](provider-standard-streams-are-task-artifacts.md) — Captured providers receive task-owned standard streams so scheduler log placement cannot break sandboxed runtime startup
 - [public-api-surface-test](public-api-surface-test.md) — A capability for external callers gets a tests/public_api.rs test that compiles only against the public API, proving it is usable without private internals
+- [public-cli-coverage-can-own-shell-behaviors](public-cli-coverage-can-own-shell-behaviors.md) — Rust integration tests that invoke the real CLI can retain behavior coverage when duplicate shell cases are removed
 - [publish-managed-inputs-with-model-record](publish-managed-inputs-with-model-record.md) — Publish managed files and the Work-model record that references them under one per-item lock, and retain files whenever a record or recovery journal became durable
 - [publish-writer-matrix-repairs-before-correction](publish-writer-matrix-repairs-before-correction.md) — Publish accepted Writer matrix repairs as authoritative Attempt artifacts before preparing a corrective Writer
 - [pure-domain-keeps-filesystem-authority-at-edges](pure-domain-keeps-filesystem-authority-at-edges.md) — Keep collaboration domain state path-free and resolve filesystem authority in interfaces and adapters
