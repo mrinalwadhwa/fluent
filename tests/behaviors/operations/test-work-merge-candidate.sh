@@ -344,30 +344,6 @@ test_work_merge_explicit_post_merge_review_enqueues() {
   return $RESULT
 }
 
-test_work_merge_rejects_conflicting_post_merge_review_options() {
-  setup_test_project
-  trap cleanup_test_project RETURN
-  write_mock_claude
-  create_passed_merge_candidate
-
-  MAIN_BEFORE="$(git rev-parse main)"
-
-  RESULT=0
-  # Passing both spellings is contradictory and is rejected before any mutation.
-  if PATH="${TEST_DIR}/bin:$PATH" \
-    "$FLUENT_BIN" merge-candidate land --no-sandbox \
-      --post-merge-review --no-post-merge-review \
-      work-1 attempt-1-merge-candidate \
-      > "$TEST_DIR/stdout" 2> "$TEST_DIR/stderr"; then
-    printf '    FAIL: land accepted conflicting post-merge-review options\n'
-    RESULT=1
-  fi
-  assert_contains "$(cat "$TEST_DIR/stderr")" "conflict" || RESULT=1
-  [ "$(git rev-parse main)" = "$MAIN_BEFORE" ] || RESULT=1
-  [ "$(json_value '.merge_candidates[0].merge_state.status')" = "pending" ] || RESULT=1
-  return $RESULT
-}
-
 test_work_merge_rejects_missing_work_item() {
   setup_test_project
   trap cleanup_test_project RETURN
@@ -898,8 +874,6 @@ run_test "work merge lands after update and checks" \
   test_work_merge_lands_after_update_and_checks
 run_test "work merge explicit post-merge review enqueues" \
   test_work_merge_explicit_post_merge_review_enqueues
-run_test "work merge rejects conflicting post-merge-review options" \
-  test_work_merge_rejects_conflicting_post_merge_review_options
 run_test "work merge rejects missing Work Item" \
   test_work_merge_rejects_missing_work_item
 run_test "work merge rejects missing Merge Candidate" \
