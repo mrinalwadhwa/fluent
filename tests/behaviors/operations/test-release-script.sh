@@ -58,7 +58,7 @@ case "$*" in
       exit 7
     fi
     mkdir -p "$FAKE_RELEASE_ROOT/target/$target/release"
-    cat > "$FAKE_RELEASE_ROOT/target/$target/release/fluent" <<'BINARY'
+    cat > "$FAKE_RELEASE_ROOT/target/$target/release/fluent.next" <<'BINARY'
 #!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_RELEASE_LOG"
 if [ "$*" != "tester verify release-work attempt-1 --candidate ${FAKE_HEAD:-aaaaaaaa}" ]; then
@@ -71,7 +71,10 @@ if [ -n "${FAKE_PROOF_ERROR:-}" ]; then
 fi
 exit "${FAKE_TESTER_EXIT:-0}"
 BINARY
-    chmod +x "$FAKE_RELEASE_ROOT/target/$target/release/fluent"
+    # Publish a new executable after each build; avoid stale script execution
+    # when several release checks rebuild the same target on macOS.
+    chmod +x "$FAKE_RELEASE_ROOT/target/$target/release/fluent.next"
+    mv "$FAKE_RELEASE_ROOT/target/$target/release/fluent.next" "$FAKE_RELEASE_ROOT/target/$target/release/fluent"
     ;;
   *"fmt --all"*|*"check --tests --features test-support"*) exit 0 ;;
   *) printf 'unexpected cargo invocation: %s\n' "$*" >&2; exit 2 ;;

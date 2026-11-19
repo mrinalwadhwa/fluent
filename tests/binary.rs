@@ -41233,26 +41233,10 @@ fn write_mock_claude_without_readiness_prelude(bin_dir: &Path, script: &str) {
 }
 
 fn write_mock_claude_with_prelude(bin_dir: &Path, script: &str, prelude: &str) {
-    fs::create_dir_all(bin_dir).unwrap();
-
     let script_body = script.strip_prefix("#!/bin/bash\n").unwrap_or(script);
     let combined = format!("{}{}", prelude, script_body);
-
-    let claude_path = bin_dir.join("claude");
-    fs::write(&claude_path, &combined).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let sandbox_path = bin_dir.join("sandbox-exec");
-    fs::write(&sandbox_path, "#!/bin/bash\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sandbox_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_mock_executable(bin_dir, "claude", &combined);
+    write_mock_executable(bin_dir, "sandbox-exec", "#!/bin/bash\nexit 1\n");
 }
 
 #[test]
@@ -41290,22 +41274,16 @@ fn write_executable_hook(project_root: &Path, name: &str, script: &str) {
 }
 
 fn write_mock_codex(bin_dir: &Path, script: &str) {
-    fs::create_dir_all(bin_dir).unwrap();
-
-    let codex_path = bin_dir.join("codex");
-    fs::write(&codex_path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_mock_executable(bin_dir, "codex", script);
 }
 
 fn write_mock_executable(bin_dir: &Path, name: &str, script: &str) {
     fs::create_dir_all(bin_dir).unwrap();
 
     let path = bin_dir.join(name);
-    fs::write(&path, script).unwrap();
+    // Publish a fresh executable instead of truncating an already executed
+    // script: macOS can otherwise run stale contents on a later invocation.
+    fluent::atomic_write::atomic_write(&path, script.as_bytes()).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -41334,19 +41312,11 @@ printf '[{"type":"system","subtype":"init"},{"type":"result","subtype":"success"
 }
 
 fn write_mock_sandbox_exec(bin_dir: &Path) {
-    fs::create_dir_all(bin_dir).unwrap();
-
-    let sandbox_path = bin_dir.join("sandbox-exec");
-    fs::write(
-        &sandbox_path,
+    write_mock_executable(
+        bin_dir,
+        "sandbox-exec",
         "#!/bin/bash\nif [ -n \"${SANDBOX_EXEC_LOG:-}\" ]; then printf 'used' > \"$SANDBOX_EXEC_LOG\"; fi\nif [ \"$1\" = \"-f\" ]; then shift 2; fi\nexec \"$@\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sandbox_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 }
 
 fn mock_path(bin_dir: &Path) -> String {

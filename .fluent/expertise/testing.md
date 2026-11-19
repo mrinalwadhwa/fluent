@@ -117,3 +117,5 @@ must not launch host evidence work or disable worker sandboxing to obtain it.
 - [dashboard-partial-input-handoff](testing/patterns/dashboard-partial-input-handoff.md) — read when changing the Dashboard/full-screen input owner or testing input after a view handoff.
 
 - [confirm-display-pressure-before-lifecycle](testing/patterns/confirm-display-pressure-before-lifecycle.md) — read when replacing fixed terminal lifecycle setup sleeps with observed display pressure.
+
+- [replace-executable-fixtures](testing/patterns/replace-executable-fixtures.md) — read when tests rewrite an executed provider, sandbox wrapper, or build output at the same path.
