@@ -31573,7 +31573,9 @@ fn tester_permissions_reject_unapproved_or_stale_launch() {
     let extractor = project.join(".fluent/extract-tester-results");
     let mut extractor_bytes = fs::read(&extractor).unwrap();
     extractor_bytes.extend_from_slice(b"\n# changed extractor\n");
-    fs::write(&extractor, extractor_bytes).unwrap();
+    let extractor_permissions = fs::metadata(&extractor).unwrap().permissions();
+    fluent::atomic_write::atomic_write(&extractor, &extractor_bytes).unwrap();
+    fs::set_permissions(&extractor, extractor_permissions).unwrap();
     git::run(
         &project,
         &["add", ".fluent/extract-tester-results"],
