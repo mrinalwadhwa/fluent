@@ -4466,14 +4466,13 @@ mod tests {
         if unrelated_source_failure {
             failures.push(serde_json::json!({"id":"unrelated::new_failure","test_harness":"cargo-test","status":"fail"}));
         }
-        fs::write(
-            root.path().join(".fluent/extract-tester-results"),
-            format!(
+        write_executable(
+            &root.path().join(".fluent/extract-tester-results"),
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' '{}'\n",
                 serde_json::to_string(&failures).unwrap()
             ),
-        )
-        .unwrap();
+        );
         crate::git::run(
             root.path(),
             &[
@@ -7300,13 +7299,49 @@ exit 0
     // --- Exact-SHA no-expertise land (B4u–B4z) ---
 
     fn write_executable(path: &Path, script: &str) {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut opts = fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true).mode(0o755);
-        use std::io::Write;
-        let mut file = opts.open(path).unwrap();
-        file.write_all(script.as_bytes()).unwrap();
+        crate::atomic_write::atomic_write(path, script.as_bytes()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn rewritten_fixture_executable_preserves_active_invocation() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("extractor");
+        // Keep the final response beyond the shell's initial input buffer.
+        let original = format!(
+            "#!/bin/sh\nprintf 'ready\n'\nread ignored\n{}printf 'old-completed\n'\n",
+            "# padding\n".repeat(2048)
+        );
+        write_executable(&path, &original);
+        let mut active = Command::new(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(active.stdout.take().unwrap());
+        let mut ready = String::new();
+        reader.read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+        active.stdout = Some(reader.into_inner());
+
+        write_executable(&path, "#!/bin/sh\nprintf 'new-completed\n'\n");
+        active
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"continue\n")
+            .unwrap();
+        let old = active.wait_with_output().unwrap();
+        let new = Command::new(&path).output().unwrap();
+        assert!(old.status.success());
+        assert!(new.status.success());
+        assert_eq!(old.stdout, b"old-completed\n");
+        assert_eq!(new.stdout, b"new-completed\n");
     }
 
     fn write_hook(project_root: &Path, name: &str, script: &str) {

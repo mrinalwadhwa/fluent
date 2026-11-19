@@ -41155,7 +41155,14 @@ fn git_common_dir(repo: &Path) -> PathBuf {
 }
 
 fn commit_file(repo: &Path, path: &str, content: &str, message: &str) {
-    fs::write(repo.join(path), content).unwrap();
+    let target = repo.join(path);
+    let permissions = fs::metadata(&target)
+        .ok()
+        .map(|metadata| metadata.permissions());
+    fluent::atomic_write::atomic_write(&target, content.as_bytes()).unwrap();
+    if let Some(permissions) = permissions {
+        fs::set_permissions(&target, permissions).unwrap();
+    }
     git::run(repo, &["add", path], "stage file").unwrap();
     git::run(repo, &["commit", "-m", message], "commit").unwrap();
 }

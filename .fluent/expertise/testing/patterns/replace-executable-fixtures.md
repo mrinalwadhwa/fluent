@@ -34,3 +34,11 @@ The build double in `tests/behaviors/operations/test-release-script.sh` writes
 `fluent.next`, makes it executable, and moves it over `fluent` before the release
 script invokes it. This preserves every proof-refusal scenario and leaves real
 release host requirements unchanged.
+
+Test result extractors need the same treatment. When a fixture replaces a
+tracked executable, preserve its executable permissions after atomic writing.
+Exercise both an invocation already waiting for input and a later invocation:
+the old process must finish its original body, and the later one must use the
+replacement. `rewritten_fixture_executable_preserves_active_invocation` in
+`src/work_merge_executor.rs` covers this without depending on cached execution
+state reproducing during an isolated run.

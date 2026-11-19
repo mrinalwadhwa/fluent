@@ -71,7 +71,7 @@ write_mock_claude() {
   local matrix_mode="${3:-complete}"
   local write_count_file="${TEST_DIR}/write-count"
   printf '0\n' > "$write_count_file"
-  cat > "${TEST_DIR}/bin/claude" <<MOCK_SCRIPT
+  cat > "${TEST_DIR}/bin/claude.next" <<MOCK_SCRIPT
 #!/usr/bin/env bash
 trap 'status=\$?; fluent-test-review-inspection claude "\$status" "\$@" || exit \$?; exit "\$status"' EXIT
 if [ "\$1 \$2 \$3" = "auth status --json" ]; then
@@ -152,7 +152,8 @@ case "\$PWD" in
 esac
 exit 0
 MOCK_SCRIPT
-  chmod +x "${TEST_DIR}/bin/claude"
+  chmod +x "${TEST_DIR}/bin/claude.next"
+  mv "${TEST_DIR}/bin/claude.next" "${TEST_DIR}/bin/claude"
 }
 
 json_value() {

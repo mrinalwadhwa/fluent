@@ -434,7 +434,7 @@ print(json.dumps(dict(type='system', subtype='init', session_id=session)))
 print(json.dumps(dict(type='result', subtype='success', is_error=False, session_id=session, num_turns=1)))
 "##;
         let path = self.root.path().join("bin/claude");
-        fs::write(&path, script).unwrap();
+        fluent::atomic_write::atomic_write(&path, script.as_bytes()).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -602,7 +602,8 @@ fn late_readiness_failure_preserves_missing_session_fallback() {
         "if args == ['auth', 'status', '--json']:\n",
         "if args == ['auth', 'status', '--json']:\n    if os.environ.get('SESSION_PROBE_READINESS_COUNT'):\n        counter = pathlib.Path(os.environ['SESSION_PROBE_READINESS_COUNT'])\n        count = int(counter.read_text()) + 1 if counter.exists() else 1\n        counter.write_text(str(count))\n        if count == 2:\n            print('late readiness unavailable', file=sys.stderr)\n            sys.exit(1)\n",
     );
-    fs::write(&provider, script).unwrap();
+    fluent::atomic_write::atomic_write(&provider, script.as_bytes()).unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
     let counter = fixture.root.path().join("readiness-count");
     let failed = fixture
         .command()
