@@ -30,6 +30,7 @@ def main():
     scenario = sys.argv[4] if len(sys.argv) > 4 else "drain"
     unread = len(sys.argv) > 5 and sys.argv[5] == "unread"
     signals = tempfile.TemporaryDirectory(prefix="ssh-display-")
+    assert not Path(signals.name, "pressure").exists()
     os.environ["FLUENT_SSH_FULLSCREEN_SIGNALS"] = signals.name
     os.environ["FLUENT_SSH_FULLSCREEN_SCENARIO"] = scenario
     pid, master = pty.fork()
@@ -92,12 +93,14 @@ def main():
                     if scenario != "drain":
                         if scenario == "detach" and sys.argv[2] == "control":
                             os.write(master, b"x")
-                        time.sleep(0.3)
+                        wait_for_pressure(Path(signals.name), scenario, sys.argv[2])
+                        phases.append({"phase": "pressure-confirmed", "elapsed": time.monotonic() - started})
                         if scenario == "detach":
                             os.write(master, b"\x02d")
                         else:
                             Path(signals.name, "trigger").touch()
                         sent = True
+                        phases.append({"phase": "lifecycle-triggered", "elapsed": time.monotonic() - started})
                         # Keep withholding output after the lifecycle event.
                         if unread:
                             settle_deadline = time.monotonic() + 15
@@ -109,7 +112,17 @@ def main():
                             assert modes[3] & termios.ICANON and modes[3] & termios.ECHO, "raw terminal modes survived cleanup"
                             phases.append({"phase": "settled-before-drain", "elapsed": time.monotonic() - started})
                         else:
-                            time.sleep(stall - 0.3)
+                            # Confirm remote action before resuming display reads.
+                            # Observe detach is local; Control detaches its client.
+                            if scenario == "detach":
+                                receipt = "client-detached" if sys.argv[2] == "control" else None
+                            else:
+                                receipt = "settled"
+                            if receipt:
+                                settle_deadline = time.monotonic() + 9
+                                while (not Path(signals.name, receipt).exists()
+                                       and time.monotonic() < settle_deadline):
+                                    time.sleep(0.01)
                         if scenario == "detach" and sys.argv[2] == "control":
                             assert Path(signals.name, "client-detached").exists(), "client detach stalled behind echo"
                         elif scenario != "detach":
@@ -136,7 +149,9 @@ def main():
             assert b"SSH_FULLSCREEN_RETURNED" in output
         assert b"\x1b[?1049h" in output and output.rfind(b"\x1b[?1049l") > output.rfind(b"\x1b[?1049h")
         assert b"\x1b[?2004h" in output and output.rfind(b"\x1b[?2004l") > output.rfind(b"\x1b[?2004h")
-        pressure = "unread until local settlement" if unread else f"reader stall {sys.argv[3] if len(sys.argv)>3 else '0.4'}s"
+        pressure = ("confirmed pressure; unread until local settlement" if unread else
+                    "confirmed pressure; reader resumed" if scenario != "drain" else
+                    f"reader stall {stall}s")
         print(f"ok controlled PTY: {sys.argv[2]} {scenario}, {pressure}")
     finally:
         if status is None:

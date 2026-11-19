@@ -545,6 +545,13 @@ with tempfile.TemporaryDirectory() as root:
         else:
             raise AssertionError('unpressured fixture was accepted')
         assert not Path(root, 'trigger').exists()
+    Path(root, 'pressure').touch()
+    try:
+        probe(Path(root), 'detach', 'control', timeout=0.05)
+    except AssertionError as error:
+        assert str(error) == 'stale display pressure: control detach', str(error)
+    else:
+        raise AssertionError('stale pressure receipt was accepted')
 "#,
         ])
         .output()
@@ -879,7 +886,7 @@ fn ssh_fullscreen_slow_display_detaches_and_restores() {
                 .args(["-I", "-S"])
                 .arg("tests/fixtures/ssh-terminal-handoff.py")
                 .arg(std::env::current_exe().unwrap())
-                .args([mode, "9", scenario])
+                .args([mode, "0", scenario])
                 .output()
                 .unwrap();
             assert!(
@@ -910,7 +917,7 @@ fn assert_unread_display_settles(scenario: &str) {
             .args(["-I", "-S"])
             .arg("tests/fixtures/ssh-terminal-handoff.py")
             .arg(std::env::current_exe().unwrap())
-            .args([mode, "9", scenario, "unread"])
+            .args([mode, "0", scenario, "unread"])
             .output()
             .unwrap();
         assert!(
