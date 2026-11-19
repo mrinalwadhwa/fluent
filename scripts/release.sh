@@ -79,6 +79,12 @@ if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/tags/$TAG"; then
   exit 1
 fi
 
+# Compile tests against the prepared release host before building either asset.
+printf 'Checking release formatting and test compilation ...\n'
+cargo fmt --all --manifest-path "$REPO_ROOT/Cargo.toml" -- --check
+bash "$REPO_ROOT/scripts/prepare-terminal-deps.sh" "$HOST_TARGET"
+cargo check --tests --features test-support --manifest-path "$REPO_ROOT/Cargo.toml"
+
 readonly STAGING="$REPO_ROOT/target/release-staging"
 mkdir -p "$STAGING"
 cp "$REPO_ROOT/tools/ghostty-LICENSE" "$STAGING/ghostty-LICENSE"
@@ -91,7 +97,9 @@ for target in "${RELEASE_TARGETS[@]}"; do
   staged_binary="$STAGING/$asset_name"
 
   printf 'Building release binary for %s ...\n' "$target"
-  bash "$REPO_ROOT/scripts/prepare-terminal-deps.sh" "$target"
+  if [[ "$target" != "$HOST_TARGET" ]]; then
+    bash "$REPO_ROOT/scripts/prepare-terminal-deps.sh" "$target"
+  fi
   cargo build --release --target "$target" \
     --manifest-path "$REPO_ROOT/Cargo.toml"
 
@@ -124,9 +132,7 @@ for target in "${RELEASE_TARGETS[@]}"; do
 done
 
 # tester verify also requires the candidate's reviewed release-host contract.
-printf 'Running exact release gates and host proof verification ...\n'
-cargo fmt --all --manifest-path "$REPO_ROOT/Cargo.toml" -- --check
-cargo check --tests --features test-support --manifest-path "$REPO_ROOT/Cargo.toml"
+printf 'Verifying exact release gates and host proof ...\n'
 (
   cd "$REPO_ROOT"
   "$REPO_ROOT/target/$HOST_TARGET/release/fluent" tester verify \

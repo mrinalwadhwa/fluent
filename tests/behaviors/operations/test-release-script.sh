@@ -76,7 +76,8 @@ BINARY
     chmod +x "$FAKE_RELEASE_ROOT/target/$target/release/fluent.next"
     mv "$FAKE_RELEASE_ROOT/target/$target/release/fluent.next" "$FAKE_RELEASE_ROOT/target/$target/release/fluent"
     ;;
-  *"fmt --all"*|*"check --tests --features test-support"*) exit 0 ;;
+  *"fmt --all"*) exit 0 ;;
+  *"check --tests --features test-support"*) exit "${FAKE_CHECK_EXIT:-0}" ;;
   *) printf 'unexpected cargo invocation: %s\n' "$*" >&2; exit 2 ;;
 esac
 EOF
@@ -152,6 +153,11 @@ test_publishes_both_mac_architectures_at_exact_commit_after_gates() {
   grep -Fq -- 'documentation/releases/v9.8.7.md' "$tmp/gh.log"
   grep -Fq -- '--target aarch64-apple-darwin' "$tmp/cargo.log"
   grep -Fq -- '--target x86_64-apple-darwin' "$tmp/cargo.log"
+  local check_line first_build_line
+  check_line="$(grep -n 'check --tests --features test-support' "$tmp/cargo.log" | cut -d: -f1)"
+  first_build_line="$(grep -n 'build --release' "$tmp/cargo.log" | head -n 1 | cut -d: -f1)"
+  [ "$check_line" -lt "$first_build_line" ] || return 1
+  [ "$(grep -c '^prepare aarch64-apple-darwin$' "$tmp/cargo.log")" -eq 1 ] || return 1
 
   grep -Fq 'ghostty-LICENSE' "$tmp/gh.log"
   local target checksum asset
@@ -197,6 +203,24 @@ test_rejects_failed_target_build_before_publication() {
     return 1
   fi
   grep -Fq 'injected build failure for x86_64-apple-darwin' "$tmp/build-failure"
+  [ ! -e "$tmp/gh.log" ]
+}
+
+test_rejects_failed_test_compilation_before_builds() {
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  setup_fixture "$tmp"
+
+  if run_release "$tmp" FAKE_CHECK_EXIT=7 > "$tmp/check-failure" 2>&1; then
+    printf '    FAIL: release with failed test compilation was accepted\n'
+    return 1
+  fi
+  grep -Fq 'check --tests --features test-support' "$tmp/cargo.log" || return 1
+  if grep -Fq 'build --release' "$tmp/cargo.log"; then
+    printf '    FAIL: release binary was built after failed test compilation\n'
+    return 1
+  fi
   [ ! -e "$tmp/gh.log" ]
 }
 
@@ -359,6 +383,8 @@ run_test "publishes both Mac architectures at exact commit after gates" \
   test_publishes_both_mac_architectures_at_exact_commit_after_gates
 run_test "rejects failed target build before publication" \
   test_rejects_failed_target_build_before_publication
+run_test "rejects failed test compilation before builds" \
+  test_rejects_failed_test_compilation_before_builds
 run_test "rejects failed target signature before publication" \
   test_rejects_failed_target_signature_before_publication
 run_test "rejects wrong target architecture before publication" \
