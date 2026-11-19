@@ -2034,7 +2034,7 @@ mod tests {
     fn write_extractor(dir: &Path, script: &str) {
         let path = dir.join(EXTRACTOR_PATH);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, script).unwrap();
+        crate::atomic_write::atomic_write(&path, script.as_bytes()).unwrap();
         let mut perms = fs::metadata(&path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&path, perms).unwrap();
