@@ -526,6 +526,51 @@ fn ssh_fullscreen_fixture_startup_child() {
 }
 
 #[test]
+fn ssh_fullscreen_pressure_probe_rejects_unpressured_fixture() {
+    let output = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            r#"
+import runpy, tempfile
+from pathlib import Path
+probe = runpy.run_path('tests/fixtures/ssh-terminal-handoff.py')['wait_for_pressure']
+with tempfile.TemporaryDirectory() as root:
+    for mode in ('observe', 'control'):
+        try:
+            probe(Path(root), 'detach', mode, timeout=0.05)
+        except AssertionError as error:
+            assert str(error) == f'display pressure deadline: {mode} detach', str(error)
+        else:
+            raise AssertionError('unpressured fixture was accepted')
+        assert not Path(root, 'trigger').exists()
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-S",
+            "tests/fixtures/ssh-terminal-client-pressure.py",
+            "unpressured",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn ssh_fullscreen_client_detaches_before_display_drain() {
     let output = std::process::Command::new("python3")
         .args(["-I", "-S"])
