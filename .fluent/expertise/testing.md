@@ -115,3 +115,5 @@ must not launch host evidence work or disable worker sandboxing to obtain it.
 - [test-terminal-transport-with-confined-clients](testing/patterns/test-terminal-transport-with-confined-clients.md) — read when a transport test needs real runtime admission but the Writer sandbox denies Unix socket binds.
 
 - [dashboard-partial-input-handoff](testing/patterns/dashboard-partial-input-handoff.md) — read when changing the Dashboard/full-screen input owner or testing input after a view handoff.
+
+- [confirm-display-pressure-before-lifecycle](testing/patterns/confirm-display-pressure-before-lifecycle.md) — read when replacing fixed terminal lifecycle setup sleeps with observed display pressure.
