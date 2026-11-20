@@ -119,6 +119,7 @@
 - [native-input-settlement-binds-identity](native-input-settlement-binds-identity.md) — Settle native Tasks only for the current execution generation, assigned conversation, and latest admitted input
 - [native-observations-supplement-command-proof](native-observations-supplement-command-proof.md) — Preserve command acceptance when separately reviewed native observations supply named-test evidence
 - [native-pi-input-failures-return-handled](native-pi-input-failures-return-handled.md) — Reject unacknowledged Pi input with a handled result because its installed runner swallows callback exceptions
+- [native-preparation-runs-outside-cargo-lock](native-preparation-runs-outside-cargo-lock.md) — Audit native dependency preparation before overlapping Tester commands because Cargo does not serialize the install receipt writer with build.rs
 - [native-relay-tests-drain-before-comparing](native-relay-tests-drain-before-comparing.md) — Keep expensive Codex fixture validation outside live protocol deadlines and the bounded display drain
 - [needs-user-not-terminal-for-cleanup](needs-user-not-terminal-for-cleanup.md) — NeedsUser attempts are not terminal for cleanup; only Complete and Failed are reapable
 - [negative-test-cross-product-coverage](negative-test-cross-product-coverage.md) — Negative tests for a multi-condition gate must hold all other conditions fixed while varying only the dimension under test — independent variation misses cross-product gaps
@@ -232,6 +233,7 @@
 - [test-names-match-assertions](test-names-match-assertions.md) — Test function names must describe the behavior the test actually asserts, not what a behavior statement claims
 - [tester-failure-routing-requires-proven-cause](tester-failure-routing-requires-proven-cause.md) — Distinguish established defects, verified unmet prerequisites, and unexplained Tester exits when choosing recovery
 - [tester-readiness-shares-production-boundary](tester-readiness-shares-production-boundary.md) — Tester readiness validates structure and executes through the production sandbox, extraction, and normalization boundary; production boundary failures pause only the Tester for repair and retry
+- [tester-success-tests-consume-command-evidence](tester-success-tests-consume-command-evidence.md) — Exercise an opt-in Tester mode through successful extraction and normalized passing records rather than relying on command-output or rejection tests
 - [tester-tracked-mutations-restore-after-evidence](tester-tracked-mutations-restore-after-evidence.md) — Work Task Testers retain command evidence while a host guard restores only tracked candidate side effects after every launch
 - [token-bound-to-persisted-record](token-bound-to-persisted-record.md) — Identity tokens returned by dispatch operations must be constructed from persisted record fields, not from caller-supplied request fields
 - [trace-controls-corrupt-observed-identities](trace-controls-corrupt-observed-identities.md) — Derive trace identity corruption from observed values so negative controls remain effective across worker orderings
