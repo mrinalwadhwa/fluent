@@ -42,6 +42,9 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Run the host-owned parallel Tester supervisor
+    #[command(hide = true)]
+    TesterSupervisor,
     /// Serve a bounded SSH source protocol (invoked by the dashboard)
     #[command(hide = true)]
     AgentSource {

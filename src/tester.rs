@@ -989,6 +989,7 @@ pub fn run_with_sandbox_profile(
         Some(&sandbox.settlement_directories),
         &sandbox.launch_env,
         &HostProcessInventoryCollector,
+        sandbox.parallel_commands,
     )
 }
 
@@ -1002,7 +1003,9 @@ fn run_with_prepared_sandbox_profile_and_collector(
     settlement_directories: Option<&[Option<PathBuf>]>,
     launch_env: &[(String, String)],
     collector: &dyn ProcessInventoryCollector,
+    parallel_commands: bool,
 ) -> Result<TesterOutcome> {
+    validate_parallel_commands(parallel_commands, commands)?;
     record_test_boundary(sandbox_profile.is_some());
     if commands
         .iter()
@@ -1102,153 +1105,184 @@ fn run_with_prepared_sandbox_profile_and_collector(
     }
 
     let mut command_results = Vec::new();
-    for (index, cmd) in commands.iter().enumerate() {
-        if let Some((fact, required, observed)) =
-            cmd.applicability
-                .environment
-                .iter()
-                .find_map(|(fact, required)| {
-                    let observed = manifest.environment.get(index)?.get(fact)?;
-                    (observed != required)
-                        .then(|| (fact.clone(), required.clone(), observed.clone()))
-                })
-        {
-            let stdout_log = format!("commands/{index}-stdout.log");
-            let stderr_log = format!("commands/{index}-stderr.log");
-            crate::tester_permissions::write_command_artifact(
-                &artifact_dir.join(&stdout_log),
-                b"",
-            )?;
-            crate::tester_permissions::write_command_artifact(
+    if parallel_commands {
+        let execution = run_parallel_commands(
+            candidate_workspace,
+            artifact_dir,
+            sandbox_profile,
+            commands,
+            settlement_directories,
+            &manifest.environment,
+            launch_env,
+            collector,
+        );
+        let error = match execution {
+            Ok((results, error)) => {
+                command_results = results;
+                error
+            }
+            Err(error) => Some(format!("Unable to prepare parallel Tester: {error:#}")),
+        };
+        if let Some(error) = error {
+            publish_command_records(artifact_dir, &command_results, Some(&manifest))?;
+            return persist_harness_error(
+                artifact_dir,
+                "parallel_supervisor",
+                "Unable to prove complete parallel Tester results".to_string(),
+                error,
+                command_results,
+            );
+        }
+    } else {
+        for (index, cmd) in commands.iter().enumerate() {
+            if let Some((fact, required, observed)) =
+                cmd.applicability
+                    .environment
+                    .iter()
+                    .find_map(|(fact, required)| {
+                        let observed = manifest.environment.get(index)?.get(fact)?;
+                        (observed != required)
+                            .then(|| (fact.clone(), required.clone(), observed.clone()))
+                    })
+            {
+                let stdout_log = format!("commands/{index}-stdout.log");
+                let stderr_log = format!("commands/{index}-stderr.log");
+                crate::tester_permissions::write_command_artifact(
+                    &artifact_dir.join(&stdout_log),
+                    b"",
+                )?;
+                crate::tester_permissions::write_command_artifact(
                 &artifact_dir.join(&stderr_log),
                 format!(
                     "Required {fact}={required}, observed {observed}; prerequisite prevented execution.\n"
                 )
                 .as_bytes(),
             )?;
-            command_results.push(CommandResult {
-                failure_cause: Some(CommandFailureCause::UnmetPrerequisite {
-                    fact,
-                    required,
-                    observed,
-                }),
-                command: cmd.command.clone(),
-                test_harness: cmd.test_harness.clone(),
-                exit_code: 125,
-                duration_ms: 0,
-                stdout_log,
-                stderr_log,
-                permission_receipt: None,
-                permission_receipt_id: None,
-                process_settlement: None,
-            });
-            continue;
-        }
-        eprintln!("  Running command {}: {}", index, cmd.command);
-        let settlement = if cmd.reject_process_leaks {
-            let prepared_directory = settlement_directories
-                .and_then(|directories| directories.get(index))
-                .cloned()
-                .flatten();
-            let settlement_result = match prepared_directory {
-                Some(directory) => ProcessSettlement::begin_prepared(directory, collector),
-                None => anyhow::bail!(
-                    "guarded Tester command {index} has no prepared settlement directory"
-                ),
-            };
-            match settlement_result {
-                Ok(settlement) => Some(settlement),
-                Err(error) => {
-                    publish_command_records(artifact_dir, &command_results, Some(&manifest))?;
-                    return persist_harness_error(
-                        artifact_dir,
-                        "process_settlement_infrastructure",
-                        "Unable to establish process-settlement baseline".to_string(),
-                        format!("{error:#}"),
-                        command_results,
-                    );
-                }
+                command_results.push(CommandResult {
+                    failure_cause: Some(CommandFailureCause::UnmetPrerequisite {
+                        fact,
+                        required,
+                        observed,
+                    }),
+                    command: cmd.command.clone(),
+                    test_harness: cmd.test_harness.clone(),
+                    exit_code: 125,
+                    duration_ms: 0,
+                    stdout_log,
+                    stderr_log,
+                    permission_receipt: None,
+                    permission_receipt_id: None,
+                    process_settlement: None,
+                });
+                continue;
             }
-        } else {
-            None
-        };
-        let execution = run_command(
-            candidate_workspace,
-            &cmd.command,
-            &cmd.test_harness,
-            index,
-            &commands_dir,
-            command_profiles
-                .and_then(|selected| selected.get(index))
-                .and_then(Option::as_ref)
-                .or(sandbox_profile),
-            if cmd.permissions.is_empty() {
-                None
-            } else {
-                admission.map(|(candidate, indexes)| (candidate, indexes[index]))
-            },
-            launch_env,
-            settlement
-                .as_ref()
-                .map(|settlement| settlement.directory.as_path()),
-        );
-        let mut result = match execution {
-            Ok(result) => result,
-            Err(error) => {
-                publish_command_records(artifact_dir, &command_results, Some(&manifest))?;
-                return persist_harness_error(
-                    artifact_dir,
-                    "command_launch_admission",
-                    format!("Unable to launch Tester command {index}"),
-                    format!("{error:#}"),
-                    command_results,
-                );
-            }
-        };
-        if let Some(settlement) = settlement {
-            match settlement.new_processes(collector) {
-                Ok(leaks) => {
-                    for leak in &leaks {
-                        eprintln!(
-                            "  Process settlement leak: pid={} kind={} directory={}",
-                            leak.pid,
-                            leak.kind,
-                            leak.settlement_directory.display()
+            eprintln!("  Running command {}: {}", index, cmd.command);
+            let settlement = if cmd.reject_process_leaks {
+                let prepared_directory = settlement_directories
+                    .and_then(|directories| directories.get(index))
+                    .cloned()
+                    .flatten();
+                let settlement_result = match prepared_directory {
+                    Some(directory) => ProcessSettlement::begin_prepared(directory, collector),
+                    None => anyhow::bail!(
+                        "guarded Tester command {index} has no prepared settlement directory"
+                    ),
+                };
+                match settlement_result {
+                    Ok(settlement) => Some(settlement),
+                    Err(error) => {
+                        publish_command_records(artifact_dir, &command_results, Some(&manifest))?;
+                        return persist_harness_error(
+                            artifact_dir,
+                            "process_settlement_infrastructure",
+                            "Unable to establish process-settlement baseline".to_string(),
+                            format!("{error:#}"),
+                            command_results,
                         );
                     }
-                    result.process_settlement = Some(ProcessSettlementEvidence {
-                        settlement_directory: settlement.directory.display().to_string(),
-                        leaks: leaks
-                            .into_iter()
-                            .map(|leak| ProcessLeak {
-                                pid: leak.pid,
-                                kind: leak.kind,
-                                settlement_directory: leak
-                                    .settlement_directory
-                                    .display()
-                                    .to_string(),
-                            })
-                            .collect(),
-                    });
                 }
+            } else {
+                None
+            };
+            let execution = run_command(
+                candidate_workspace,
+                &cmd.command,
+                &cmd.test_harness,
+                index,
+                &commands_dir,
+                command_profiles
+                    .and_then(|selected| selected.get(index))
+                    .and_then(Option::as_ref)
+                    .or(sandbox_profile),
+                if cmd.permissions.is_empty() {
+                    None
+                } else {
+                    admission.map(|(candidate, indexes)| (candidate, indexes[index]))
+                },
+                launch_env,
+                settlement
+                    .as_ref()
+                    .map(|settlement| settlement.directory.as_path()),
+            );
+            let mut result = match execution {
+                Ok(result) => result,
                 Err(error) => {
-                    command_results.push(result);
                     publish_command_records(artifact_dir, &command_results, Some(&manifest))?;
                     return persist_harness_error(
                         artifact_dir,
-                        "process_settlement_infrastructure",
-                        "Unable to establish post-command process-settlement inventory".to_string(),
+                        "command_launch_admission",
+                        format!("Unable to launch Tester command {index}"),
                         format!("{error:#}"),
                         command_results,
                     );
                 }
+            };
+            if let Some(settlement) = settlement {
+                match settlement.new_processes(collector) {
+                    Ok(leaks) => {
+                        for leak in &leaks {
+                            eprintln!(
+                                "  Process settlement leak: pid={} kind={} directory={}",
+                                leak.pid,
+                                leak.kind,
+                                leak.settlement_directory.display()
+                            );
+                        }
+                        result.process_settlement = Some(ProcessSettlementEvidence {
+                            settlement_directory: settlement.directory.display().to_string(),
+                            leaks: leaks
+                                .into_iter()
+                                .map(|leak| ProcessLeak {
+                                    pid: leak.pid,
+                                    kind: leak.kind,
+                                    settlement_directory: leak
+                                        .settlement_directory
+                                        .display()
+                                        .to_string(),
+                                })
+                                .collect(),
+                        });
+                    }
+                    Err(error) => {
+                        command_results.push(result);
+                        publish_command_records(artifact_dir, &command_results, Some(&manifest))?;
+                        return persist_harness_error(
+                            artifact_dir,
+                            "process_settlement_infrastructure",
+                            "Unable to establish post-command process-settlement inventory"
+                                .to_string(),
+                            format!("{error:#}"),
+                            command_results,
+                        );
+                    }
+                }
             }
+            eprintln!(
+                "    exit_code={} duration={}ms",
+                result.exit_code, result.duration_ms
+            );
+            command_results.push(result);
         }
-        eprintln!(
-            "    exit_code={} duration={}ms",
-            result.exit_code, result.duration_ms
-        );
-        command_results.push(result);
     }
 
     publish_command_records(artifact_dir, &command_results, Some(&manifest))?;
@@ -1353,6 +1387,7 @@ fn run_with_sandbox_profile_and_collector(
         }),
         &[],
         collector,
+        plan.parallel_commands,
     )
 }
 
@@ -1568,6 +1603,195 @@ fn validate_parallel_commands(parallel: bool, commands: &[TesterCommand]) -> Res
         "parallel Tester commands do not support elevated permissions"
     );
     Ok(())
+}
+
+/// Capture shells through a single owned process. Candidate code only receives
+/// command-local capture descriptors, never the supervisor's result channel.
+fn run_parallel_commands(
+    workspace: &Path,
+    artifact: &Path,
+    profile: Option<&os::SandboxProfile>,
+    commands: &[TesterCommand],
+    directories: Option<&[Option<PathBuf>]>,
+    environment: &[std::collections::BTreeMap<String, String>],
+    launch_env: &[(String, String)],
+    collector: &dyn ProcessInventoryCollector,
+) -> Result<(Vec<CommandResult>, Option<String>)> {
+    use crate::tester_supervisor::{CommandOutput, CommandRequest, Request};
+    use std::collections::BTreeMap;
+    use std::io::{Seek, SeekFrom};
+    let mut settlements = BTreeMap::new();
+    let mut prerequisites = BTreeMap::new();
+    let mut requests = Vec::new();
+    // Resolve all applicability and baselines before any command starts.
+    for (index, command) in commands.iter().enumerate() {
+        let unmet = command
+            .applicability
+            .environment
+            .iter()
+            .find_map(|(fact, required)| {
+                let observed = environment.get(index)?.get(fact)?;
+                (observed != required).then(|| (fact.clone(), required.clone(), observed.clone()))
+            });
+        if let Some(unmet) = unmet {
+            prerequisites.insert(index, unmet);
+            continue;
+        }
+        let directory = if command.reject_process_leaks {
+            let directory = directories
+                .and_then(|paths| paths.get(index))
+                .cloned()
+                .flatten()
+                .context("parallel Tester command lacks prepared settlement directory")?;
+            let settlement = ProcessSettlement::begin_prepared(directory.clone(), collector)?;
+            settlements.insert(index, settlement);
+            Some(directory)
+        } else {
+            None
+        };
+        requests.push(CommandRequest {
+            index,
+            command: command.command.clone(),
+            settlement: directory,
+        });
+    }
+    let eligible = requests
+        .iter()
+        .map(|command| command.index)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut records: BTreeMap<usize, CommandOutput> = BTreeMap::new();
+    let mut errors = Vec::new();
+    if !requests.is_empty() {
+        let request = Request {
+            workspace: fs::canonicalize(workspace)?,
+            profile: profile.map(|profile| profile.path.clone()),
+            commands: requests,
+        };
+        // An anonymous, read-only inherited stdin carries the immutable launch
+        // plan without ARG_MAX limits or a candidate-writable protocol file.
+        let mut input = tempfile::tempfile()?;
+        serde_json::to_writer(&mut input, &request)?;
+        input.seek(SeekFrom::Start(0))?;
+        #[cfg(not(test))]
+        let executable = std::env::current_exe()?;
+        #[cfg(test)]
+        let executable = assert_cmd::cargo::cargo_bin("fluent");
+        let mut supervisor = Command::new(executable);
+        supervisor.arg("tester-supervisor").stdin(input);
+        bind_tester_child_to_workspace(&mut supervisor, workspace);
+        for (key, value) in launch_env {
+            supervisor.env(key, value);
+        }
+        match crate::execution::output(&mut supervisor, &artifact.join("transcript.jsonl")) {
+            Ok(output) => {
+                crate::tester_permissions::write_command_artifact(
+                    &artifact.join("supervisor-stderr.log"),
+                    &output.stderr,
+                )?;
+                if !output.status.success() {
+                    errors.push(format!("Tester supervisor exited with {}", output.status));
+                }
+                for line in output
+                    .stdout
+                    .split(|byte| *byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                {
+                    match serde_json::from_slice::<CommandOutput>(line) {
+                        Ok(record)
+                            if eligible.contains(&record.index)
+                                && !records.contains_key(&record.index) =>
+                        {
+                            if let Some(error) = &record.error {
+                                errors.push(format!("command {}: {error}", record.index));
+                            }
+                            records.insert(record.index, record);
+                        }
+                        _ => errors.push(
+                            "malformed, duplicate, or unexpected Tester supervisor result"
+                                .to_string(),
+                        ),
+                    }
+                }
+            }
+            Err(error) => errors.push(format!("Tester supervisor did not settle: {error:#}")),
+        }
+    }
+    let mut results = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        let mut result = CommandResult {
+            command: command.command.clone(),
+            test_harness: command.test_harness.clone(),
+            exit_code: -1,
+            duration_ms: 0,
+            stdout_log: format!("commands/{index}-stdout.log"),
+            stderr_log: format!("commands/{index}-stderr.log"),
+            failure_cause: Some(CommandFailureCause::Unclassified),
+            permission_receipt: None,
+            permission_receipt_id: None,
+            process_settlement: None,
+        };
+        let (stdout, stderr) = if let Some((fact, required, observed)) =
+            prerequisites.remove(&index)
+        {
+            result.exit_code = 125;
+            let stderr = format!("Required {fact}={required}, observed {observed}; prerequisite prevented execution.\n").into_bytes();
+            result.failure_cause = Some(CommandFailureCause::UnmetPrerequisite {
+                fact,
+                required,
+                observed,
+            });
+            (Vec::new(), stderr)
+        } else if let Some(record) = records.remove(&index) {
+            result.exit_code = if record.error.is_some() {
+                -1
+            } else {
+                record.exit_code
+            };
+            result.duration_ms = record.duration_ms;
+            result.failure_cause =
+                (result.exit_code != 0).then_some(CommandFailureCause::Unclassified);
+            (record.stdout, record.stderr)
+        } else {
+            errors.push(format!("Tester supervisor did not prove command {index}"));
+            (
+                Vec::new(),
+                b"Tester supervisor did not prove this command's result\n".to_vec(),
+            )
+        };
+        crate::tester_permissions::write_command_artifact(
+            &artifact.join(&result.stdout_log),
+            &stdout,
+        )?;
+        crate::tester_permissions::write_command_artifact(
+            &artifact.join(&result.stderr_log),
+            &stderr,
+        )?;
+        if let Some(settlement) = settlements.remove(&index) {
+            match settlement.new_processes(collector) {
+                Ok(leaks) => {
+                    result.process_settlement = Some(ProcessSettlementEvidence {
+                        settlement_directory: settlement.directory.display().to_string(),
+                        leaks: leaks
+                            .into_iter()
+                            .map(|leak| ProcessLeak {
+                                pid: leak.pid,
+                                kind: leak.kind,
+                                settlement_directory: leak
+                                    .settlement_directory
+                                    .display()
+                                    .to_string(),
+                            })
+                            .collect(),
+                    })
+                }
+                Err(error) => {
+                    errors.push(format!("command {index} settlement inventory: {error:#}"))
+                }
+            }
+        }
+        results.push(result);
+    }
+    Ok((results, (!errors.is_empty()).then(|| errors.join("\n"))))
 }
 
 fn run_command(
@@ -1949,6 +2173,7 @@ mod tests {
             None,
             &[],
             &HostProcessInventoryCollector,
+            false,
         )
         .expect_err("a requested command needs its own profile");
         assert!(error.to_string().contains("per-command profiles"));
@@ -1980,6 +2205,7 @@ mod tests {
             None,
             &[],
             &HostProcessInventoryCollector,
+            false,
         )
         .expect_err("a requested command needs its pinned request identity");
         assert!(error.to_string().contains("admission identity"));
@@ -2021,6 +2247,74 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
     use tempfile::TempDir;
+
+    #[test]
+    fn tester_parallel_commands_preserve_ordered_results() {
+        let workspace = TempDir::new().unwrap();
+        let artifact = TempDir::new().unwrap();
+        // Each eligible command must observe its peer before it can finish.
+        // Serial execution times out and cannot satisfy this rendezvous.
+        let command = |own: &str, peer: &str, delay: &str| {
+            format!(
+                "echo {own} >> launches; touch {own}; n=0; until test -f {peer}; do n=$((n+1)); test $n -lt 100 || exit 91; sleep 0.01; done; sleep {delay}; printf '{own}-out'; printf '{own}-err' >&2"
+            )
+        };
+        let first = command("first", "second", "0.1");
+        let second = command("second", "first", "0.01");
+        write_tester_yaml(workspace.path(), &serde_json::json!({
+            "parallel_commands": true,
+            "commands": [
+                {"command":first,"test_harness":"shell-harness", "reject_process_leaks":true},
+                {"command":"touch forbidden", "test_harness":"shell-harness", "applicability":{"environment":{"os":"unavailable-os"}}},
+                {"command":second,"test_harness":"shell-harness", "reject_process_leaks":true}
+            ]
+        }).to_string());
+        write_extractor(workspace.path(), "#!/bin/sh\necho '[]'\n");
+        run_with_sandbox_profile_and_collector(
+            workspace.path(),
+            artifact.path(),
+            None,
+            None,
+            &RecordingCollector::new(),
+        )
+        .unwrap();
+        let results = read_results(artifact.path());
+        assert_eq!(results.commands.len(), 3);
+        assert_eq!(results.commands[0].command, first);
+        assert_eq!(results.commands[2].command, second);
+        assert!(!workspace.path().join("forbidden").exists());
+        assert_eq!(results.commands[1].exit_code, 125);
+        assert!(matches!(
+            results.commands[1].failure_cause,
+            Some(CommandFailureCause::UnmetPrerequisite { .. })
+        ));
+        for (index, name) in [(0, "first"), (2, "second")] {
+            let result = &results.commands[index];
+            assert_eq!(result.exit_code, 0);
+            assert!(result.duration_ms > 0);
+            assert_eq!(
+                fs::read_to_string(artifact.path().join(&result.stdout_log)).unwrap(),
+                format!("{name}-out")
+            );
+            assert_eq!(
+                fs::read_to_string(artifact.path().join(&result.stderr_log)).unwrap(),
+                format!("{name}-err")
+            );
+            assert!(result.process_settlement.as_ref().unwrap().leaks.is_empty());
+        }
+        let mut launches = fs::read_to_string(workspace.path().join("launches"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        launches.sort();
+        assert_eq!(launches, ["first", "second"]);
+        let manifest: CanonicalRunManifest =
+            serde_json::from_slice(&fs::read(artifact.path().join("canonical-run.json")).unwrap())
+                .unwrap();
+        assert!(manifest.full_run);
+        assert_eq!(manifest.commands.len(), 3);
+    }
 
     #[test]
     fn tester_parallel_rejects_permission_requests() {
@@ -2616,6 +2910,7 @@ mod tests {
             Some(&sandbox.settlement_directories),
             &[],
             &collector,
+            false,
         )
         .unwrap();
 

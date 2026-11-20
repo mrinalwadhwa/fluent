@@ -45,6 +45,10 @@ use fluent::work_task_executor::{self, WorkTaskRunConfig};
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if matches!(cli.command, Some(Commands::TesterSupervisor)) {
+        return fluent::tester_supervisor::serve();
+    }
+
     let cwd = std::env::current_dir()?;
     let sandbox_root = cli
         .sandbox_root
@@ -94,6 +98,7 @@ fn main() -> Result<()> {
     let is_update_command = matches!(cli.command, Some(Commands::Update));
 
     match cli.command {
+        Some(Commands::TesterSupervisor) => unreachable!("handled before project setup"),
         Some(Commands::AgentSource { command }) => match command {
             fluent::cli::AgentSourceCommands::Terminal {
                 project_root,
