@@ -68,10 +68,10 @@ def check_policy(config, commands):
                    if line.lstrip().startswith('FLUENT_TEST_HOST_SANDBOX_PREFLIGHT=pass ')
                    and 'cargo nextest run' in line]
     expected = '''cargo nextest run --features test-support --no-fail-fast
-        --test-threads 4 --message-format libtest-json
+        --test-threads 8 --message-format libtest-json
         -E "not ($(cat tests/fixtures/dashboard-terminal-host.filter))" 2>&1'''
     assert [shlex.split(line) for line in invocations] == [shlex.split(expected)], (
-        'preserve the canonical default-profile four-slot SSH selection'
+        'preserve the canonical default-profile eight-slot SSH selection'
     )
 
 
@@ -94,7 +94,7 @@ for label, mutate in mutations:
     else:
         raise AssertionError(f'validator accepted mutation: {label}')
 
-changed_tester = tester.replace('--test-threads 4', '--test-threads 8')
+changed_tester = tester.replace('--test-threads 8', '--test-threads 4')
 try:
     check_policy(policy, changed_tester)
 except AssertionError:

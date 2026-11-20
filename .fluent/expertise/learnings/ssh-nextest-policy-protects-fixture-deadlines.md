@@ -15,7 +15,7 @@ pool from running alongside them. Selecting the binary also covers cases whose
 names do not start with `ssh_`.
 
 Preserve the separate process-and-relay reservation when changing this policy.
-The canonical `.fluent/tester.yaml` command uses the default profile and four
+The canonical `.fluent/tester.yaml` command uses the default profile and eight
 slots; changing that command can change the scheduling contract even when the
 TOML stays intact.
 
