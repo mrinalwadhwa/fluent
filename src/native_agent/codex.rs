@@ -3484,7 +3484,10 @@ mod tests {
         let read: Value =
             serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(read["method"], "config/read");
-        let workspace = read["params"]["cwd"].as_str().unwrap();
+        let workspace = Path::new(read["params"]["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap();
+        let workspace = workspace.to_str().unwrap();
         let response = json!({"id":2,"result":{"config":{
             "projects": {(workspace): {"trust_level":"trusted"}},
             "model": model,
@@ -4669,6 +4672,10 @@ mod tests {
     #[test]
     fn codex_bootstrap_timeout_waits_on_original_request() {
         let workspace = tempfile::tempdir().unwrap();
+        let assigned = workspace.path().join("assigned");
+        fs::create_dir(&assigned).unwrap();
+        let alias = workspace.path().join("alias");
+        std::os::unix::fs::symlink(&assigned, &alias).unwrap();
         let (owner, stream) = UnixStream::pair().unwrap();
         let fake = std::thread::spawn(move || {
             let mut socket = tungstenite::accept(stream).unwrap();
@@ -4705,7 +4712,7 @@ mod tests {
         });
         let result = bootstrap_stream(
             owner,
-            workspace.path(),
+            &alias,
             "gpt-assigned",
             Some("medium"),
             CoderSession::Ephemeral,
