@@ -2486,6 +2486,88 @@ mod tests {
     }
 
     #[test]
+    fn tester_parallel_success_retains_extracted_records() {
+        let workspace = TempDir::new().unwrap();
+        let artifact = TempDir::new().unwrap();
+        let command = |own: &str, peer: &str| {
+            format!(
+                "touch {own}-started; n=0; until test -f {peer}-started; do n=$((n+1)); test $n -lt 100 || exit 91; sleep 0.01; done; printf '{own}-out'; printf '{own}-err' >&2; touch {own}-finished"
+            )
+        };
+        let first = command("first", "second");
+        let second = command("second", "first");
+        write_tester_yaml(
+            workspace.path(),
+            &serde_json::json!({
+                "parallel_commands": true,
+                "commands": [
+                    {"command": first, "test_harness": "shell-harness", "reject_process_leaks": true},
+                    {"command": second, "test_harness": "shell-harness", "reject_process_leaks": true}
+                ]
+            })
+            .to_string(),
+        );
+        write_extractor(
+            workspace.path(),
+            r#"#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+
+artifact = pathlib.Path(sys.argv[1])
+commands = json.loads((artifact / "commands.json").read_text())
+assert len(commands) == 2
+records = []
+for index, name in enumerate(("first", "second")):
+    assert pathlib.Path(name + "-finished").is_file(), "command still running at extraction"
+    command = commands[index]
+    assert command["exit_code"] == 0
+    assert command["process_settlement"]["leaks"] == []
+    assert command["stdout_log"] == f"commands/{index}-stdout.log"
+    assert command["stderr_log"] == f"commands/{index}-stderr.log"
+    assert (artifact / command["stdout_log"]).read_text() == name + "-out"
+    assert (artifact / command["stderr_log"]).read_text() == name + "-err"
+    records.append({"id": "tests/parallel.sh::" + name,
+                    "test_harness": command["test_harness"], "status": "pass",
+                    "duration_ms": command["duration_ms"], "failure_excerpt": None})
+pathlib.Path("extracted").touch()
+print(json.dumps(records))
+"#,
+        );
+
+        let outcome = run_with_sandbox_profile_and_collector(
+            workspace.path(),
+            artifact.path(),
+            None,
+            None,
+            &RecordingCollector::new(),
+        )
+        .unwrap();
+        assert_eq!(outcome, TesterOutcome::Passed);
+        assert!(workspace.path().join("extracted").is_file());
+        let results = read_results(artifact.path());
+        assert!(results.error.is_none());
+        assert_eq!(results.commands.len(), 2);
+        assert_eq!(results.commands[0].command, first);
+        assert_eq!(results.commands[1].command, second);
+        assert_eq!(results.summary.total, 2);
+        assert_eq!(results.summary.pass, 2);
+        assert_eq!(results.summary.fail, 0);
+        assert_eq!(results.summary.skipped, 0);
+        assert_eq!(results.tests.len(), 2);
+        for (record, name) in results.tests.iter().zip(["first", "second"]) {
+            assert_eq!(record.id, format!("tests/parallel.sh::{name}"));
+            assert_eq!(record.status, "pass");
+            assert_eq!(record.test_harness, "shell-harness");
+            assert_eq!(
+                record.identity,
+                crate::verification_reference::normalize_native_identity(&record.id)
+            );
+            assert!(record.identity.is_some());
+        }
+    }
+
+    #[test]
     fn tester_parallel_commands_preserve_ordered_results() {
         let workspace = TempDir::new().unwrap();
         let artifact = TempDir::new().unwrap();
