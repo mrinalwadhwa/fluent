@@ -156,6 +156,8 @@ pub fn harness_error_requires_project_repair(artifact_dir: &Path) -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct TesterConfig {
+    #[serde(default)]
+    pub(crate) parallel_commands: bool,
     pub(crate) commands: Vec<TesterCommand>,
 }
 
@@ -225,6 +227,7 @@ pub(crate) struct CanonicalRunManifest {
 /// has durably reserved permission to start.
 #[derive(Debug, Clone)]
 pub struct TesterPlan {
+    parallel_commands: bool,
     commands: Vec<TesterCommand>,
     original_indexes: Vec<usize>,
 }
@@ -234,6 +237,7 @@ pub fn plan(candidate_workspace: &Path) -> Result<TesterPlan> {
     let config = read_tester_config(&candidate_workspace.join(TESTER_YAML_PATH))?;
     let original_indexes = (0..config.commands.len()).collect();
     Ok(TesterPlan {
+        parallel_commands: config.parallel_commands,
         commands: config.commands,
         original_indexes,
     })
@@ -241,6 +245,7 @@ pub fn plan(candidate_workspace: &Path) -> Result<TesterPlan> {
 
 /// The sandbox profile and host-owned settlement paths prepared for one Tester run.
 pub struct TesterSandbox {
+    parallel_commands: bool,
     profile: Option<os::SandboxProfile>,
     command_profiles: Vec<Option<os::SandboxProfile>>,
     candidate_commit: Option<String>,
@@ -252,6 +257,7 @@ pub struct TesterSandbox {
 
 /// Canonical settlement paths created for an authorized Tester Task.
 pub struct TesterSettlement {
+    parallel_commands: bool,
     settlement_directories: Vec<Option<PathBuf>>,
     commands: Vec<TesterCommand>,
     original_indexes: Vec<usize>,
@@ -305,6 +311,7 @@ pub fn plan_failed_commands(
 
     Ok((
         TesterPlan {
+            parallel_commands: current.parallel_commands,
             commands,
             original_indexes: failed_indexes.clone(),
         },
@@ -361,6 +368,7 @@ pub(crate) fn plan_chained_failed_commands(
 
     Ok((
         TesterPlan {
+            parallel_commands: current.parallel_commands,
             commands,
             original_indexes,
         },
@@ -582,6 +590,7 @@ fn prepare_settlement_directories_with(
     plan: &TesterPlan,
     mut prepare_directory: impl FnMut(PathBuf) -> Result<PathBuf>,
 ) -> Result<TesterSettlement> {
+    validate_parallel_commands(plan.parallel_commands, &plan.commands)?;
     let root = artifact_dir.join("commands/settlement");
     let created_parents = [artifact_dir.join("commands"), root.clone()]
         .into_iter()
@@ -615,6 +624,7 @@ fn prepare_settlement_directories_with(
         }
     }
     Ok(TesterSettlement {
+        parallel_commands: plan.parallel_commands,
         settlement_directories,
         commands: plan.commands.clone(),
         original_indexes: plan.original_indexes.clone(),
@@ -695,10 +705,12 @@ fn render_sandbox_profile_with_cache_inner(
         std::env::var_os("PATH").as_deref(),
     )?;
     let TesterSettlement {
+        parallel_commands,
         settlement_directories,
         commands,
         original_indexes,
     } = settlement;
+    validate_parallel_commands(parallel_commands, &commands)?;
     let has_permission_request = commands
         .iter()
         .any(|command| !command.permissions.is_empty());
@@ -722,6 +734,7 @@ fn render_sandbox_profile_with_cache_inner(
         .unwrap_or_default();
     if no_sandbox {
         return Ok(TesterSandbox {
+            parallel_commands,
             profile: None,
             command_profiles: Vec::new(),
             candidate_commit,
@@ -742,6 +755,7 @@ fn render_sandbox_profile_with_cache_inner(
             == Some("pass")
     {
         return Ok(TesterSandbox {
+            parallel_commands,
             profile: None,
             command_profiles: Vec::new(),
             candidate_commit,
@@ -865,6 +879,7 @@ fn render_sandbox_profile_with_cache_inner(
                 }
             }
             Ok(TesterSandbox {
+                parallel_commands,
                 profile: Some(profile),
                 command_profiles,
                 candidate_commit,
@@ -1537,10 +1552,22 @@ pub(crate) fn read_tester_config(path: &Path) -> Result<TesterConfig> {
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let config: TesterConfig =
         serde_yaml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
+    validate_parallel_commands(config.parallel_commands, &config.commands)?;
     if config.commands.is_empty() {
         anyhow::bail!("tester.yaml declares no commands");
     }
     Ok(config)
+}
+
+fn validate_parallel_commands(parallel: bool, commands: &[TesterCommand]) -> Result<()> {
+    anyhow::ensure!(
+        !parallel
+            || commands
+                .iter()
+                .all(|command| command.permissions.is_empty()),
+        "parallel Tester commands do not support elevated permissions"
+    );
+    Ok(())
 }
 
 fn run_command(
@@ -1994,6 +2021,25 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
     use tempfile::TempDir;
+
+    #[test]
+    fn tester_parallel_rejects_permission_requests() {
+        let workspace = TempDir::new().unwrap();
+        let artifact = TempDir::new().unwrap();
+        write_tester_yaml(
+            workspace.path(),
+            "parallel_commands: true\ncommands:\n  - command: 'touch launched'\n    test_harness: shell-harness\n  - command: 'true'\n    test_harness: shell-harness\n    permissions: [process-table-read]\n",
+        );
+        write_extractor(
+            workspace.path(),
+            "#!/bin/sh\ntouch extractor-launched\necho '[]'\n",
+        );
+        let error = plan(workspace.path()).unwrap_err();
+        assert!(error.to_string().contains("parallel"));
+        assert!(!artifact.path().join("commands").exists());
+        assert!(!workspace.path().join("launched").exists());
+        assert!(!workspace.path().join("extractor-launched").exists());
+    }
 
     #[test]
     fn tester_runs_declared_commands_sequentially() {
