@@ -1996,6 +1996,51 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn tester_runs_declared_commands_sequentially() {
+        for opt_in in ["", "parallel_commands: false\n"] {
+            let workspace = TempDir::new().unwrap();
+            let artifact = TempDir::new().unwrap();
+            write_tester_yaml(
+                workspace.path(),
+                &format!(
+                    "{opt_in}commands:\n  - command: 'sleep 0.05; echo first > order; printf first; printf first-error >&2'\n    test_harness: shell-harness\n  - command: 'test $(cat order) = first; echo second >> order; printf second'\n    test_harness: shell-harness\n"
+                ),
+            );
+            write_extractor(workspace.path(), "#!/bin/sh\necho '[]'\n");
+            assert_eq!(
+                run_with_sandbox_profile_and_collector(
+                    workspace.path(),
+                    artifact.path(),
+                    None,
+                    None,
+                    &RecordingCollector::new()
+                )
+                .unwrap(),
+                TesterOutcome::Passed
+            );
+            assert_eq!(
+                fs::read_to_string(workspace.path().join("order")).unwrap(),
+                "first\nsecond\n"
+            );
+            let results = read_results(artifact.path());
+            assert_eq!(results.commands.len(), 2);
+            assert!(results.commands.iter().all(|result| result.exit_code == 0));
+            assert_eq!(
+                fs::read(artifact.path().join(&results.commands[0].stdout_log)).unwrap(),
+                b"first"
+            );
+            assert_eq!(
+                fs::read(artifact.path().join(&results.commands[0].stderr_log)).unwrap(),
+                b"first-error"
+            );
+            assert_eq!(
+                fs::read(artifact.path().join(&results.commands[1].stdout_log)).unwrap(),
+                b"second"
+            );
+        }
+    }
+
+    #[test]
     fn persisted_harness_error_distinguishes_project_repair_from_environment_retry() {
         let project_owned = TempDir::new().unwrap();
         persist_harness_error(
@@ -3711,29 +3756,6 @@ echo '[{"id": "my_test", "test_harness": "cargo-nextest", "status": "pass", "dur
         let results = read_results(artifact_dir.path());
         assert_ne!(results.commands[0].exit_code, 0);
         assert_eq!(results.commands[1].exit_code, 0);
-    }
-
-    #[test]
-    fn tester_runs_declared_commands_sequentially() {
-        let workspace = TempDir::new().unwrap();
-        let artifact_dir = TempDir::new().unwrap();
-        make_workspace(workspace.path());
-
-        let marker_file = workspace.path().join("order.txt");
-        write_tester_yaml(
-            workspace.path(),
-            &format!(
-                "commands:\n  - command: echo first >> {path}\n    test_harness: shell-harness\n  - command: echo second >> {path}\n    test_harness: shell-harness\n",
-                path = marker_file.display()
-            ),
-        );
-        write_extractor(workspace.path(), "#!/bin/sh\necho '[]'\n");
-
-        run(workspace.path(), artifact_dir.path(), true, &resolver()).unwrap();
-
-        let content = fs::read_to_string(&marker_file).unwrap();
-        let lines: Vec<&str> = content.trim().lines().collect();
-        assert_eq!(lines, vec!["first", "second"]);
     }
 
     #[test]
