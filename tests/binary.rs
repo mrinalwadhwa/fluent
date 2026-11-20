@@ -63704,6 +63704,167 @@ fn attempt_cancel_settles_learner_waiting_for_provider_capacity() {
 }
 
 #[test]
+fn attempt_cancel_parallel_tester_stops_all_children() {
+    use fluent::{execution::ExecutionRecord, work_model::*};
+    let tmp = TempDir::new().unwrap();
+    let project = setup_git_project(&tmp);
+    let markers = [tmp.path().join("first"), tmp.path().join("second")];
+    let extractor = tmp.path().join("extractor");
+    let commands = markers.iter().map(|marker| serde_json::json!({
+        "command": format!("sleep 120 & printf '%s %s' \"$$\" \"$!\" > '{}.tmp'; mv '{}.tmp' '{}'; wait", marker.display(), marker.display(), marker.display()),
+        "test_harness":"shell-harness"
+    })).collect::<Vec<_>>();
+    commit_file(
+        &project,
+        ".fluent/tester.yaml",
+        &serde_json::json!({"parallel_commands":true,"commands":commands}).to_string(),
+        "Add concurrent Tester fixture",
+    );
+    commit_file(
+        &project,
+        ".fluent/extract-tester-results",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nprintf '[]\\n'\n",
+            extractor.display()
+        ),
+        "Record extractor launch",
+    );
+    let id = format!(
+        "cancel-parallel-{}",
+        tmp.path().file_name().unwrap().to_string_lossy()
+    );
+    let (project, candidate, _) =
+        create_focused_evidence_item(project, &id, "tests", "Verdict: fail\n");
+    let store = WorkModelStore::new(&project);
+    let mut item = store.read_work_item(&id).unwrap();
+    complete_cancellation_fixture_reviews(&project, &mut item);
+    let task_id = item.add_final_tester_task("attempt-1").unwrap();
+    item.attempts[0].status = AttemptStatus::Reviewing;
+    item.attempts[0].pause_kind = None;
+    let area = project.join(
+        &item.attempts[0]
+            .tasks
+            .last()
+            .unwrap()
+            .artifact_area
+            .as_ref()
+            .unwrap()
+            .path,
+    );
+    store.write_work_item(&item).unwrap();
+    let _workspace = bind_candidate_to_managed_sibling(&project, &id, &candidate);
+    let record_path = area.join("execution.json");
+    let _execution_cleanup = VerificationConcurrencyExecution {
+        record_path: record_path.clone(),
+    };
+    let diagnostics = tmp.path().join("tester.log");
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("fluent"));
+    command
+        .current_dir(&project)
+        .env("FLUENT_NO_UPDATE_CHECK", "1")
+        .env("FLUENT_TEST_HERMETIC_PROVIDERS", "1")
+        .env("FLUENT_TEST_HOST_SANDBOX_PREFLIGHT", "pass")
+        .args(["task", "run", &id, "attempt-1", &task_id, "--no-sandbox"])
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&diagnostics).unwrap());
+    let mut runner = OwnedFixtureProcess::spawn(&mut command);
+    assert!(
+        poll_until(std::time::Duration::from_secs(15), || {
+            markers.iter().all(|marker| marker.is_file()) || runner.try_wait().unwrap().is_some()
+        }) && markers.iter().all(|marker| marker.is_file()),
+        "both concurrent commands must start: {}",
+        fs::read_to_string(&diagnostics).unwrap()
+    );
+    let record: ExecutionRecord = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    let mut pids = vec![record.leader_pid as i32];
+    for marker in &markers {
+        pids.extend(
+            fs::read_to_string(marker)
+                .unwrap()
+                .split_whitespace()
+                .map(|pid| pid.parse::<i32>().unwrap()),
+        );
+    }
+    assert_eq!(
+        pids.len(),
+        5,
+        "supervisor, both shells, and both descendants"
+    );
+    for pid in &pids {
+        assert_eq!(unsafe { libc::kill(*pid, 0) }, 0);
+        assert_eq!(
+            unsafe { libc::getpgid(*pid) },
+            record.process_group_id as i32
+        );
+    }
+    assert!(cancellation_fixture_owns_execution(&record_path));
+    assert!(!extractor.exists());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("fluent"));
+    command
+        .current_dir(&project)
+        .env("FLUENT_NO_UPDATE_CHECK", "1")
+        .args(["attempt", "cancel", &id, "attempt-1"])
+        .stdout(std::process::Stdio::null());
+    let mut cancel = OwnedFixtureProcess::spawn(&mut command);
+    assert!(
+        poll_until(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            || {
+                cancel.try_wait().unwrap().is_some_and(|status| {
+                    assert!(status.success());
+                    true
+                })
+            }
+        ),
+        "cancellation must settle before the commands' natural lifetime"
+    );
+    assert!(poll_until(
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        || runner.try_wait().unwrap().is_some()
+    ));
+    // Observe OS exit and ownership before any fixture guard can clean up.
+    assert!(
+        poll_until(std::time::Duration::from_secs(2), || {
+            pids.iter().all(|pid| {
+                (unsafe { libc::kill(*pid, 0) }) == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            }) && !cancellation_fixture_owns_execution(&record_path)
+        }),
+        "all commands and descendants must exit and release ownership"
+    );
+    assert!(
+        !extractor.exists(),
+        "a canceled run cannot launch extraction"
+    );
+    let after = store.read_work_item(&id).unwrap();
+    assert_eq!(after.attempts[0].status, AttemptStatus::NeedsUser);
+    assert_eq!(after.attempts[0].pause_kind, Some(PauseKind::Interrupted));
+    assert!(
+        after.attempts[0]
+            .cancellation
+            .as_ref()
+            .unwrap()
+            .settled_at
+            .is_some()
+    );
+    let task = after.attempts[0]
+        .tasks
+        .iter()
+        .find(|task| task.id == task_id)
+        .unwrap();
+    assert_ne!(task.status, TaskStatus::Complete);
+    assert_eq!(after.attempts[0].tasks.len(), item.attempts[0].tasks.len());
+    if let Ok(bytes) = fs::read(area.join("tester-results.json")) {
+        let results: fluent::tester::TesterResults = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            results.error.is_some(),
+            "cancellation cannot publish a passing result"
+        );
+    }
+}
+
+#[test]
 fn attempt_cancel_between_tester_commands_blocks_next_child() {
     tester_at_settled_command_boundary(true, true);
 }
