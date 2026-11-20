@@ -46,8 +46,9 @@ fn run(
     let result = (|| -> Result<i32> {
         // Files allow the shell to exit even if a leaked descendant retains its
         // output descriptors. The host's per-command inventory detects that leak.
-        let mut out = tempfile::tempfile()?;
-        let mut err = tempfile::tempfile()?;
+        let capture_directory = request.settlement.as_deref().unwrap_or(workspace);
+        let mut out = tempfile::tempfile_in(capture_directory)?;
+        let mut err = tempfile::tempfile_in(capture_directory)?;
         let mut command = match profile {
             Some(path) => {
                 let mut command = Command::new("/usr/bin/sandbox-exec");

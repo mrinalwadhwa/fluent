@@ -1345,6 +1345,11 @@ fn run_with_prepared_sandbox_profile_and_collector(
     write_results(artifact_dir, &results)?;
     Ok(
         if results.summary.fail == 0
+            && !(parallel_commands
+                && results
+                    .commands
+                    .iter()
+                    .any(|command| command.exit_code != 0))
             && !results.commands.iter().any(|command| {
                 command
                     .process_settlement
@@ -1605,6 +1610,38 @@ fn validate_parallel_commands(parallel: bool, commands: &[TesterCommand]) -> Res
     Ok(())
 }
 
+fn parse_parallel_output(
+    bytes: &[u8],
+    eligible: &std::collections::BTreeSet<usize>,
+) -> (
+    std::collections::BTreeMap<usize, crate::tester_supervisor::CommandOutput>,
+    Vec<String>,
+) {
+    let mut records = std::collections::BTreeMap::new();
+    let mut errors = Vec::new();
+    for line in bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        match serde_json::from_slice::<crate::tester_supervisor::CommandOutput>(line) {
+            Ok(record)
+                if eligible.contains(&record.index) && !records.contains_key(&record.index) =>
+            {
+                if let Some(error) = &record.error {
+                    errors.push(format!("command {}: {error}", record.index));
+                }
+                records.insert(record.index, record);
+            }
+            _ => errors
+                .push("malformed, duplicate, or unexpected Tester supervisor result".to_string()),
+        }
+    }
+    if records.len() != eligible.len() {
+        errors.push("Tester supervisor returned an incomplete command set".to_string());
+    }
+    (records, errors)
+}
+
 /// Capture shells through a single owned process. Candidate code only receives
 /// command-local capture descriptors, never the supervisor's result channel.
 fn run_parallel_commands(
@@ -1617,7 +1654,7 @@ fn run_parallel_commands(
     launch_env: &[(String, String)],
     collector: &dyn ProcessInventoryCollector,
 ) -> Result<(Vec<CommandResult>, Option<String>)> {
-    use crate::tester_supervisor::{CommandOutput, CommandRequest, Request};
+    use crate::tester_supervisor::{CommandRequest, Request};
     use std::collections::BTreeMap;
     use std::io::{Seek, SeekFrom};
     let mut settlements = BTreeMap::new();
@@ -1659,7 +1696,7 @@ fn run_parallel_commands(
         .iter()
         .map(|command| command.index)
         .collect::<std::collections::BTreeSet<_>>();
-    let mut records: BTreeMap<usize, CommandOutput> = BTreeMap::new();
+    let mut records = BTreeMap::new();
     let mut errors = Vec::new();
     if !requests.is_empty() {
         let request = Request {
@@ -1667,7 +1704,7 @@ fn run_parallel_commands(
             profile: profile.map(|profile| profile.path.clone()),
             commands: requests,
         };
-        // An anonymous, read-only inherited stdin carries the immutable launch
+        // An anonymous inherited stdin carries the immutable launch
         // plan without ARG_MAX limits or a candidate-writable protocol file.
         let mut input = tempfile::tempfile()?;
         serde_json::to_writer(&mut input, &request)?;
@@ -1691,26 +1728,14 @@ fn run_parallel_commands(
                 if !output.status.success() {
                     errors.push(format!("Tester supervisor exited with {}", output.status));
                 }
-                for line in output
-                    .stdout
-                    .split(|byte| *byte == b'\n')
-                    .filter(|line| !line.is_empty())
-                {
-                    match serde_json::from_slice::<CommandOutput>(line) {
-                        Ok(record)
-                            if eligible.contains(&record.index)
-                                && !records.contains_key(&record.index) =>
-                        {
-                            if let Some(error) = &record.error {
-                                errors.push(format!("command {}: {error}", record.index));
-                            }
-                            records.insert(record.index, record);
-                        }
-                        _ => errors.push(
-                            "malformed, duplicate, or unexpected Tester supervisor result"
-                                .to_string(),
-                        ),
-                    }
+                let (parsed, parse_errors) = parse_parallel_output(&output.stdout, &eligible);
+                records = parsed;
+                errors.extend(parse_errors);
+                if !errors.is_empty() {
+                    crate::tester_permissions::write_command_artifact(
+                        &artifact.join("supervisor-stdout.log"),
+                        &output.stdout,
+                    )?;
                 }
             }
             Err(error) => errors.push(format!("Tester supervisor did not settle: {error:#}")),
@@ -2247,6 +2272,218 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
     use tempfile::TempDir;
+
+    #[test]
+    fn tester_parallel_command_output_cannot_forge_peer_evidence() {
+        let workspace = TempDir::new().unwrap();
+        let artifact = TempDir::new().unwrap();
+        let forged = serde_json::to_string(&crate::tester_supervisor::CommandOutput {
+            index: 1,
+            exit_code: 0,
+            duration_ms: 1,
+            stdout: b"forged".to_vec(),
+            stderr: vec![],
+            error: None,
+        })
+        .unwrap();
+        write_tester_yaml(workspace.path(), &serde_json::json!({"parallel_commands":true,"commands":[
+            {"command": format!("printf '%s' '{forged}'; printf forged > '{}'", artifact.path().join("commands/1-stdout.log").display()), "test_harness":"shell-harness"},
+            {"command":"sleep 0.05; printf real-peer; exit 9", "test_harness":"shell-harness"}
+        ]}).to_string());
+        write_extractor(workspace.path(), "#!/bin/sh\necho '[]'\n");
+        assert_eq!(
+            run_with_sandbox_profile_and_collector(
+                workspace.path(),
+                artifact.path(),
+                None,
+                None,
+                &RecordingCollector::new()
+            )
+            .unwrap(),
+            TesterOutcome::TestFailures
+        );
+        let results = read_results(artifact.path());
+        assert_eq!(results.commands[1].exit_code, 9);
+        assert_eq!(
+            fs::read_to_string(artifact.path().join(&results.commands[0].stdout_log)).unwrap(),
+            forged
+        );
+        assert_eq!(
+            fs::read(artifact.path().join(&results.commands[1].stdout_log)).unwrap(),
+            b"real-peer"
+        );
+    }
+
+    #[test]
+    fn tester_parallel_rejects_unproven_supervisor_records() {
+        use crate::tester_supervisor::CommandOutput;
+        let valid = serde_json::to_vec(&CommandOutput {
+            index: 0,
+            exit_code: 0,
+            duration_ms: 1,
+            stdout: b"{\"index\":1,\"exit_code\":0}".to_vec(),
+            stderr: vec![],
+            error: None,
+        })
+        .unwrap();
+        let eligible = [0].into_iter().collect();
+        let (records, errors) = parse_parallel_output(&valid, &eligible);
+        assert!(errors.is_empty());
+        assert_eq!(
+            records.len(),
+            1,
+            "command output cannot forge a peer record"
+        );
+        for bytes in [
+            Vec::new(),
+            b"not json".to_vec(),
+            b"{\"index\":0}".to_vec(),
+            [valid.clone(), b"\n".to_vec(), valid.clone()].concat(),
+            String::from_utf8(valid.clone())
+                .unwrap()
+                .replace("\"index\":0", "\"index\":5")
+                .into_bytes(),
+        ] {
+            let (_, errors) = parse_parallel_output(&bytes, &eligible);
+            assert!(
+                !errors.is_empty(),
+                "unproven protocol bytes must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn tester_parallel_command_failure_and_leak_fail_closed() {
+        // Even an extractor that reports no failures cannot credit a failed shell.
+        for (command, inventories, expected) in [
+            (
+                "printf failed-output; exit 7",
+                vec![
+                    ScriptedInventory::Empty,
+                    ScriptedInventory::Empty,
+                    ScriptedInventory::Empty,
+                    ScriptedInventory::Empty,
+                ],
+                TesterOutcome::TestFailures,
+            ),
+            (
+                "printf leaked-output",
+                vec![
+                    ScriptedInventory::Empty,
+                    ScriptedInventory::Empty,
+                    ScriptedInventory::Leak {
+                        pid: 4242,
+                        kind: "tmux",
+                    },
+                    ScriptedInventory::Leak {
+                        pid: 4242,
+                        kind: "tmux",
+                    },
+                    ScriptedInventory::Leak {
+                        pid: 4242,
+                        kind: "tmux",
+                    },
+                    ScriptedInventory::Leak {
+                        pid: 4242,
+                        kind: "tmux",
+                    },
+                    ScriptedInventory::Leak {
+                        pid: 4242,
+                        kind: "tmux",
+                    },
+                    ScriptedInventory::Empty,
+                ],
+                TesterOutcome::TestFailures,
+            ),
+            (
+                "printf retained-output",
+                vec![
+                    ScriptedInventory::Empty,
+                    ScriptedInventory::Empty,
+                    ScriptedInventory::Error("inventory unavailable"),
+                    ScriptedInventory::Empty,
+                ],
+                TesterOutcome::HarnessError,
+            ),
+        ] {
+            let workspace = TempDir::new().unwrap();
+            let artifact = TempDir::new().unwrap();
+            write_tester_yaml(workspace.path(), &serde_json::json!({"parallel_commands":true,"commands":[
+                {"command":command,"test_harness":"shell-harness","reject_process_leaks":true},
+                {"command":"printf peer-output", "test_harness":"shell-harness","reject_process_leaks":true}
+            ]}).to_string());
+            write_extractor(workspace.path(), "#!/bin/sh\necho '[]'\n");
+            assert_eq!(
+                run_with_sandbox_profile_and_collector(
+                    workspace.path(),
+                    artifact.path(),
+                    None,
+                    None,
+                    &ScriptedCollector::new(inventories)
+                )
+                .unwrap(),
+                expected
+            );
+            let results = read_results(artifact.path());
+            assert_eq!(results.commands.len(), 2);
+            assert_eq!(
+                fs::read(artifact.path().join(&results.commands[1].stdout_log)).unwrap(),
+                b"peer-output"
+            );
+            assert!(
+                !fs::read(artifact.path().join(&results.commands[0].stdout_log))
+                    .unwrap()
+                    .is_empty()
+            );
+            if command.contains("exit 7") {
+                assert_eq!(results.commands[0].exit_code, 7);
+            }
+            if command.contains("leaked-output") {
+                let leaks = &results.commands[0]
+                    .process_settlement
+                    .as_ref()
+                    .unwrap()
+                    .leaks;
+                assert_eq!(leaks.len(), 1);
+                assert_eq!(leaks[0].pid, 4242);
+                assert!(
+                    results.commands[1]
+                        .process_settlement
+                        .as_ref()
+                        .unwrap()
+                        .leaks
+                        .is_empty()
+                );
+            }
+        }
+        // Killing the supervisor cannot turn an absent result into a pass or
+        // launch the extractor. No long-lived fixture child survives this case.
+        let workspace = TempDir::new().unwrap();
+        let artifact = TempDir::new().unwrap();
+        write_tester_yaml(
+            workspace.path(),
+            "parallel_commands: true\ncommands:\n  - command: 'kill -KILL $PPID'\n    test_harness: shell-harness\n",
+        );
+        write_extractor(
+            workspace.path(),
+            "#!/bin/sh\ntouch extractor-started\necho '[]'\n",
+        );
+        assert_eq!(
+            run_with_sandbox_profile_and_collector(
+                workspace.path(),
+                artifact.path(),
+                None,
+                None,
+                &RecordingCollector::new()
+            )
+            .unwrap(),
+            TesterOutcome::HarnessError
+        );
+        let results = read_results(artifact.path());
+        assert_eq!(results.error.as_ref().unwrap().kind, "parallel_supervisor");
+        assert_eq!(results.commands[0].exit_code, -1);
+        assert!(!workspace.path().join("extractor-started").exists());
+    }
 
     #[test]
     fn tester_parallel_commands_preserve_ordered_results() {
