@@ -2,6 +2,8 @@
 
 ## Patterns
 
+- [capture-parallel-command-evidence](testing/patterns/capture-parallel-command-evidence.md) — read when supervising concurrent test commands under one owned Task execution.
+
 - [build-merge-ready-fixtures](testing/patterns/build-merge-ready-fixtures.md) — read when testing local Candidate actions through persisted dashboard state.
 
 - [native-websocket-pressure](testing/patterns/native-websocket-pressure.md) — read when testing concurrent input and partial native display writes

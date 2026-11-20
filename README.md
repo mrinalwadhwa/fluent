@@ -183,7 +183,23 @@ ordinary reviews, final Tester, or Learning.
 
 Reviewers treat the Writer’s focused report as advisory evidence, inspect the implementation and tests themselves, and do not rerun the full suite. If one concrete result is missing, the Tests Reviewer may run one named harness-native check. If its read-only environment cannot run that check, it records the exact command and candidate-relative working directory instead of requesting a source change. Fluent pauses for explicit `fluent attempt evidence run` authorization, which schedules a verification Task bound to the candidate. Run the printed Task command, then `fluent attempt run` to validate its receipt and rerun only the Tests Reviewer. The worker uses private writable scratch against read-only candidate source and retains detailed logs in its Task artifacts. A source finding still returns directly to the Writer, avoiding a complete-suite run for a candidate that is already known to need correction.
 
-After every Reviewer passes, the Tester runs once as the authoritative final gate. It is a deterministic runner, not a coding agent. It reads one or more test commands from the project’s `.fluent/tester.yaml`, runs them sequentially in the candidate workspace, and captures each command’s output, exit code, and duration. The project’s `.fluent/extract-tester-results` executable normalizes those outputs into a single `tester-results.json` artifact, which Fluent binds to the exact reviewed commit. An introduced regression or infrastructure error returns to the Writer; a clean result advances the candidate to Learning.
+After every Reviewer passes, the Tester runs once as the authoritative final gate. It is a deterministic runner, not a coding agent. It reads one or more test commands from the project’s `.fluent/tester.yaml`, runs them sequentially by default in the candidate workspace, and captures each command’s output, exit code, and duration. The project’s `.fluent/extract-tester-results` executable normalizes those outputs into a single `tester-results.json` artifact, which Fluent binds to the exact reviewed commit. An introduced regression or infrastructure error returns to the Writer; a clean result advances the candidate to Learning.
+
+Projects can set top-level `parallel_commands: true` in `.fluent/tester.yaml`
+to overlap independent commands. Fluent retains each command's declared index,
+exit status, duration, output, applicability, and process-settlement evidence.
+One supervisor owns all running commands, so Task cancellation stops them
+together. Missing or malformed supervisor results fail the gate without starting
+the extractor. Parallel commands cannot request elevated Tester permissions;
+Fluent rejects that configuration before launch. Omit the option or set it to
+`false` to keep commands sequential.
+
+Audit shared setup and mutable outputs before opting in. Fluent's own commands
+remain sequential because the Rust command prepares native terminal dependencies
+that the shell command's initial Cargo build reads. In particular, preparation
+rewrites the install receipt that `build.rs` validates. Cargo's target lock does
+not order that preparation with the other command. This dependency must be
+isolated before a concurrent complete-suite trial can establish a timing gain.
 
 Some test tools update tracked lockfiles or generated metadata as a side effect. A Work Task Tester starts only from a clean tracked candidate and restores tracked side effects after each run while retaining the original command evidence. It leaves untracked and ignored build outputs alone; a preexisting tracked edit or changed candidate commit fails closed instead of being overwritten.
 
