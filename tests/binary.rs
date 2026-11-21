@@ -30186,13 +30186,13 @@ fn work_review_codebase_default_creates_worktree_attempt_with_tester() {
 
     fluent_cmd()
         .current_dir(&main_dir)
-        .args(["review", "codebase", "work-1", "attempt-review"])
+        .args(["review", "codebase", "work-1"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "Created review-only Attempt attempt-review against per-branch worktree with 6 task(s)",
+            "Created review-only Attempt attempt-1 against per-branch worktree with 6 task(s)",
         ))
-        .stdout(predicate::str::contains("attempt-review-tester"));
+        .stdout(predicate::str::contains("attempt-1-tester"));
 
     let value = read_work_show_json(&main_dir, "work-1");
     let attempt = &value["attempts"][0];
@@ -30200,7 +30200,7 @@ fn work_review_codebase_default_creates_worktree_attempt_with_tester() {
     let tasks = attempt["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 1 + review::REVIEWERS.len());
     assert_eq!(tasks[0]["kind"], "tester");
-    assert_eq!(tasks[0]["id"], "attempt-review-tester");
+    assert_eq!(tasks[0]["id"], "attempt-1-tester");
     assert_eq!(
         tasks[0]["workspace_access"]["reads"][0]["path"],
         "../work-review-main"
@@ -30211,7 +30211,7 @@ fn work_review_codebase_default_creates_worktree_attempt_with_tester() {
             task["workspace_access"]["reads"][0]["path"],
             "../work-review-main"
         );
-        assert_eq!(task["depends_on"], "attempt-review-tester");
+        assert_eq!(task["depends_on"], "attempt-1-tester");
     }
 }
 
