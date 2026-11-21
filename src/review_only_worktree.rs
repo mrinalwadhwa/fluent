@@ -81,6 +81,14 @@ fn sync(project_root: &Path, worktree_path: &Path, target_commit: &str) -> Resul
             worktree_path.display()
         );
     }
+    crate::worktree::ensure_same_git_repository(project_root, worktree_path).with_context(
+        || {
+            format!(
+                "Refusing to sync review-only worktree {}",
+                worktree_path.display()
+            )
+        },
+    )?;
     if is_dirty(worktree_path)? {
         git::run(
             worktree_path,
@@ -107,7 +115,6 @@ fn sync(project_root: &Path, worktree_path: &Path, target_commit: &str) -> Resul
         &["reset", "--hard", target_commit],
         "reset review-only worktree to target commit",
     )?;
-    let _ = project_root;
     Ok(())
 }
 
@@ -372,6 +379,89 @@ fn is_dirty(worktree_path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    /// Minimal repository with one commit on `main`.
+    fn init_repo(root: &Path) {
+        fs::create_dir_all(root).unwrap();
+        let git_run = |args: &[&str]| {
+            git::run(root, args, "review-only worktree test fixture").unwrap();
+        };
+        git_run(&["init", "-q", "-b", "main"]);
+        git_run(&["config", "user.email", "test@example.com"]);
+        git_run(&["config", "user.name", "test"]);
+        fs::write(root.join("file.txt"), "base").unwrap();
+        git_run(&["add", "file.txt"]);
+        git_run(&["commit", "-q", "-m", "base"]);
+    }
+
+    fn head_of(root: &Path) -> String {
+        git::run_stdout(root, &["rev-parse", "HEAD"], "read HEAD").unwrap()
+    }
+
+    #[test]
+    fn sync_refuses_a_worktree_owned_by_another_repository() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        let other = tmp.path().join("other");
+        init_repo(&project);
+        init_repo(&other);
+
+        // Another repository already occupies the sibling path this project's
+        // branch would map to: two repos on `main` in one parent directory.
+        let foreign = tmp.path().join("work-review-main");
+        git::run(
+            &other,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                foreign.to_str().unwrap(),
+                "main",
+            ],
+            "create foreign worktree",
+        )
+        .unwrap();
+        let foreign_head_before = head_of(&foreign);
+
+        let project_head = head_of(&project);
+        let error = ensure(&project, "main", project_head.trim()).unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(
+            message.contains("belongs to a different git repository"),
+            "expected an ownership error, got: {message}"
+        );
+
+        // The foreign worktree must be left exactly as it was found.
+        assert_eq!(
+            head_of(&foreign),
+            foreign_head_before,
+            "foreign worktree HEAD was moved"
+        );
+        let status = git::run_stdout(&foreign, &["status", "--porcelain"], "read status").unwrap();
+        assert!(
+            status.trim().is_empty(),
+            "foreign worktree was modified: {status}"
+        );
+    }
+
+    #[test]
+    fn sync_accepts_a_worktree_owned_by_this_repository() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        init_repo(&project);
+        let head = head_of(&project);
+        let head = head.trim();
+
+        // First call creates the worktree; the second takes the sync path,
+        // which is where the ownership check runs.
+        let created = ensure(&project, "main", head).unwrap();
+        let synced = ensure(&project, "main", head).unwrap();
+
+        assert_eq!(created, synced);
+        assert_eq!(head_of(&synced), head);
+    }
 
     #[test]
     fn path_handles_simple_branch_name() {
