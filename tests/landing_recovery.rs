@@ -1351,6 +1351,16 @@ fn failed_landing_host_proof_retry_preserves_all_gates() {
             .state,
         EvidenceRecoveryState::NeedsEvidence
     );
+    let next_action = fluent::work_status::attempt_recovery_next_action(
+        Some(rejected_attempt),
+        Some(&rejected.root),
+    )
+    .unwrap();
+    assert!(
+        next_action
+            .contains("--merge-candidate attempt-1-merge-candidate --required-check landing:"),
+        "{next_action}"
+    );
     let target_before = head(&rejected.root);
     assert!(
         land(&rejected).is_err(),
