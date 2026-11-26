@@ -9572,6 +9572,100 @@ fn committed_semantic_matrix_recovery_rejects_invalid_authority() {
     drop(lease);
 }
 
+#[test]
+fn committed_semantic_matrix_recovery_replays_and_resumes() {
+    let tmp = TempDir::new().unwrap();
+    let (fixture, invalid_matrix) = committed_semantic_matrix_recovery_fixture(&tmp);
+    let store = WorkModelStore::new(&fixture.project);
+    committed_matrix_repair_command(&fixture).assert().success();
+    let first = store.read_work_item(&fixture.work).unwrap();
+    let audit = fs::read(&fixture.audit).unwrap();
+    committed_matrix_repair_command(&fixture).assert().success();
+    let replayed = store.read_work_item(&fixture.work).unwrap();
+    assert_eq!(first.attempts[0].tasks, replayed.attempts[0].tasks);
+    assert_eq!(
+        first.attempts[0].recovery_operations,
+        replayed.attempts[0].recovery_operations
+    );
+    assert_eq!(fs::read(&fixture.audit).unwrap(), audit);
+
+    let correction = replayed.attempts[0].tasks.last().unwrap();
+    let correction_area = fixture
+        .project
+        .join(&correction.artifact_area.as_ref().unwrap().path);
+    let bin = tmp.path().join("semantic-matrix-provider");
+    write_mock_claude(
+        &bin,
+        r#"#!/bin/bash
+set -eu
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+area = Path(os.environ['RECOVERY_AREA'])
+path = area / 'writer-completion.json'
+matrix = json.loads(path.read_text())
+for row in matrix['rows']:
+    if row.get('responsibility', 'writer') == 'writer':
+        row['state'] = 'complete'
+        row['implementation-evidence'] = ['candidate.txt: retained source candidate']
+        row['verification'] = [{'command': 'true', 'result': 'pass'}]
+path.write_text(json.dumps(matrix))
+(area / 'no-change.json').write_text(json.dumps({
+    'schema_version': 1,
+    'declaration_path': os.environ['RECOVERY_AREA_REL'] + '/no-change.json',
+    'reason': 'The retained candidate already contains the implementation.',
+    'verification': [{'command': 'true', 'result': 'pass'}]}))
+PY
+"#,
+    );
+    fluent_cmd()
+        .current_dir(&fixture.project)
+        .args(["attempt", "run", &fixture.work, "attempt-1", "--no-sandbox"])
+        .env("PATH", mock_path(&bin))
+        .env("RECOVERY_AREA", &correction_area)
+        .env(
+            "RECOVERY_AREA_REL",
+            &correction.artifact_area.as_ref().unwrap().path,
+        )
+        .assert()
+        .success();
+
+    let resumed = store.read_work_item(&fixture.work).unwrap();
+    let attempt = &resumed.attempts[0];
+    assert_eq!(attempt.tasks[0], first.attempts[0].tasks[0]);
+    assert_eq!(attempt.tasks[1].status, TaskStatus::Complete);
+    assert!(
+        attempt
+            .tasks
+            .iter()
+            .all(|task| task.kind == TaskKind::Write)
+    );
+    let source_area = fixture
+        .project
+        .join(&attempt.tasks[0].artifact_area.as_ref().unwrap().path);
+    assert_eq!(
+        fs::read(source_area.join("writer-completion.json")).unwrap(),
+        invalid_matrix
+    );
+    let corrected: WriterCompletionMatrix =
+        serde_json::from_slice(&fs::read(correction_area.join("writer-completion.json")).unwrap())
+            .unwrap();
+    assert!(
+        corrected
+            .rows
+            .iter()
+            .filter(|row| { row.responsibility != Some(CompletionResponsibility::Writer) })
+            .all(|row| row.state == WriterCompletionState::Pending)
+    );
+    let shown = read_work_show_json(&fixture.project, &fixture.work);
+    assert!(
+        shown["next-action"].as_str().is_some_and(
+            |action| action.contains("evidence attach") && action.contains("plan:host-check")
+        ),
+        "{shown}"
+    );
+}
+
 // Reproduce a saved post-Tester correction without touching live Work. The
 // historical Tester really executes its fixture command; it has no evidence
 // for the named test on the later corrected candidate.

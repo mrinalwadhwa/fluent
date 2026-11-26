@@ -355,7 +355,9 @@ counts, provider session identity, and whether the run was initial, pre-review
 continuation, or post-review corrective work.
 
 When a completed Writer committed a candidate but left an unreadable completion
-matrix, status offers `fluent attempt repair-writer-completion <work-item-id>
+matrix, or a parseable matrix that changes immutable rows or claims an external
+host, review, Tester, or Learner obligation, status offers
+`fluent attempt repair-writer-completion <work-item-id>
 <attempt-id> --resolution "<decision>"` while the candidate is clean and Task
 owners are settled. The command binds the source matrix bytes by SHA-256 digest
 in its audit; the original matrix remains a retained source Task artifact. It
@@ -370,6 +372,11 @@ requirements. Host evidence, targeted Tests Review, ordinary review, final
 Tester, and Learner remain separate gates. Repeated authorization reuses the
 recorded Task and operation; changed source evidence, contract, assignment,
 candidate, or ownership rejects stale authority.
+
+A parseable matrix that keeps the immutable contract intact and only leaves
+Writer-owned work pending remains on the stalled-Writer route. It must satisfy
+the saved stagnation-history checks below; semantic-repair approval does not
+waive them.
 
 A validated matrix-bound repair supplies a distinct Writer obligation even when
 named-test evidence is missing for a post-Tester corrective commit. Admission

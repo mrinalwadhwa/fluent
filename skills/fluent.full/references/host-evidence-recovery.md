@@ -683,8 +683,11 @@ completion contract and retained source transcript, output, assignment, and
 matrix. The candidate must still be clean at the recorded commit, all execution
 owners must be settled, and the Attempt must remain uncanceled.
 A missing matrix, changed source evidence or assignment,
-or another pause kind is not this recovery case. A valid matrix qualifies only
-for the separate stalled-Writer case below or unfinished no-change work.
+or another pause kind is not this recovery case. A parseable matrix is malformed
+when it changes immutable rows or claims completion of host, review, Tester, or
+Learner work. A valid matrix that only leaves Writer-owned work incomplete
+qualifies only for the separate stalled-Writer case below or unfinished
+no-change work.
 
 After inspecting the saved evidence, authorize the correction with a concrete
 resolution, then explicitly resume the same Attempt:
