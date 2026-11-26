@@ -9431,6 +9431,94 @@ fn committed_matrix_recovery_fixture(tmp: &TempDir) -> (WriterRecoveryFixture, V
     (fixture, malformed)
 }
 
+fn committed_semantic_matrix_recovery_fixture(tmp: &TempDir) -> (WriterRecoveryFixture, Vec<u8>) {
+    let (fixture, _) = committed_matrix_recovery_fixture(tmp);
+    let store = WorkModelStore::new(&fixture.project);
+    store
+        .mutate_work_item(&fixture.work, |item| {
+            let contract = item.attempts[0]
+                .writer_completion_contract
+                .as_mut()
+                .unwrap();
+            for (name, responsibility) in [
+                ("review", CompletionResponsibility::Review),
+                ("tester", CompletionResponsibility::Tester),
+                ("learner", CompletionResponsibility::Learner),
+            ] {
+                contract.requirements.push(WriterCompletionRequirement {
+                    responsibility: Some(responsibility),
+                    id: format!("plan:{name}"),
+                    kind: WriterCompletionRequirementKind::Plan,
+                    source: format!("plan.md#{name}"),
+                    requirement: format!("Complete the separate {name} gate"),
+                    verification_refs: vec![],
+                    command: None,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    let item = store.read_work_item(&fixture.work).unwrap();
+    let attempt = &item.attempts[0];
+    let source = &attempt.tasks[0];
+    let source_area = fixture
+        .project
+        .join(&source.artifact_area.as_ref().unwrap().path);
+    let mut matrix = WriterCompletionMatrix::skeleton(
+        attempt.writer_completion_contract.as_ref().unwrap(),
+        &source.id,
+        &[],
+        None,
+    )
+    .unwrap();
+    for row in &mut matrix.rows {
+        row.state = WriterCompletionState::Complete;
+        row.implementation_evidence = vec!["candidate.txt: source claim".into()];
+        row.verification = vec![WriterVerificationClaim {
+            command: "true".into(),
+            result: WriterVerificationResult::Pass,
+        }];
+    }
+    let bytes = serde_json::to_vec_pretty(&matrix).unwrap();
+    fs::write(source_area.join("writer-completion.json"), &bytes).unwrap();
+    (fixture, bytes)
+}
+
+#[test]
+fn committed_semantic_matrix_recovery_preserves_source() {
+    let tmp = TempDir::new().unwrap();
+    let (fixture, invalid_matrix) = committed_semantic_matrix_recovery_fixture(&tmp);
+    let store = WorkModelStore::new(&fixture.project);
+    let before = store.read_work_item(&fixture.work).unwrap();
+    let source = before.attempts[0].tasks[0].clone();
+    let source_area = fixture
+        .project
+        .join(&source.artifact_area.as_ref().unwrap().path);
+    let transcript = fs::read(source_area.join("transcript.jsonl")).unwrap();
+
+    committed_matrix_repair_command(&fixture).assert().success();
+
+    let approved = store.read_work_item(&fixture.work).unwrap();
+    assert_eq!(approved.attempts[0].tasks[0], source);
+    assert_eq!(
+        fs::read(source_area.join("writer-completion.json")).unwrap(),
+        invalid_matrix
+    );
+    assert_eq!(
+        fs::read(source_area.join("transcript.jsonl")).unwrap(),
+        transcript
+    );
+    let correction = approved.attempts[0].tasks.last().unwrap();
+    assert_eq!(correction.status, TaskStatus::Planned);
+    let correction_area = fixture
+        .project
+        .join(&correction.artifact_area.as_ref().unwrap().path);
+    assert!(!correction_area.exists());
+    assert!(correction.input_artifacts.iter().any(|artifact| {
+        artifact.producer_id == source.id && artifact.path.ends_with("/writer-completion.json")
+    }));
+}
+
 // Reproduce a saved post-Tester correction without touching live Work. The
 // historical Tester really executes its fixture command; it has no evidence
 // for the named test on the later corrected candidate.

@@ -6411,6 +6411,24 @@ pub(crate) fn pending_writer_completion_rows(
     Ok(matrix.pending_writer_rows())
 }
 
+/// Distinguish a semantically invalid matrix from ordinary unfinished work.
+/// Repairs identify claims that the immutable contract does not permit; this
+/// classifier never applies those repairs to the retained source matrix.
+pub(crate) fn writer_completion_matrix_is_semantically_invalid(
+    matrix: &work_model::WriterCompletionMatrix,
+    contract: &work_model::WriterCompletionContract,
+    task_id: &str,
+    findings: &[work_model::WriterCompletionFinding],
+) -> bool {
+    let mut inspected = matrix.clone();
+    match inspected.repair_writer_claims_against(contract, task_id, findings) {
+        Ok(repairs) if repairs.is_empty() => inspected
+            .status_against(contract, task_id, findings)
+            .is_err(),
+        Ok(_) | Err(_) => true,
+    }
+}
+
 pub(crate) fn writer_completion_matrix_ref(
     project_root: &Path,
     attempt: &work_model::Attempt,

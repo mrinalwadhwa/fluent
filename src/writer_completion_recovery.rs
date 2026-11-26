@@ -1496,7 +1496,7 @@ fn inspect_eligible(project_root: &Path, attempt: &Attempt) -> Result<EligibleRe
             if let Ok(matrix) =
                 serde_json::from_slice::<crate::work_model::WriterCompletionMatrix>(&bytes)
             {
-                validate_stalled_committed_writer(project_root, attempt, source_writer, &matrix)?;
+                validate_committed_writer_matrix(project_root, attempt, source_writer, &matrix)?;
             }
             let next_task_id = format!(
                 "{}-write-{}",
@@ -1640,6 +1640,27 @@ fn stalled_matrix_status(
     inspect
         .status_against(contract, task_id, findings)
         .map_err(|reason| anyhow::anyhow!("stalled Writer matrix is invalid: {reason}"))
+}
+
+/// Require stagnation history only when the parseable source matrix is a valid
+/// incomplete handoff rather than a semantic contract violation.
+fn validate_committed_writer_matrix(
+    project_root: &Path,
+    attempt: &Attempt,
+    source: &crate::work_model::Task,
+    matrix: &crate::work_model::WriterCompletionMatrix,
+) -> Result<()> {
+    let contract = attempt
+        .writer_completion_contract
+        .as_ref()
+        .context("committed Writer completion contract is missing")?;
+    let findings = crate::recovery_contracts::writer_completion_findings(project_root, source)?;
+    if crate::recovery_contracts::writer_completion_matrix_is_semantically_invalid(
+        matrix, contract, &source.id, &findings,
+    ) {
+        return Ok(());
+    }
+    validate_stalled_committed_writer(project_root, attempt, source, matrix)
 }
 
 /// Prove the repeated-progress guard's shape from the saved runs and matrices.

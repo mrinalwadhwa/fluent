@@ -302,9 +302,11 @@ fn invalid_completion_matrix(
     Ok(
         match serde_json::from_slice::<work_model::WriterCompletionMatrix>(bytes) {
             Err(_) => true,
-            Ok(matrix) => matrix
-                .status_against(contract, &task.id, &findings)
-                .is_err(),
+            Ok(matrix) => {
+                crate::recovery_contracts::writer_completion_matrix_is_semantically_invalid(
+                    &matrix, contract, &task.id, &findings,
+                )
+            }
         },
     )
 }
