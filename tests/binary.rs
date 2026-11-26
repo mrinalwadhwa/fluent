@@ -68090,6 +68090,9 @@ fn completed_required_acceptance_revalidates_bindings(requested: bool) {
             RequiredCheckSource::ReviewRequested { .. } => {
                 project.join(&recovery.targets[0].prior_review_artifact)
             }
+            RequiredCheckSource::FailedLandingTester { .. } => {
+                panic!("ordinary evidence fixture cannot use failed landing provenance")
+            }
         };
         let review = accepted.attempts[0]
             .tasks
