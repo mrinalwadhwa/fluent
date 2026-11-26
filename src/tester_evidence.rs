@@ -49,14 +49,20 @@ pub(crate) fn reviewed_host_proof_covers_expertise_only_merge(
         if check.work_item_id != attempt.work_item_id || check.attempt_id != attempt.id {
             continue;
         }
-        let RequiredCheckSource::CanonicalTester {
-            command_index,
-            results,
-            manifest,
-            ..
-        } = &check.source
-        else {
-            continue;
+        let (command_index, results, manifest) = match &check.source {
+            RequiredCheckSource::CanonicalTester {
+                command_index,
+                results,
+                manifest,
+                ..
+            }
+            | RequiredCheckSource::FailedLandingTester {
+                command_index,
+                results,
+                manifest,
+                ..
+            } => (command_index, results, manifest),
+            RequiredCheckSource::ReviewRequested { .. } => continue,
         };
         if reviewed_sources.contains_key(command_index) {
             continue;

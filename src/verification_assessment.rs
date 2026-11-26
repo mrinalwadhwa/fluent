@@ -1105,6 +1105,11 @@ pub(crate) fn validate_required_check_acceptance_at(
         manifest,
         command_index,
         ..
+    }
+    | work_model::RequiredCheckSource::FailedLandingTester {
+        manifest,
+        command_index,
+        ..
     } = &check.source
     {
         let (binding, bytes) = bound_recovery_artifact(project_root, &manifest.path)?;
@@ -1191,6 +1196,30 @@ pub(crate) fn validate_required_check_acceptance_at(
                 .chain(std::iter::once(manifest))
                 .chain(logs)
                 .chain(reconstruction)
+            {
+                anyhow::ensure!(
+                    bound_recovery_artifact(project_root, &source.path)?
+                        .0
+                        .digest
+                        == source.digest,
+                    "required source proof is missing or changed: {}",
+                    source.path
+                );
+            }
+        }
+        work_model::RequiredCheckSource::FailedLandingTester {
+            results,
+            manifest,
+            logs,
+            ..
+        } => {
+            anyhow::ensure!(
+                serde_json::from_slice::<work_model::RequiredCheck>(&binding)? == *check,
+                "required check snapshot changed"
+            );
+            for source in std::iter::once(results)
+                .chain(std::iter::once(manifest))
+                .chain(logs)
             {
                 anyhow::ensure!(
                     bound_recovery_artifact(project_root, &source.path)?
@@ -1328,6 +1357,9 @@ pub(crate) fn validate_required_check_binding(
                     .contains(check),
                 "required canonical check changed"
             );
+        }
+        work_model::RequiredCheckSource::FailedLandingTester { .. } => {
+            anyhow::bail!("failed landing check requires Merge Candidate binding validation")
         }
         work_model::RequiredCheckSource::ReviewRequested {
             task_id,

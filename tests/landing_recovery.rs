@@ -1604,4 +1604,72 @@ fn landing_recovery_old_reader_rejects_new_intent() {
     );
     assert_eq!(fs::read(&root).unwrap(), inner_root);
     assert_eq!(fs::read(&child).unwrap(), inner_child);
+
+    // Failed landing evidence uses a new, explicit provenance tag. Even when
+    // only predecessor schema versions remain, the predecessor must reject
+    // that authority instead of interpreting it as ordinary Tester evidence.
+    let failed = failed_landing_fixture();
+    attach_failed_landing_proof(&failed);
+    let failed_root = failed.root.join(".fluent/work/items/work-1.json");
+    let failed_child = failed
+        .root
+        .join(".fluent/work/merge-candidates/work-1/attempt-1-merge-candidate.json");
+    let failed_attempts = failed.root.join(".fluent/work/attempts/work-1");
+    let mut root_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&failed_root).unwrap()).unwrap();
+    root_value["schema_version"] = 11.into();
+    root_value["model_writer_version"]["schema_version"] = 9.into();
+    fs::write(
+        &failed_root,
+        serde_json::to_vec_pretty(&root_value).unwrap(),
+    )
+    .unwrap();
+    for entry in fs::read_dir(&failed_attempts).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            value["schema_version"] = 11.into();
+            fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        }
+    }
+    let failed_root_before = fs::read(&failed_root).unwrap();
+    let failed_child_before = fs::read(&failed_child).unwrap();
+    let failed_attempts_before = fs::read_dir(&failed_attempts)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        failed_attempts_before
+            .iter()
+            .any(|(_, bytes)| { String::from_utf8_lossy(bytes).contains("failed-landing-tester") })
+    );
+    let failed_tip = head(&failed.root);
+    let output = Command::new(&old_bin)
+        .current_dir(&failed.root)
+        .args(["work-item", "upgrade", "work-1"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "older writer accepted failed landing authority"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("failed-landing-tester"),
+        "the explicit provenance tag must reject the old reader: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&failed_root).unwrap(), failed_root_before);
+    assert_eq!(fs::read(&failed_child).unwrap(), failed_child_before);
+    for (path, bytes) in failed_attempts_before {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    assert_eq!(head(&failed.root), failed_tip);
 }

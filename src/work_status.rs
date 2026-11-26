@@ -1216,15 +1216,17 @@ fn derive_other_attempt_recovery_next_action(
     if let Some((recovery, check, merge_candidate_id)) =
         attempt.evidence_recoveries.last().and_then(|recovery| {
             let check = recovery.required_check.as_ref()?;
-            let crate::work_model::RequiredCheckSource::CanonicalTester { task_id, .. } =
-                &check.source
+            let crate::work_model::RequiredCheckSource::FailedLandingTester {
+                merge_candidate_id,
+                ..
+            } = &check.source
             else {
                 return None;
             };
             (attempt.status == AttemptStatus::NeedsUser
                 && recovery.state == crate::work_model::EvidenceRecoveryState::NeedsEvidence
                 && crate::recovery_contracts::is_failed_landing_required_check(attempt, check))
-            .then_some((recovery, check, task_id))
+            .then_some((recovery, check, merge_candidate_id))
         })
     {
         return Some(format!(

@@ -11117,16 +11117,17 @@ fn interpret_reviews(
                     &targeted,
                 )?;
                 item = store.read_work_item(&item.id)?;
-                if let Some(crate::work_model::RequiredCheckSource::CanonicalTester {
-                    task_id, ..
+                if let Some(crate::work_model::RequiredCheckSource::FailedLandingTester {
+                    merge_candidate_id,
+                    ..
                 }) = recovery.required_check.as_ref().map(|check| &check.source)
                     && item.merge_candidates.iter().any(|candidate| {
-                        candidate.id == *task_id
+                        candidate.id == *merge_candidate_id
                             && candidate.merge_state.status == MergeCandidateMergeStatus::Failed
                     })
                 {
                     return Ok(WorkAttemptRunOutcome::MergeCandidateReady {
-                        candidate_id: task_id.clone(),
+                        candidate_id: merge_candidate_id.clone(),
                     });
                 }
             } else {

@@ -50,13 +50,12 @@ pub(crate) const WRITER_COMPLETION_MATRIX_FILE: &str = "writer-completion.json";
 const CODE_CHANGE_DISPOSITION: &str = "code-change";
 
 pub(crate) fn is_failed_landing_required_check(
-    attempt: &work_model::Attempt,
+    _attempt: &work_model::Attempt,
     check: &work_model::RequiredCheck,
 ) -> bool {
     matches!(
-        &check.source,
-        work_model::RequiredCheckSource::CanonicalTester { task_id, .. }
-            if !attempt.tasks.iter().any(|task| task.id == *task_id)
+        check.source,
+        work_model::RequiredCheckSource::FailedLandingTester { .. }
     )
 }
 
@@ -88,20 +87,16 @@ pub(crate) fn validate_required_check_binding_in_item(
     attempt: &work_model::Attempt,
     check: &work_model::RequiredCheck,
 ) -> Result<()> {
-    let work_model::RequiredCheckSource::CanonicalTester { task_id, .. } = &check.source else {
+    let work_model::RequiredCheckSource::FailedLandingTester {
+        merge_candidate_id, ..
+    } = &check.source
+    else {
         return crate::verification_assessment::validate_required_check_binding(
             project_root,
             attempt,
             check,
         );
     };
-    if attempt.tasks.iter().any(|task| task.id == *task_id) {
-        return crate::verification_assessment::validate_required_check_binding(
-            project_root,
-            attempt,
-            check,
-        );
-    }
     let mut item = item.clone();
     let current_attempt = item
         .attempts
@@ -147,7 +142,7 @@ pub(crate) fn validate_required_check_binding_in_item(
     let candidate = item
         .merge_candidates
         .iter()
-        .find(|candidate| candidate.id == *task_id)
+        .find(|candidate| candidate.id == *merge_candidate_id)
         .context("failed landing Merge Candidate is missing")?;
     let retrying_exact_candidate = candidate.merge_state.status
         == work_model::MergeCandidateMergeStatus::LandingPending
@@ -176,12 +171,12 @@ pub(crate) fn validate_required_check_binding_in_item(
     let normalized_candidate = item
         .merge_candidates
         .iter_mut()
-        .find(|candidate| candidate.id == *task_id)
+        .find(|candidate| candidate.id == *merge_candidate_id)
         .unwrap();
     normalized_candidate.merge_state.status = work_model::MergeCandidateMergeStatus::Failed;
     normalized_candidate.merge_state.landing_intent = None;
     anyhow::ensure!(
-        crate::failed_landing_contract::required_checks(project_root, &item, task_id)?
+        crate::failed_landing_contract::required_checks(project_root, &item, merge_candidate_id,)?
             .contains(check),
         "failed landing required check changed"
     );
@@ -356,7 +351,8 @@ fn validate_owned_plan_evidence_review_at(
         let target = &recovery.targets[0];
         let (prior, bytes) = bound_recovery_artifact(project_root, &target.prior_review_artifact)?;
         match &check.source {
-            work_model::RequiredCheckSource::CanonicalTester { .. } => anyhow::ensure!(
+            work_model::RequiredCheckSource::CanonicalTester { .. }
+            | work_model::RequiredCheckSource::FailedLandingTester { .. } => anyhow::ensure!(
                 serde_json::from_slice::<work_model::RequiredCheck>(&bytes)? == *check
                     && prior.path
                         == snapshot_path(&attempt.work_item_id, &attempt.id, &prior.digest)?,
@@ -2294,6 +2290,7 @@ fn validate_legacy_assignment_inputs(
             work_model::RequiredCheckSource::CanonicalTester {
                 task_id, results, ..
             } => Some((task_id.as_str(), results.path.as_str())),
+            work_model::RequiredCheckSource::FailedLandingTester { .. } => None,
             work_model::RequiredCheckSource::ReviewRequested { .. } => None,
         })
         .collect::<Vec<_>>();
@@ -6655,7 +6652,8 @@ pub(crate) fn inspect_expired_pending_evidence(
         )
     } else if let Some(check) = &recovery.required_check {
         let selector = match &check.source {
-            work_model::RequiredCheckSource::CanonicalTester { .. } => {
+            work_model::RequiredCheckSource::CanonicalTester { .. }
+            | work_model::RequiredCheckSource::FailedLandingTester { .. } => {
                 EvidenceSelector::RequiredCheck(check.id.clone())
             }
             work_model::RequiredCheckSource::ReviewRequested { request, .. } => {

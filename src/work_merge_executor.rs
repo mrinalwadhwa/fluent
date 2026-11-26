@@ -2141,8 +2141,10 @@ fn execute_merge_with_coder(
             .filter(|check| {
                 matches!(
                     &check.source,
-                    crate::work_model::RequiredCheckSource::CanonicalTester { task_id, .. }
-                        if task_id == &candidate.id
+                    crate::work_model::RequiredCheckSource::FailedLandingTester {
+                        merge_candidate_id,
+                        ..
+                    } if merge_candidate_id == &candidate.id
                 )
             })
         {

@@ -278,9 +278,8 @@ pub(crate) fn required_checks(
                 candidate_commit: candidate.candidate_commit.clone(),
                 command: definition.command.clone(),
                 working_directory: ".".into(),
-                source: work_model::RequiredCheckSource::CanonicalTester {
-                    reconstruction: None,
-                    task_id: candidate.id.clone(),
+                source: work_model::RequiredCheckSource::FailedLandingTester {
+                    merge_candidate_id: candidate.id.clone(),
                     command_index: index,
                     results: results_ref.clone(),
                     manifest: manifest_ref.clone(),

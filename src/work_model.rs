@@ -8641,11 +8641,22 @@ pub enum RequiredCheckSource {
         logs: Vec<BoundRecheckArtifact>,
         comparison_commit: Option<String>,
     },
+    FailedLandingTester {
+        merge_candidate_id: String,
+        command_index: usize,
+        results: BoundRecheckArtifact,
+        manifest: BoundRecheckArtifact,
+        logs: Vec<BoundRecheckArtifact>,
+        comparison_commit: Option<String>,
+    },
 }
 
 impl RequiredCheckSource {
     pub fn is_canonical_tester(&self) -> bool {
-        matches!(self, Self::CanonicalTester { .. })
+        matches!(
+            self,
+            Self::CanonicalTester { .. } | Self::FailedLandingTester { .. }
+        )
     }
 }
 
