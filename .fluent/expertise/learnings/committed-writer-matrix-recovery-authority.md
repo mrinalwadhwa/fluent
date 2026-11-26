@@ -39,6 +39,17 @@ Retain the original source bytes and their audit binding. This eligibility
 view neither repairs the published matrix nor relaxes the evidence required
 when the corrective Writer marks a row complete.
 
+Keep matrix classification below validation of the host-owned completion
+contract. An unsupported contract version, unknown responsibility, or malformed
+host requirement is invalid recovery authority and must fail closed before the
+system can attribute a semantic defect to the Writer or publish a corrective
+Task. Once the immutable contract validates, a parseable matrix that changes an
+immutable row or claims completion of host, review, Tester, or Learner work is a
+semantic Writer defect and may use matrix-bound repair without stagnation
+history. A matrix that preserves those boundaries and only contains incomplete
+Writer-owned work remains on the stagnation route, including when its pending
+rows contain partial evidence or verification claims.
+
 A valid no-change output does not itself finish every completion requirement.
 Validate the matrix against the immutable contract and review findings, then
 schedule a separate Writer only when a row assigned to the Writer remains
