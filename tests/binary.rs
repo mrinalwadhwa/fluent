@@ -9580,6 +9580,76 @@ fn committed_semantic_matrix_recovery_rejects_invalid_authority() {
     assert_eq!(store.read_work_item(&fixture.work).unwrap(), before);
     assert!(!fixture.audit.exists());
     drop(lease);
+
+    for defect in [
+        "invalid-resolution",
+        "changed-candidate",
+        "dirty-candidate",
+        "canceled-attempt",
+        "missing-source-transcript",
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let (fixture, _) = committed_semantic_matrix_recovery_fixture(&tmp);
+        let store = WorkModelStore::new(&fixture.project);
+        let source = store.read_work_item(&fixture.work).unwrap().attempts[0].tasks[0].clone();
+        match defect {
+            "invalid-resolution" => {}
+            "changed-candidate" => {
+                commit_file(
+                    &fixture.workspace,
+                    "candidate-drift.txt",
+                    "changed\n",
+                    "Change candidate",
+                );
+            }
+            "dirty-candidate" => {
+                fs::write(fixture.workspace.join("candidate-drift.txt"), "dirty\n").unwrap();
+            }
+            "canceled-attempt" => {
+                fluent_cmd()
+                    .current_dir(&fixture.project)
+                    .args(["attempt", "cancel", &fixture.work, "attempt-1"])
+                    .assert()
+                    .success();
+            }
+            "missing-source-transcript" => fs::remove_file(
+                fixture
+                    .project
+                    .join(source.artifact_area.as_ref().unwrap().path.clone())
+                    .join("transcript.jsonl"),
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        let source_area = fixture
+            .project
+            .join(source.artifact_area.as_ref().unwrap().path.clone());
+        let before = store.read_work_item(&fixture.work).unwrap();
+        let source_before = snapshot_tree(&source_area);
+        if defect == "invalid-resolution" {
+            fluent_cmd()
+                .current_dir(&fixture.project)
+                .args([
+                    "attempt",
+                    "repair-writer-completion",
+                    &fixture.work,
+                    "attempt-1",
+                    "--resolution",
+                    " ",
+                ])
+                .assert()
+                .failure();
+        } else {
+            committed_matrix_repair_command(&fixture).assert().failure();
+        }
+        assert_eq!(
+            store.read_work_item(&fixture.work).unwrap(),
+            before,
+            "{defect}"
+        );
+        assert_eq!(snapshot_tree(&source_area), source_before, "{defect}");
+        assert!(!fixture.audit.exists(), "{defect}");
+    }
 }
 
 #[test]

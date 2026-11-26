@@ -1654,6 +1654,10 @@ fn validate_committed_writer_matrix(
         .writer_completion_contract
         .as_ref()
         .context("committed Writer completion contract is missing")?;
+    contract
+        .validate()
+        .map_err(anyhow::Error::msg)
+        .context("committed Writer completion contract is invalid")?;
     let findings = crate::recovery_contracts::writer_completion_findings(project_root, source)?;
     if crate::recovery_contracts::committed_writer_matrix_requires_semantic_repair(
         matrix, contract, &source.id, &findings,
@@ -2696,6 +2700,29 @@ mod tests {
         assert_eq!(recovered.task_id, "attempt-1-write-4");
         assert_eq!(after.attempts[0].tasks[..3], attempt.tasks);
         assert_eq!(fs::read(matrix_path).unwrap(), altered);
+    }
+
+    #[test]
+    fn rejects_semantic_repair_with_invalid_completion_contract() {
+        let fixture = stalled_committed_fixture(false);
+        let mut item = fixture.store.read_work_item("work-1").unwrap();
+        let attempt = &mut item.attempts[0];
+        attempt.writer_completion_contract.as_mut().unwrap().version += 1;
+        let source = attempt.tasks.last().unwrap();
+        let matrix_path = fixture
+            .project
+            .join(&source.artifact_area.as_ref().unwrap().path)
+            .join("writer-completion.json");
+        let mut matrix: crate::work_model::WriterCompletionMatrix =
+            serde_json::from_slice(&fs::read(matrix_path).unwrap()).unwrap();
+        matrix.rows[0].requirement = "Replace the approved obligation".into();
+
+        let error = validate_committed_writer_matrix(&fixture.project, attempt, source, &matrix)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unsupported completion contract version"),
+            "{error:#}"
+        );
     }
 
     #[test]
