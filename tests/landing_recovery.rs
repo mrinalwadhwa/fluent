@@ -1191,6 +1191,46 @@ fn failed_landing_host_proof_rejects_stale_authority() {
         assert_failed_landing_attachment_preserves(&changed, &changed_check, &evidence);
     }
 
+    for producer in ["merge-tester", "merge-target-baseline"] {
+        let leaking = failed_landing_fixture();
+        let leaking_check = failed_landing_check_id(&leaking);
+        let evidence = write_host_proof(&leaking, "false");
+        let item = leaking.store.read_work_item("work-1").unwrap();
+        let path = item.merge_candidates[0]
+            .merge_state
+            .check_artifacts
+            .iter()
+            .find(|artifact| artifact.producer_id == producer)
+            .unwrap()
+            .path
+            .clone();
+        let path = leaking.root.join(path);
+        let mut results: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        results["commands"][0]["process_settlement"] = serde_json::json!({
+            "settlement_directory": "retained",
+            "leaks": [{
+                "pid": 424242,
+                "kind": "fixture",
+                "settlement_directory": "retained"
+            }]
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+        let error = fluent::host_evidence::failed_landing_required_checks(
+            &leaking.root,
+            &item,
+            "attempt-1-merge-candidate",
+        )
+        .unwrap_err();
+        let expected = if producer == "merge-tester" {
+            "unresolved command process leaks"
+        } else {
+            "target or baseline changed"
+        };
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert_failed_landing_attachment_preserves(&leaking, &leaking_check, &evidence);
+    }
+
     let merged = failed_landing_fixture();
     let merged_item = merged.store.read_work_item("work-1").unwrap();
     let error = fluent::host_evidence::failed_landing_required_checks(
