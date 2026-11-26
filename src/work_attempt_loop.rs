@@ -23,7 +23,7 @@ use crate::tester_evidence::{
 use crate::tester_evidence::{failing_ids, tester_failures};
 use crate::work_model::{
     ArtifactRef, Attempt, AttemptLearning, AttemptReviewState, AttemptStatus, CoderMappingInputs,
-    DurableTransitionMetadata, DurableTransitionOrigin, EvidenceRecoveryState,
+    DurableTransitionMetadata, DurableTransitionOrigin, EvidenceRecovery, EvidenceRecoveryState,
     LearnerCommitCanonicalization, MergeCandidateMergeStatus, PauseKind, PauseRecovery,
     RoundCapExtension, RoundCapExtensionRequest, RoundCapReviewArtifact, Task, TaskKind,
     TaskOutput, TaskStatus, WorkItem, WorkModelError, WorkModelStorageError, WorkModelStore,
@@ -10876,6 +10876,111 @@ fn tester_diagnosis_details(
     details
 }
 
+fn settle_passing_targeted_evidence_review(
+    project_root: &Path,
+    store: &WorkModelStore,
+    item_id: &str,
+    attempt_id: &str,
+    recovery: &EvidenceRecovery,
+    targeted: &[Task],
+) -> Result<()> {
+    if let Some(check) = &recovery.required_check {
+        let item = store.read_work_item(item_id)?;
+        let attempt = item
+            .attempts
+            .iter()
+            .find(|attempt| attempt.id == attempt_id)
+            .context("required check Attempt is missing")?;
+        crate::recovery_contracts::validate_required_check_binding(project_root, attempt, check)?;
+    }
+    store.mutate_work_item(item_id, |fresh| {
+        let attempt = fresh
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == attempt_id)
+            .ok_or_else(|| WorkModelError::AttemptNotFound {
+                id: attempt_id.into(),
+            })?;
+        attempt.ensure_not_canceled()?;
+        let rejected = |reason: String| WorkModelError::HostEvidenceRecoveryIneligible {
+            attempt_id: attempt_id.into(),
+            reason,
+        };
+        if recovery.carried_finding.is_some()
+            && !crate::recovery_contracts::carried_finding_review_passes(
+                project_root,
+                attempt,
+                recovery,
+            )
+            .map_err(|e| rejected(format!("{e:#}")))?
+        {
+            return Err(rejected(
+                "failed host proof cannot satisfy a carried finding".into(),
+            ));
+        }
+        let (attachment, _) = crate::recovery_contracts::bound_recovery_artifact(
+            project_root,
+            &recovery.attachment.snapshot_path,
+        )
+        .map_err(|error| rejected(format!("{error:#}")))?;
+        if attachment.digest != recovery.attachment.digest {
+            return Err(rejected("host evidence changed before acceptance".into()));
+        }
+        for expected in targeted {
+            if !attempt.tasks.iter().any(|task| task == expected) {
+                return Err(rejected("targeted review changed before acceptance".into()));
+            }
+        }
+        let current = attempt
+            .evidence_recoveries
+            .iter_mut()
+            .find(|entry| entry.id == recovery.id)
+            .ok_or_else(|| rejected("evidence recovery disappeared".into()))?;
+        if *current != *recovery {
+            return Err(rejected(
+                "evidence recovery changed before acceptance".into(),
+            ));
+        }
+        for target in &mut current.targets {
+            let task = targeted
+                .iter()
+                .find(|task| Some(task.id.as_str()) == target.review_task_id.as_deref())
+                .unwrap();
+            let path = format!("{}/review.md", task.artifact_area.as_ref().unwrap().path);
+            let (artifact, bytes) =
+                crate::recovery_contracts::bound_recovery_artifact(project_root, &path)
+                    .map_err(|error| rejected(format!("{error:#}")))?;
+            if review::extract_verdict(&String::from_utf8_lossy(&bytes)) != Verdict::Pass {
+                return Err(rejected("targeted review no longer passes".into()));
+            }
+            target.review_digest = Some(artifact.digest);
+        }
+        current.state = EvidenceRecoveryState::Complete;
+        attempt.status = AttemptStatus::Complete;
+        attempt.review_state = Some(AttemptReviewState::Passed);
+        attempt.pause_kind = None;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+pub fn interpret_completed_reviews_for_test(
+    project_root: &Path,
+    store: &WorkModelStore,
+    work_item_id: &str,
+    attempt_id: &str,
+) -> Result<WorkAttemptRunOutcome> {
+    interpret_reviews(
+        project_root,
+        store,
+        store.read_work_item(work_item_id)?,
+        attempt_id,
+        false,
+        None,
+    )
+}
+
 fn interpret_reviews(
     project_root: &Path,
     store: &WorkModelStore,
@@ -10998,86 +11103,27 @@ fn interpret_reviews(
             {
                 // Persist acceptance before any later pause or advancement. A
                 // fresh mutation cannot lose a peer's stop or Task settlement.
-                store.mutate_work_item(&item.id, |fresh| {
-                    let attempt = fresh
-                        .attempts
-                        .iter_mut()
-                        .find(|attempt| attempt.id == attempt_id)
-                        .ok_or_else(|| WorkModelError::AttemptNotFound {
-                            id: attempt_id.into(),
-                        })?;
-                    attempt.ensure_not_canceled()?;
-                    let rejected =
-                        |reason: String| WorkModelError::HostEvidenceRecoveryIneligible {
-                            attempt_id: attempt_id.into(),
-                            reason,
-                        };
-                    if recovery.carried_finding.is_some()
-                        && !crate::recovery_contracts::carried_finding_review_passes(
-                            project_root,
-                            attempt,
-                            &recovery,
-                        )
-                        .map_err(|e| rejected(format!("{e:#}")))?
-                    {
-                        return Err(rejected(
-                            "failed host proof cannot satisfy a carried finding".into(),
-                        ));
-                    }
-                    if let Some(check) = &recovery.required_check {
-                        crate::recovery_contracts::validate_required_check_binding(
-                            project_root,
-                            attempt,
-                            check,
-                        )
-                        .map_err(|error| rejected(format!("{error:#}")))?;
-                    }
-                    let (attachment, _) = crate::recovery_contracts::bound_recovery_artifact(
-                        project_root,
-                        &recovery.attachment.snapshot_path,
-                    )
-                    .map_err(|error| rejected(format!("{error:#}")))?;
-                    if attachment.digest != recovery.attachment.digest {
-                        return Err(rejected("host evidence changed before acceptance".into()));
-                    }
-                    for expected in &targeted {
-                        if !attempt.tasks.iter().any(|task| task == expected) {
-                            return Err(rejected(
-                                "targeted review changed before acceptance".into(),
-                            ));
-                        }
-                    }
-                    let current = attempt
-                        .evidence_recoveries
-                        .iter_mut()
-                        .find(|entry| entry.id == recovery.id)
-                        .ok_or_else(|| rejected("evidence recovery disappeared".into()))?;
-                    if *current != recovery {
-                        return Err(rejected(
-                            "evidence recovery changed before acceptance".into(),
-                        ));
-                    }
-                    for target in &mut current.targets {
-                        let task = targeted
-                            .iter()
-                            .find(|task| Some(task.id.as_str()) == target.review_task_id.as_deref())
-                            .unwrap();
-                        let path =
-                            format!("{}/review.md", task.artifact_area.as_ref().unwrap().path);
-                        let (artifact, bytes) =
-                            crate::recovery_contracts::bound_recovery_artifact(project_root, &path)
-                                .map_err(|error| rejected(format!("{error:#}")))?;
-                        if review::extract_verdict(&String::from_utf8_lossy(&bytes))
-                            != Verdict::Pass
-                        {
-                            return Err(rejected("targeted review no longer passes".into()));
-                        }
-                        target.review_digest = Some(artifact.digest);
-                    }
-                    current.state = EvidenceRecoveryState::Complete;
-                    Ok(())
-                })?;
+                settle_passing_targeted_evidence_review(
+                    project_root,
+                    store,
+                    &item.id,
+                    attempt_id,
+                    &recovery,
+                    &targeted,
+                )?;
                 item = store.read_work_item(&item.id)?;
+                if let Some(crate::work_model::RequiredCheckSource::CanonicalTester {
+                    task_id, ..
+                }) = recovery.required_check.as_ref().map(|check| &check.source)
+                    && item.merge_candidates.iter().any(|candidate| {
+                        candidate.id == *task_id
+                            && candidate.merge_state.status == MergeCandidateMergeStatus::Failed
+                    })
+                {
+                    return Ok(WorkAttemptRunOutcome::MergeCandidateReady {
+                        candidate_id: task_id.clone(),
+                    });
+                }
             } else {
                 if recovery.carried_finding.is_some() {
                     item.attempts[attempt_index].status = AttemptStatus::NeedsUser;

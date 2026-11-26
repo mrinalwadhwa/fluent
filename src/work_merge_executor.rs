@@ -2128,15 +2128,37 @@ fn execute_merge_with_coder(
                 &candidate_commit,
             )?;
         }
+        let attempt = item
+            .attempts
+            .iter()
+            .find(|attempt| attempt.id == candidate.attempt_id)
+            .context("Merge Candidate Attempt is missing")?;
+        for check in attempt
+            .evidence_recoveries
+            .iter()
+            .filter(|recovery| recovery.state == crate::work_model::EvidenceRecoveryState::Complete)
+            .filter_map(|recovery| recovery.required_check.as_ref())
+            .filter(|check| {
+                matches!(
+                    &check.source,
+                    crate::work_model::RequiredCheckSource::CanonicalTester { task_id, .. }
+                        if task_id == &candidate.id
+                )
+            })
+        {
+            crate::recovery_contracts::validate_required_check_binding_in_item(
+                config.project_root,
+                item,
+                attempt,
+                check,
+            )?;
+        }
         compare_merge_tester(
             &results_path,
             &baseline_dir.join("tester-results.json"),
             &candidate_commit,
             config.project_root,
-            item.attempts
-                .iter()
-                .find(|attempt| attempt.id == candidate.attempt_id)
-                .context("Merge Candidate Attempt is missing")?,
+            attempt,
         )?;
         if !reusable {
             crate::baseline_cache::record_final_tester_seed(

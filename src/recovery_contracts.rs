@@ -5,7 +5,6 @@ pub(crate) use crate::verification_assessment::{
     completed_review_check_commands, expired_completed_review_recovery, parse_evidence_document,
     review_artifact_path, validate_check_applicability, validate_check_applicability_at,
     validate_check_applicability_in_workspace_at, validate_managed_file_path,
-    validate_required_check_binding,
 };
 // Shared admission and completion contracts for recovery-bound Writers.
 //
@@ -49,6 +48,138 @@ pub(crate) use carried_finding::{
 
 pub(crate) const WRITER_COMPLETION_MATRIX_FILE: &str = "writer-completion.json";
 const CODE_CHANGE_DISPOSITION: &str = "code-change";
+
+/// Revalidate a required check against the lifecycle record that produced it.
+/// Ordinary checks come from an Attempt Tester or Review. Failed-landing checks
+/// instead come from the retained exact Tester run of a named Merge Candidate.
+pub(crate) fn validate_required_check_binding(
+    project_root: &Path,
+    attempt: &work_model::Attempt,
+    check: &work_model::RequiredCheck,
+) -> Result<()> {
+    let is_failed_landing = matches!(
+        &check.source,
+        work_model::RequiredCheckSource::CanonicalTester { task_id, .. }
+            if !attempt.tasks.iter().any(|task| task.id == *task_id)
+    );
+    if !is_failed_landing {
+        return crate::verification_assessment::validate_required_check_binding(
+            project_root,
+            attempt,
+            check,
+        );
+    }
+
+    let item =
+        work_model::WorkModelStore::new(project_root).read_work_item(&attempt.work_item_id)?;
+    validate_required_check_binding_in_item(project_root, &item, attempt, check)
+}
+
+pub(crate) fn validate_required_check_binding_in_item(
+    project_root: &Path,
+    item: &work_model::WorkItem,
+    attempt: &work_model::Attempt,
+    check: &work_model::RequiredCheck,
+) -> Result<()> {
+    let work_model::RequiredCheckSource::CanonicalTester { task_id, .. } = &check.source else {
+        return crate::verification_assessment::validate_required_check_binding(
+            project_root,
+            attempt,
+            check,
+        );
+    };
+    if attempt.tasks.iter().any(|task| task.id == *task_id) {
+        return crate::verification_assessment::validate_required_check_binding(
+            project_root,
+            attempt,
+            check,
+        );
+    }
+    let mut item = item.clone();
+    let current_attempt = item
+        .attempts
+        .iter()
+        .find(|current| current.id == attempt.id)
+        .context("failed landing Attempt is missing")?;
+    anyhow::ensure!(
+        current_attempt == attempt,
+        "failed landing Attempt changed before proof acceptance"
+    );
+    let candidate_commit = check.candidate_commit.as_str();
+    for role in crate::review::REVIEWERS {
+        let review = current_attempt
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| {
+                task.kind == TaskKind::Review
+                    && task.role == *role
+                    && task.evidence_review_context.is_none()
+            })
+            .with_context(|| format!("ordinary {role} Review is missing"))?;
+        let artifact = review_artifact_path(review)
+            .with_context(|| format!("ordinary {role} Review artifact is missing"))?;
+        let (_, bytes) = bound_recovery_artifact(project_root, &artifact)?;
+        anyhow::ensure!(
+            review.status == TaskStatus::Complete
+                && review
+                    .review_context
+                    .as_ref()
+                    .is_some_and(|context| context.candidate_commit == candidate_commit)
+                && review::extract_verdict(std::str::from_utf8(&bytes)?) == review::Verdict::Pass,
+            "ordinary {role} Review no longer passes for the failed landing candidate"
+        );
+    }
+    anyhow::ensure!(
+        current_attempt
+            .learning
+            .as_ref()
+            .is_some_and(|learning| learning.is_succeeded()),
+        "failed landing Learning gate no longer passes"
+    );
+    let candidate = item
+        .merge_candidates
+        .iter()
+        .find(|candidate| candidate.id == *task_id)
+        .context("failed landing Merge Candidate is missing")?;
+    let retrying_exact_candidate = candidate.merge_state.status
+        == work_model::MergeCandidateMergeStatus::LandingPending
+        && candidate
+            .merge_state
+            .landing_intent
+            .as_ref()
+            .is_some_and(|intent| intent.verified_commit == check.candidate_commit);
+    anyhow::ensure!(
+        (candidate.merge_state.status == work_model::MergeCandidateMergeStatus::Failed
+            && candidate.merge_state.landing_intent.is_none())
+            || retrying_exact_candidate,
+        "failed landing Merge Candidate is no longer recoverable"
+    );
+
+    // Planning the targeted Review temporarily changes aggregate review state.
+    // Reconstruct the retained landing check after independently proving that
+    // every ordinary Review and Learning result still passes.
+    let normalized = item
+        .attempts
+        .iter_mut()
+        .find(|current| current.id == attempt.id)
+        .unwrap();
+    normalized.status = AttemptStatus::Complete;
+    normalized.review_state = Some(AttemptReviewState::Passed);
+    let normalized_candidate = item
+        .merge_candidates
+        .iter_mut()
+        .find(|candidate| candidate.id == *task_id)
+        .unwrap();
+    normalized_candidate.merge_state.status = work_model::MergeCandidateMergeStatus::Failed;
+    normalized_candidate.merge_state.landing_intent = None;
+    anyhow::ensure!(
+        crate::host_evidence::failed_landing_required_checks(project_root, &item, task_id,)?
+            .contains(check),
+        "failed landing required check changed"
+    );
+    Ok(())
+}
 
 /// Validate candidate and evidence facts for a continuation recognized by the
 /// lifecycle layer. This boundary never invokes its lifecycle callers.

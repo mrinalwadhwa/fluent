@@ -318,6 +318,84 @@ fn attach_failed_landing_proof(fx: &LandingFixture) -> fluent::work_model::Evide
     .unwrap()
 }
 
+fn assert_failed_landing_attachment_preserves(fx: &LandingFixture, check: &str, evidence: &Path) {
+    let before = fx.store.read_work_item("work-1").unwrap();
+    let target = head(&fx.root);
+    let retained = before.merge_candidates[0]
+        .merge_state
+        .check_artifacts
+        .iter()
+        .map(|artifact| {
+            (
+                artifact.path.clone(),
+                fs::read(fx.root.join(&artifact.path)).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        fluent::host_evidence::attach_failed_landing_required_check(
+            &fx.root,
+            &fx.store,
+            "work-1",
+            "attempt-1",
+            "attempt-1-merge-candidate",
+            &fx.candidate,
+            check,
+            evidence,
+        )
+        .is_err()
+    );
+    assert_eq!(fx.store.read_work_item("work-1").unwrap(), before);
+    assert_eq!(head(&fx.root), target);
+    for (path, bytes) in retained {
+        assert_eq!(fs::read(fx.root.join(path)).unwrap(), bytes);
+    }
+}
+
+fn attach_failed_landing_proof_through_cli(
+    fx: &LandingFixture,
+) -> fluent::work_model::EvidenceRecovery {
+    let check = failed_landing_check_id(fx);
+    let evidence = write_host_proof(fx, "false");
+    let output = Command::new(env!("CARGO_BIN_EXE_fluent"))
+        .current_dir(&fx.root)
+        .args([
+            "attempt",
+            "evidence",
+            "attach",
+            "work-1",
+            "attempt-1",
+            "--candidate",
+            &fx.candidate,
+            "--evidence-file",
+            evidence.to_str().unwrap(),
+            "--required-check",
+            &check,
+            "--merge-candidate",
+            "attempt-1-merge-candidate",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("targeted review: tests"), "{stdout}");
+    assert!(
+        stdout.contains("Next: fluent attempt run work-1 attempt-1"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "After targeted Tests Review passes: fluent merge-candidate land work-1 attempt-1-merge-candidate"
+        ),
+        "{stdout}"
+    );
+    fx.store.read_work_item("work-1").unwrap().attempts[0].evidence_recoveries[0].clone()
+}
+
 fn land(fx: &LandingFixture) -> anyhow::Result<String> {
     let old_path = std::env::var_os("PATH");
     if fx.mode == LearnerMode::Capture {
@@ -881,7 +959,7 @@ fn failed_landing_host_proof_requires_targeted_review() {
         })
         .collect::<Vec<_>>();
 
-    let recovery = attach_failed_landing_proof(&fx);
+    let recovery = attach_failed_landing_proof_through_cli(&fx);
     let after = fx.store.read_work_item("work-1").unwrap();
     let candidate = &after.merge_candidates[0];
     assert_eq!(candidate.merge_state, failed.merge_state);
@@ -1036,15 +1114,191 @@ fn failed_landing_host_proof_rejects_stale_authority() {
         canceled.store.read_work_item("work-1").unwrap(),
         canceled_item
     );
+
+    for mismatch in ["command", "working-directory", "result", "schema"] {
+        let mismatched = failed_landing_fixture();
+        let mismatched_check = failed_landing_check_id(&mismatched);
+        let evidence = write_host_proof(&mismatched, "false");
+        let mut document: EvidenceDocument =
+            serde_json::from_slice(&fs::read(&evidence).unwrap()).unwrap();
+        match mismatch {
+            "command" => document.check = "true".into(),
+            "working-directory" => document.working_directory = "tests".into(),
+            "result" => document.result = EvidenceResult::Fail,
+            "schema" => document.schema_version = 2,
+            _ => unreachable!(),
+        }
+        fs::write(&evidence, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        assert_failed_landing_attachment_preserves(&mismatched, &mismatched_check, &evidence);
+    }
+
+    let ambiguous = failed_landing_fixture();
+    let ambiguous_check = failed_landing_check_id(&ambiguous);
+    let ambiguous_evidence = write_host_proof(&ambiguous, "false");
+    ambiguous
+        .store
+        .mutate_work_item("work-1", |item| {
+            let duplicate = item.merge_candidates[0]
+                .merge_state
+                .check_artifacts
+                .iter()
+                .find(|artifact| artifact.producer_id == "merge-tester")
+                .unwrap()
+                .clone();
+            item.merge_candidates[0]
+                .merge_state
+                .check_artifacts
+                .push(duplicate);
+            Ok(())
+        })
+        .unwrap();
+    assert_failed_landing_attachment_preserves(&ambiguous, &ambiguous_check, &ambiguous_evidence);
+
+    for drift in ["incomplete-run", "configuration", "extractor"] {
+        let changed = failed_landing_fixture();
+        let changed_check = failed_landing_check_id(&changed);
+        let evidence = write_host_proof(&changed, "false");
+        let item = changed.store.read_work_item("work-1").unwrap();
+        let producer = if drift == "incomplete-run" {
+            "merge-tester"
+        } else {
+            "merge-tester-manifest"
+        };
+        let path = item.merge_candidates[0]
+            .merge_state
+            .check_artifacts
+            .iter()
+            .find(|artifact| artifact.producer_id == producer)
+            .unwrap()
+            .path
+            .clone();
+        let path = changed.root.join(path);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        match drift {
+            "incomplete-run" => {
+                value["error"] = serde_json::json!({
+                    "kind": "interrupted",
+                    "message": "incomplete",
+                    "details": "canonical run did not settle"
+                })
+            }
+            "configuration" => value["config_digest"] = "sha256:changed".into(),
+            "extractor" => value["extractor_digest"] = "sha256:changed".into(),
+            _ => unreachable!(),
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        assert_failed_landing_attachment_preserves(&changed, &changed_check, &evidence);
+    }
+
+    let merged = failed_landing_fixture();
+    let merged_item = merged.store.read_work_item("work-1").unwrap();
+    let error = fluent::host_evidence::failed_landing_required_checks(
+        &merged.root,
+        &WorkItem {
+            merge_candidates: vec![fluent::work_model::MergeCandidate {
+                merge_state: MergeCandidateMergeState {
+                    status: MergeCandidateMergeStatus::Merged,
+                    merged_commit: Some(merged.candidate.clone()),
+                    ..merged_item.merge_candidates[0].merge_state.clone()
+                },
+                ..merged_item.merge_candidates[0].clone()
+            }],
+            ..merged_item
+        },
+        "attempt-1-merge-candidate",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("failed, unapplied landing"));
+
+    let missing = failed_landing_fixture();
+    let mut item = missing.store.read_work_item("work-1").unwrap();
+    item.merge_candidates[0]
+        .merge_state
+        .check_artifacts
+        .retain(|artifact| artifact.producer_id != "merge-tester-manifest");
+    let error = fluent::host_evidence::failed_landing_required_checks(
+        &missing.root,
+        &item,
+        "attempt-1-merge-candidate",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("artifact is missing"));
+
+    let protected = failed_landing_fixture();
+    let mut item = protected.store.read_work_item("work-1").unwrap();
+    let workspace = protected
+        .root
+        .parent()
+        .unwrap()
+        .join("work-6-work-1-attempt-1");
+    let config = b"commands:\n  - command: false\n    test_harness: shell-harness\n    permissions: [process-table-read]\n";
+    fs::write(workspace.join(".fluent/tester.yaml"), config).unwrap();
+    git_run(&workspace, &["add", ".fluent/tester.yaml"]);
+    git_run(&workspace, &["commit", "-q", "-m", "Protect host command"]);
+    let candidate =
+        git::run_stdout(&workspace, &["rev-parse", "HEAD"], "protected candidate").unwrap();
+    item.attempts[0].tasks[0].output.as_mut().unwrap().commit = candidate.clone();
+    for review in item.attempts[0]
+        .tasks
+        .iter_mut()
+        .filter(|task| task.kind == fluent::work_model::TaskKind::Review)
+    {
+        review.review_context.as_mut().unwrap().candidate_commit = candidate.clone();
+    }
+    item.merge_candidates[0].candidate_commit = candidate.clone();
+    let results_path = item.merge_candidates[0]
+        .merge_state
+        .check_artifacts
+        .iter()
+        .find(|artifact| artifact.producer_id == "merge-tester")
+        .unwrap()
+        .path
+        .clone();
+    let mut results: serde_json::Value =
+        serde_json::from_slice(&fs::read(protected.root.join(&results_path)).unwrap()).unwrap();
+    results["candidate_commit"] = candidate.into();
+    fs::write(
+        protected.root.join(results_path),
+        serde_json::to_vec_pretty(&results).unwrap(),
+    )
+    .unwrap();
+    let manifest_path = item.merge_candidates[0]
+        .merge_state
+        .check_artifacts
+        .iter()
+        .find(|artifact| artifact.producer_id == "merge-tester-manifest")
+        .unwrap()
+        .path
+        .clone();
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(protected.root.join(&manifest_path)).unwrap()).unwrap();
+    manifest["config_digest"] = format!("sha256:{:x}", Sha256::digest(config)).into();
+    manifest["commands"][0]["permissions"] = serde_json::json!(["process-table-read"]);
+    fs::write(
+        protected.root.join(manifest_path),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let error = fluent::host_evidence::failed_landing_required_checks(
+        &protected.root,
+        &item,
+        "attempt-1-merge-candidate",
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("protected permissions"),
+        "{error:#}"
+    );
 }
 
-fn accept_targeted_review(fx: &LandingFixture, recovery_id: &str, verdict: &str) {
+fn settle_targeted_review(fx: &LandingFixture, recovery_id: &str, verdict: &str) {
     fx.store
         .mutate_work_item("work-1", |item| {
             let attempt = &mut item.attempts[0];
             let recovery = attempt
                 .evidence_recoveries
-                .iter_mut()
+                .iter()
                 .find(|recovery| recovery.id == recovery_id)
                 .unwrap();
             let review_id = recovery.targets[0].review_task_id.clone().unwrap();
@@ -1058,24 +1312,25 @@ fn accept_targeted_review(fx: &LandingFixture, recovery_id: &str, verdict: &str)
             fs::write(fx.root.join(&path), format!("Verdict: {verdict}\n")).unwrap();
             review.status = TaskStatus::Complete;
             review.completed_at = Some(fluent::work_model::now_iso8601());
-            recovery.targets[0].review_digest = Some(format!(
-                "sha256:{:x}",
-                Sha256::digest(fs::read(fx.root.join(path)).unwrap())
-            ));
-            recovery.state = EvidenceRecoveryState::Complete;
-            attempt.status = AttemptStatus::Complete;
-            attempt.review_state = Some(AttemptReviewState::Passed);
-            attempt.completed_at = item.merge_candidates[0].ready_at.clone();
             Ok(())
         })
         .unwrap();
+    if verdict == "pass" {
+        fluent::work_attempt_loop::interpret_completed_reviews_for_test(
+            &fx.root,
+            &fx.store,
+            "work-1",
+            "attempt-1",
+        )
+        .unwrap();
+    }
 }
 
 #[test]
 fn failed_landing_host_proof_retry_preserves_all_gates() {
     let rejected = failed_landing_fixture();
     let rejected_recovery = attach_failed_landing_proof(&rejected);
-    accept_targeted_review(&rejected, &rejected_recovery.id, "fail");
+    settle_targeted_review(&rejected, &rejected_recovery.id, "fail");
     let target_before = head(&rejected.root);
     assert!(
         land(&rejected).is_err(),
@@ -1105,7 +1360,7 @@ fn failed_landing_host_proof_retry_preserves_all_gates() {
         &proof,
     )
     .unwrap();
-    accept_targeted_review(&unexplained, &recovery.id, "pass");
+    settle_targeted_review(&unexplained, &recovery.id, "pass");
     let target_before = head(&unexplained.root);
     assert!(
         land(&unexplained).is_err(),
@@ -1115,7 +1370,7 @@ fn failed_landing_host_proof_retry_preserves_all_gates() {
 
     let drifted = failed_landing_fixture();
     let drifted_recovery = attach_failed_landing_proof(&drifted);
-    accept_targeted_review(&drifted, &drifted_recovery.id, "pass");
+    settle_targeted_review(&drifted, &drifted_recovery.id, "pass");
     fs::write(drifted.root.join("target-drift.txt"), "new target input\n").unwrap();
     git_run(&drifted.root, &["add", "target-drift.txt"]);
     git_run(
@@ -1129,9 +1384,71 @@ fn failed_landing_host_proof_retry_preserves_all_gates() {
     );
     assert_eq!(head(&drifted.root), target_before);
 
+    let configuration_drift = failed_landing_fixture();
+    let configuration_recovery = attach_failed_landing_proof(&configuration_drift);
+    settle_targeted_review(&configuration_drift, &configuration_recovery.id, "pass");
+    let item = configuration_drift.store.read_work_item("work-1").unwrap();
+    let manifest = item.merge_candidates[0]
+        .merge_state
+        .check_artifacts
+        .iter()
+        .find(|artifact| artifact.producer_id == "merge-tester-manifest")
+        .unwrap();
+    let path = configuration_drift.root.join(&manifest.path);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value["config_digest"] = "sha256:changed".into();
+    fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    let target_before = head(&configuration_drift.root);
+    assert!(
+        land(&configuration_drift).is_err(),
+        "configuration drift must invalidate accepted proof"
+    );
+    assert_eq!(head(&configuration_drift.root), target_before);
+
+    let review_gate = failed_landing_fixture();
+    let review_recovery = attach_failed_landing_proof(&review_gate);
+    settle_targeted_review(&review_gate, &review_recovery.id, "pass");
+    let item = review_gate.store.read_work_item("work-1").unwrap();
+    let review = item.attempts[0]
+        .tasks
+        .iter()
+        .find(|task| {
+            task.kind == fluent::work_model::TaskKind::Review
+                && task.role == "architecture"
+                && task.evidence_review_context.is_none()
+        })
+        .unwrap();
+    fs::write(
+        review_gate
+            .root
+            .join(&review.artifact_area.as_ref().unwrap().path)
+            .join("review.md"),
+        "Verdict: fail\n",
+    )
+    .unwrap();
+    let target_before = head(&review_gate.root);
+    assert!(
+        land(&review_gate).is_err(),
+        "targeted proof must not replace an ordinary Review gate"
+    );
+    assert_eq!(head(&review_gate.root), target_before);
+
+    let learning_gate = failed_landing_fixture();
+    let learning_recovery = attach_failed_landing_proof(&learning_gate);
+    settle_targeted_review(&learning_gate, &learning_recovery.id, "pass");
+    let mut item = learning_gate.store.read_work_item("work-1").unwrap();
+    item.attempts[0].learning = Some(AttemptLearning::failed(1, "invalidated Learning"));
+    learning_gate.store.write_work_item(&item).unwrap();
+    let target_before = head(&learning_gate.root);
+    assert!(
+        land(&learning_gate).is_err(),
+        "targeted proof must not replace the Learning gate"
+    );
+    assert_eq!(head(&learning_gate.root), target_before);
+
     let accepted = failed_landing_fixture();
     let accepted_recovery = attach_failed_landing_proof(&accepted);
-    accept_targeted_review(&accepted, &accepted_recovery.id, "pass");
+    settle_targeted_review(&accepted, &accepted_recovery.id, "pass");
     let merged = land(&accepted).expect("reviewed exact host proof permits an explicit retry");
     assert_eq!(head(&accepted.root), merged);
     let item = accepted.store.read_work_item("work-1").unwrap();
