@@ -19,6 +19,7 @@ pub mod credential;
 pub mod dashboard;
 pub mod dashboard_sources;
 pub mod execution;
+pub(crate) mod failed_landing_contract;
 pub mod fargate;
 pub mod fargate_bootstrap;
 pub mod follow_up;

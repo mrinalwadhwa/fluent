@@ -10884,6 +10884,7 @@ fn settle_passing_targeted_evidence_review(
     recovery: &EvidenceRecovery,
     targeted: &[Task],
 ) -> Result<()> {
+    let mut restore_failed_landing_state = false;
     if let Some(check) = &recovery.required_check {
         let item = store.read_work_item(item_id)?;
         let attempt = item
@@ -10892,6 +10893,8 @@ fn settle_passing_targeted_evidence_review(
             .find(|attempt| attempt.id == attempt_id)
             .context("required check Attempt is missing")?;
         crate::recovery_contracts::validate_required_check_binding(project_root, attempt, check)?;
+        restore_failed_landing_state =
+            crate::recovery_contracts::is_failed_landing_required_check(attempt, check);
     }
     store.mutate_work_item(item_id, |fresh| {
         let attempt = fresh
@@ -10956,9 +10959,11 @@ fn settle_passing_targeted_evidence_review(
             target.review_digest = Some(artifact.digest);
         }
         current.state = EvidenceRecoveryState::Complete;
-        attempt.status = AttemptStatus::Complete;
-        attempt.review_state = Some(AttemptReviewState::Passed);
-        attempt.pause_kind = None;
+        if restore_failed_landing_state {
+            attempt.status = AttemptStatus::Complete;
+            attempt.review_state = Some(AttemptReviewState::Passed);
+            attempt.pause_kind = None;
+        }
         Ok(())
     })?;
     Ok(())
@@ -19578,6 +19583,45 @@ mod tests {
                 .count(),
             before_testers
         );
+        assert_eq!(
+            stored.attempts[0].evidence_recoveries[0].state,
+            EvidenceRecoveryState::Complete
+        );
+    }
+
+    #[test]
+    fn ordinary_evidence_acceptance_does_not_restore_completed_attempt_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (store, _) =
+            make_interpret_reviews_fixture(tmp.path(), "FAIL", Some(passing_tester_json()));
+        add_evidence_targeted_review(tmp.path(), &store, "Verdict: pass\n");
+        let before = store.read_work_item("work-1").unwrap();
+        let attempt = &before.attempts[0];
+        let recovery = attempt.active_evidence_recovery().unwrap().clone();
+        let targeted = attempt
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.evidence_review_context
+                    .as_ref()
+                    .is_some_and(|context| context.recovery_id == recovery.id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+
+        settle_passing_targeted_evidence_review(
+            tmp.path(),
+            &store,
+            "work-1",
+            "attempt-1",
+            &recovery,
+            &targeted,
+        )
+        .unwrap();
+
+        let stored = store.read_work_item("work-1").unwrap();
+        assert_eq!(stored.attempts[0].status, attempt.status);
+        assert_eq!(stored.attempts[0].review_state, attempt.review_state);
         assert_eq!(
             stored.attempts[0].evidence_recoveries[0].state,
             EvidenceRecoveryState::Complete

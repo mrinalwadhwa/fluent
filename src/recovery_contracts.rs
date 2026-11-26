@@ -49,6 +49,17 @@ pub(crate) use carried_finding::{
 pub(crate) const WRITER_COMPLETION_MATRIX_FILE: &str = "writer-completion.json";
 const CODE_CHANGE_DISPOSITION: &str = "code-change";
 
+pub(crate) fn is_failed_landing_required_check(
+    attempt: &work_model::Attempt,
+    check: &work_model::RequiredCheck,
+) -> bool {
+    matches!(
+        &check.source,
+        work_model::RequiredCheckSource::CanonicalTester { task_id, .. }
+            if !attempt.tasks.iter().any(|task| task.id == *task_id)
+    )
+}
+
 /// Revalidate a required check against the lifecycle record that produced it.
 /// Ordinary checks come from an Attempt Tester or Review. Failed-landing checks
 /// instead come from the retained exact Tester run of a named Merge Candidate.
@@ -57,11 +68,7 @@ pub(crate) fn validate_required_check_binding(
     attempt: &work_model::Attempt,
     check: &work_model::RequiredCheck,
 ) -> Result<()> {
-    let is_failed_landing = matches!(
-        &check.source,
-        work_model::RequiredCheckSource::CanonicalTester { task_id, .. }
-            if !attempt.tasks.iter().any(|task| task.id == *task_id)
-    );
+    let is_failed_landing = is_failed_landing_required_check(attempt, check);
     if !is_failed_landing {
         return crate::verification_assessment::validate_required_check_binding(
             project_root,
@@ -174,7 +181,7 @@ pub(crate) fn validate_required_check_binding_in_item(
     normalized_candidate.merge_state.status = work_model::MergeCandidateMergeStatus::Failed;
     normalized_candidate.merge_state.landing_intent = None;
     anyhow::ensure!(
-        crate::host_evidence::failed_landing_required_checks(project_root, &item, task_id,)?
+        crate::failed_landing_contract::required_checks(project_root, &item, task_id)?
             .contains(check),
         "failed landing required check changed"
     );

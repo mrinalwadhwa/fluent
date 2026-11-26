@@ -1309,21 +1309,24 @@ fn settle_targeted_review(fx: &LandingFixture, recovery_id: &str, verdict: &str)
                 .unwrap();
             let path = format!("{}/review.md", review.artifact_area.as_ref().unwrap().path);
             fs::create_dir_all(fx.root.join(&path).parent().unwrap()).unwrap();
-            fs::write(fx.root.join(&path), format!("Verdict: {verdict}\n")).unwrap();
+            let content = if verdict == "fail" {
+                "Verdict: fail\nDisposition: evidence-needed\nExternal-Condition: Re-run the exact command on an authorized host.\nAdditional-Proof: Attach corrected exact-command evidence.\n".to_string()
+            } else {
+                format!("Verdict: {verdict}\n")
+            };
+            fs::write(fx.root.join(&path), content).unwrap();
             review.status = TaskStatus::Complete;
             review.completed_at = Some(fluent::work_model::now_iso8601());
             Ok(())
         })
         .unwrap();
-    if verdict == "pass" {
-        fluent::work_attempt_loop::interpret_completed_reviews_for_test(
-            &fx.root,
-            &fx.store,
-            "work-1",
-            "attempt-1",
-        )
-        .unwrap();
-    }
+    fluent::work_attempt_loop::interpret_completed_reviews_for_test(
+        &fx.root,
+        &fx.store,
+        "work-1",
+        "attempt-1",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1331,6 +1334,23 @@ fn failed_landing_host_proof_retry_preserves_all_gates() {
     let rejected = failed_landing_fixture();
     let rejected_recovery = attach_failed_landing_proof(&rejected);
     settle_targeted_review(&rejected, &rejected_recovery.id, "fail");
+    let rejected_item = rejected.store.read_work_item("work-1").unwrap();
+    let rejected_attempt = &rejected_item.attempts[0];
+    assert_eq!(rejected_attempt.status, AttemptStatus::NeedsUser);
+    assert_eq!(rejected_attempt.pause_kind, Some(PauseKind::Uncertain));
+    assert_eq!(
+        rejected_attempt.review_state,
+        Some(AttemptReviewState::Failed)
+    );
+    assert_eq!(
+        rejected_attempt
+            .evidence_recoveries
+            .iter()
+            .find(|recovery| recovery.id == rejected_recovery.id)
+            .unwrap()
+            .state,
+        EvidenceRecoveryState::NeedsEvidence
+    );
     let target_before = head(&rejected.root);
     assert!(
         land(&rejected).is_err(),
