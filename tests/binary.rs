@@ -9491,15 +9491,45 @@ fn committed_semantic_matrix_recovery_preserves_source() {
     let store = WorkModelStore::new(&fixture.project);
     let before = store.read_work_item(&fixture.work).unwrap();
     let source = before.attempts[0].tasks[0].clone();
+    let contract = before.attempts[0]
+        .writer_completion_contract
+        .clone()
+        .unwrap();
     let source_area = fixture
         .project
         .join(&source.artifact_area.as_ref().unwrap().path);
     let transcript = fs::read(source_area.join("transcript.jsonl")).unwrap();
+    let candidate_head = git::run_stdout(
+        &fixture.workspace,
+        &["rev-parse", "HEAD"],
+        "snapshot semantic recovery candidate HEAD",
+    )
+    .unwrap();
+    let candidate_tree = git::run_stdout(
+        &fixture.workspace,
+        &["rev-parse", "HEAD^{tree}"],
+        "snapshot semantic recovery candidate tree",
+    )
+    .unwrap();
+    let candidate_status = git::run_stdout(
+        &fixture.workspace,
+        &["status", "--porcelain", "--untracked-files=all", "--", "."],
+        "snapshot semantic recovery candidate status",
+    )
+    .unwrap();
+    assert!(candidate_status.is_empty());
 
     committed_matrix_repair_command(&fixture).assert().success();
 
     let approved = store.read_work_item(&fixture.work).unwrap();
     assert_eq!(approved.attempts[0].tasks[0], source);
+    assert_eq!(
+        approved.attempts[0]
+            .writer_completion_contract
+            .as_ref()
+            .unwrap(),
+        &contract
+    );
     assert_eq!(
         fs::read(source_area.join("writer-completion.json")).unwrap(),
         invalid_matrix
@@ -9507,6 +9537,33 @@ fn committed_semantic_matrix_recovery_preserves_source() {
     assert_eq!(
         fs::read(source_area.join("transcript.jsonl")).unwrap(),
         transcript
+    );
+    assert_eq!(
+        git::run_stdout(
+            &fixture.workspace,
+            &["rev-parse", "HEAD"],
+            "verify semantic recovery candidate HEAD",
+        )
+        .unwrap(),
+        candidate_head
+    );
+    assert_eq!(
+        git::run_stdout(
+            &fixture.workspace,
+            &["rev-parse", "HEAD^{tree}"],
+            "verify semantic recovery candidate tree",
+        )
+        .unwrap(),
+        candidate_tree
+    );
+    assert_eq!(
+        git::run_stdout(
+            &fixture.workspace,
+            &["status", "--porcelain", "--untracked-files=all", "--", "."],
+            "verify semantic recovery candidate status",
+        )
+        .unwrap(),
+        candidate_status
     );
     let correction = approved.attempts[0].tasks.last().unwrap();
     assert_eq!(correction.status, TaskStatus::Planned);
@@ -9650,6 +9707,62 @@ fn committed_semantic_matrix_recovery_rejects_invalid_authority() {
         assert_eq!(snapshot_tree(&source_area), source_before, "{defect}");
         assert!(!fixture.audit.exists(), "{defect}");
     }
+
+    let tmp = TempDir::new().unwrap();
+    let (fixture, _) = committed_semantic_matrix_recovery_fixture(&tmp);
+    let store = WorkModelStore::new(&fixture.project);
+    let item = store.read_work_item(&fixture.work).unwrap();
+    let source = &item.attempts[0].tasks[0];
+    let source_area = fixture
+        .project
+        .join(&source.artifact_area.as_ref().unwrap().path);
+    let attempt_path = fixture.project.join(format!(
+        ".fluent/work/attempts/{}/attempt-1.json",
+        fixture.work
+    ));
+    let mut attempt_record = read_json_path(&attempt_path);
+    attempt_record["writer_completion_contract"]["version"] =
+        (WRITER_COMPLETION_CONTRACT_VERSION + 1).into();
+    write_json_path(&attempt_path, &attempt_record);
+    let work_item_path = store.work_item_path(&fixture.work).unwrap();
+    let source_task_path = fixture.project.join(format!(
+        ".fluent/work/tasks/{}/attempt-1/{}.json",
+        fixture.work, source.id
+    ));
+    let work_item_before = fs::read(&work_item_path).unwrap();
+    let attempt_before = fs::read(&attempt_path).unwrap();
+    let source_task_before = fs::read(&source_task_path).unwrap();
+    let source_before = snapshot_tree(&source_area);
+    let candidate_head = git_head(&fixture.workspace);
+    let candidate_status = git::run_stdout(
+        &fixture.workspace,
+        &["status", "--porcelain", "--untracked-files=all", "--", "."],
+        "snapshot invalid-contract candidate status",
+    )
+    .unwrap();
+
+    committed_matrix_repair_command(&fixture)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "unsupported completion contract version",
+        ));
+
+    assert_eq!(fs::read(work_item_path).unwrap(), work_item_before);
+    assert_eq!(fs::read(attempt_path).unwrap(), attempt_before);
+    assert_eq!(fs::read(source_task_path).unwrap(), source_task_before);
+    assert_eq!(snapshot_tree(&source_area), source_before);
+    assert_eq!(git_head(&fixture.workspace), candidate_head);
+    assert_eq!(
+        git::run_stdout(
+            &fixture.workspace,
+            &["status", "--porcelain", "--untracked-files=all", "--", "."],
+            "verify invalid-contract candidate status",
+        )
+        .unwrap(),
+        candidate_status
+    );
+    assert!(!fixture.audit.exists());
 }
 
 #[test]
