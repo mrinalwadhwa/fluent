@@ -2657,6 +2657,48 @@ mod tests {
     }
 
     #[test]
+    fn recovers_altered_committed_matrix_without_stagnation_history() {
+        let fixture = stalled_committed_fixture(false);
+        fixture
+            .store
+            .mutate_work_item("work-1", |item| {
+                item.attempts[0].writer_runs.drain(..2);
+                Ok(())
+            })
+            .unwrap();
+        let before = fixture.store.read_work_item("work-1").unwrap();
+        let attempt = &before.attempts[0];
+        let source = attempt.tasks.last().unwrap();
+        let matrix_path = fixture
+            .project
+            .join(&source.artifact_area.as_ref().unwrap().path)
+            .join("writer-completion.json");
+        let mut matrix: crate::work_model::WriterCompletionMatrix =
+            serde_json::from_slice(&fs::read(&matrix_path).unwrap()).unwrap();
+        matrix.rows[0].requirement = "Replace the approved obligation".into();
+        let altered = serde_json::to_vec_pretty(&matrix).unwrap();
+        fs::write(&matrix_path, &altered).unwrap();
+
+        assert!(recovery_action(&fixture.project, attempt).is_some());
+        assert_eq!(
+            status_recovery_action(&fixture.project, attempt),
+            recovery_action(&fixture.project, attempt)
+        );
+        let recovered = repair(
+            &fixture.project,
+            &fixture.store,
+            "work-1",
+            "attempt-1",
+            "Restore the immutable completion requirement without granting gate credit.",
+        )
+        .unwrap();
+        let after = fixture.store.read_work_item("work-1").unwrap();
+        assert_eq!(recovered.task_id, "attempt-1-write-4");
+        assert_eq!(after.attempts[0].tasks[..3], attempt.tasks);
+        assert_eq!(fs::read(matrix_path).unwrap(), altered);
+    }
+
+    #[test]
     fn rejects_unrelated_or_changed_stalled_writer_recovery() {
         use crate::work_model::{
             WriterCompletionMatrix, WriterCompletionState, WriterOutcome, WriterRunKind,
@@ -2665,7 +2707,6 @@ mod tests {
 
         for defect in [
             "regressed",
-            "altered-row",
             "historical-matrix",
             "run-candidate",
             "run-count",
@@ -2689,9 +2730,6 @@ mod tests {
             let area = fixture
                 .project
                 .join(&source.artifact_area.as_ref().unwrap().path);
-            let matrix_path = area.join("writer-completion.json");
-            let mut matrix: WriterCompletionMatrix =
-                serde_json::from_slice(&fs::read(&matrix_path).unwrap()).unwrap();
             let mut lease = None;
             match defect {
                 "regressed" | "external-only" => {
@@ -2721,10 +2759,6 @@ mod tests {
                             if defect == "external-only" { 2 } else { 1 };
                         fs::write(path, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
                     }
-                }
-                "altered-row" => {
-                    matrix.rows[0].requirement = "Replace the approved obligation".into();
-                    fs::write(&matrix_path, serde_json::to_vec_pretty(&matrix).unwrap()).unwrap();
                 }
                 "historical-matrix" => fs::write(
                     fixture
