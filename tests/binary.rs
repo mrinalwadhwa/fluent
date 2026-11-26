@@ -9519,6 +9519,59 @@ fn committed_semantic_matrix_recovery_preserves_source() {
     }));
 }
 
+#[test]
+fn committed_semantic_matrix_recovery_rejects_invalid_authority() {
+    let tmp = TempDir::new().unwrap();
+    let (fixture, _) = committed_semantic_matrix_recovery_fixture(&tmp);
+    let store = WorkModelStore::new(&fixture.project);
+    let item = store.read_work_item(&fixture.work).unwrap();
+    let source = &item.attempts[0].tasks[0];
+    let source_area = fixture
+        .project
+        .join(&source.artifact_area.as_ref().unwrap().path);
+    let valid_incomplete = WriterCompletionMatrix::skeleton(
+        item.attempts[0]
+            .writer_completion_contract
+            .as_ref()
+            .unwrap(),
+        &source.id,
+        &[],
+        None,
+    )
+    .unwrap();
+    fs::write(
+        source_area.join("writer-completion.json"),
+        serde_json::to_vec_pretty(&valid_incomplete).unwrap(),
+    )
+    .unwrap();
+    let before = store.read_work_item(&fixture.work).unwrap();
+    let matrix_before = fs::read(source_area.join("writer-completion.json")).unwrap();
+    committed_matrix_repair_command(&fixture)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "does not record two stagnant continuations",
+        ));
+    assert_eq!(store.read_work_item(&fixture.work).unwrap(), before);
+    assert_eq!(
+        fs::read(source_area.join("writer-completion.json")).unwrap(),
+        matrix_before
+    );
+    assert!(!fixture.audit.exists());
+
+    let tmp = TempDir::new().unwrap();
+    let (fixture, _) = committed_semantic_matrix_recovery_fixture(&tmp);
+    let lock_path =
+        fluent::lease::task_lock_path(&fixture.project, &fixture.work, "attempt-1-write-1");
+    let lease = fluent::lease::acquire_blocking(&lock_path).unwrap();
+    let store = WorkModelStore::new(&fixture.project);
+    let before = store.read_work_item(&fixture.work).unwrap();
+    committed_matrix_repair_command(&fixture).assert().failure();
+    assert_eq!(store.read_work_item(&fixture.work).unwrap(), before);
+    assert!(!fixture.audit.exists());
+    drop(lease);
+}
+
 // Reproduce a saved post-Tester correction without touching live Work. The
 // historical Tester really executes its fixture command; it has no evidence
 // for the named test on the later corrected candidate.
