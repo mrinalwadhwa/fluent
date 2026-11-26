@@ -6429,6 +6429,23 @@ pub(crate) fn writer_completion_matrix_is_semantically_invalid(
     }
 }
 
+/// A committed Writer's pending partial claims remain stagnation input. Only
+/// immutable-field repairs or hard contract rejection grant semantic repair.
+pub(crate) fn committed_writer_matrix_requires_semantic_repair(
+    matrix: &work_model::WriterCompletionMatrix,
+    contract: &work_model::WriterCompletionContract,
+    task_id: &str,
+    findings: &[work_model::WriterCompletionFinding],
+) -> bool {
+    let mut inspected = matrix.clone();
+    match inspected.repair_writer_claims_against(contract, task_id, findings) {
+        Ok(repairs) => repairs.iter().any(|repair| {
+            repair.kind == work_model::WriterCompletionRepairKind::RestoredHostOwnedFields
+        }),
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn writer_completion_matrix_ref(
     project_root: &Path,
     attempt: &work_model::Attempt,

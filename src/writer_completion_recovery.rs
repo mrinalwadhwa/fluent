@@ -1655,7 +1655,7 @@ fn validate_committed_writer_matrix(
         .as_ref()
         .context("committed Writer completion contract is missing")?;
     let findings = crate::recovery_contracts::writer_completion_findings(project_root, source)?;
-    if crate::recovery_contracts::writer_completion_matrix_is_semantically_invalid(
+    if crate::recovery_contracts::committed_writer_matrix_requires_semantic_repair(
         matrix, contract, &source.id, &findings,
     ) {
         return Ok(());
