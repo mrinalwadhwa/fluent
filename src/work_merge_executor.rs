@@ -2154,10 +2154,46 @@ fn execute_merge_with_coder(
         Ok(())
     })();
     if let Err(error) = verification {
-        let reason = format!(
+        let mut reason = format!(
             "Exact post-rebase Tester verification failed for {candidate_commit}: {error:#}. Inspect {} and repair the retained candidate or Tester boundary before retrying landing.",
             results_path.display()
         );
+        if let Ok(results) = fs::read(&results_path).and_then(|bytes| {
+            serde_json::from_slice::<crate::tester::TesterResults>(&bytes)
+                .map_err(std::io::Error::other)
+        }) && let Ok(manifest) =
+            fs::read(tester_dir.join("canonical-run.json")).and_then(|bytes| {
+                serde_json::from_slice::<crate::tester::CanonicalRunManifest>(&bytes)
+                    .map_err(std::io::Error::other)
+            })
+        {
+            let selectors = results
+                .commands
+                .iter()
+                .enumerate()
+                .filter(|(_, command)| command.exit_code != 0)
+                .map(|(index, _)| {
+                    format!(
+                        "landing:{}:{}:{index}",
+                        candidate.id,
+                        manifest
+                            .config_digest
+                            .strip_prefix("sha256:")
+                            .unwrap_or(&manifest.config_digest)
+                    )
+                })
+                .collect::<Vec<_>>();
+            if !selectors.is_empty() {
+                reason.push_str(&format!(
+                    " For an authorized host pass of one exact occurrence, attach it without changing this failed candidate: `fluent attempt evidence attach {} {} --candidate {} --merge-candidate {} --required-check <{}> --evidence-file <PATH>`; complete targeted Tests Review, then explicitly retry landing.",
+                    config.work_item_id,
+                    candidate.attempt_id,
+                    candidate_commit,
+                    candidate.id,
+                    selectors.join("|"),
+                ));
+            }
+        }
         record_candidate_failure(
             config.store,
             config.work_item_id,

@@ -873,6 +873,9 @@ pub enum AttemptEvidenceCommands {
         /// Stable canonical check selector printed in evidence recovery guidance
         #[arg(long, value_name = "ID", conflicts_with_all = ["review_artifact", "recheck_artifact", "plan_row"])]
         required_check: Option<String>,
+        /// Failed Merge Candidate that owns the retained post-rebase Tester run
+        #[arg(long, value_name = "ID", requires = "required_check", conflicts_with_all = ["review_artifact", "recheck_artifact", "plan_row", "finding"])]
+        merge_candidate: Option<String>,
         /// Pending Tests finding in the current Writer's immutable assignment
         #[arg(long, value_name = "ID", conflicts_with_all = ["review_artifact", "recheck_artifact", "plan_row", "required_check"])]
         finding: Option<String>,
@@ -1454,6 +1457,40 @@ mod tests {
                     }
                 }
             }) if row == "plan:step-6" && review_artifact.is_empty()
+        ));
+    }
+
+    #[test]
+    fn evidence_attach_parses_failed_landing_candidate() {
+        let cli = Cli::try_parse_from([
+            "fluent",
+            "attempt",
+            "evidence",
+            "attach",
+            "work-1",
+            "attempt-1",
+            "--candidate",
+            "abc123",
+            "--merge-candidate",
+            "attempt-1-merge-candidate",
+            "--evidence-file",
+            "evidence.json",
+            "--required-check",
+            "landing:attempt-1-merge-candidate:config:0",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Attempt {
+                command: AttemptCommands::Evidence {
+                    command: AttemptEvidenceCommands::Attach {
+                        merge_candidate: Some(candidate),
+                        required_check: Some(check),
+                        ..
+                    }
+                }
+            }) if candidate == "attempt-1-merge-candidate"
+                && check == "landing:attempt-1-merge-candidate:config:0"
         ));
     }
 

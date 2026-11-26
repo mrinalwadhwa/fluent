@@ -462,6 +462,9 @@ need environment recovery, and unexplained failures pause for diagnosis.
 For canonical host proof, follow status's `attempt evidence attach --required-check <id>`
 command. Read [host evidence recovery](references/host-evidence-recovery.md)
 for targeted Review, per-command replacement, aggregate blockers, and retries.
+For a retained failed post-rebase landing run, use the same route with the
+printed `--merge-candidate <id>` selector, complete targeted Tests Review, and
+then explicitly retry landing. Never treat attachment alone as merge authority.
 
 `fluent status` and `fluent work-item show <work-item-id>` also report cycle-cost
 measurements: review rounds, completed-stage duration, local transcript tokens,

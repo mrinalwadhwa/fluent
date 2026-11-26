@@ -6320,6 +6320,506 @@ pub fn attach_required_check(
     )?)
 }
 
+/// Reconstruct the exact failed command occurrences retained by one terminal
+/// post-rebase landing run. This is read-only and never treats the retained
+/// failures as satisfied.
+pub fn failed_landing_required_checks(
+    project_root: &Path,
+    item: &work_model::WorkItem,
+    merge_candidate_id: &str,
+) -> Result<Vec<work_model::RequiredCheck>> {
+    let candidate = item
+        .merge_candidates
+        .iter()
+        .find(|candidate| candidate.id == merge_candidate_id)
+        .context("Merge Candidate is missing")?;
+    anyhow::ensure!(
+        candidate.merge_state.status == work_model::MergeCandidateMergeStatus::Failed
+            && candidate.merge_state.merged_commit.is_none()
+            && candidate.merge_state.landing_intent.is_none(),
+        "Merge Candidate does not retain a failed, unapplied landing"
+    );
+    let attempt = item
+        .attempts
+        .iter()
+        .find(|attempt| attempt.id == candidate.attempt_id)
+        .context("Merge Candidate Attempt is missing")?;
+    attempt.ensure_not_canceled()?;
+    anyhow::ensure!(
+        attempt.review_state == Some(work_model::AttemptReviewState::Passed)
+            && attempt
+                .learning
+                .as_ref()
+                .is_some_and(|learning| learning.is_succeeded()),
+        "failed landing no longer has its ordinary review and Learning gates"
+    );
+
+    let unique = |producer: &str| -> Result<&work_model::ArtifactRef> {
+        let mut matches = candidate
+            .merge_state
+            .check_artifacts
+            .iter()
+            .filter(|artifact| artifact.producer_id == producer);
+        let artifact = matches
+            .next()
+            .with_context(|| format!("{producer} artifact is missing"))?;
+        anyhow::ensure!(matches.next().is_none(), "{producer} artifact is ambiguous");
+        Ok(artifact)
+    };
+    let results_artifact = unique("merge-tester")?;
+    let manifest_artifact = unique("merge-tester-manifest")?;
+    let baseline_artifact = unique("merge-target-baseline")?;
+    let expected_prefix = format!(
+        "{}/{}/{}/{}/merge/verification-",
+        work_model::WORK_ARTIFACTS_DIR,
+        item.id,
+        attempt.id,
+        candidate.id
+    );
+    let verification = results_artifact
+        .path
+        .strip_prefix(&expected_prefix)
+        .and_then(|path| path.strip_suffix("/tester/tester-results.json"))
+        .filter(|part| !part.is_empty() && !part.contains('/'))
+        .context("merge Tester artifact is not in the candidate's retained verification run")?;
+    anyhow::ensure!(
+        manifest_artifact.path
+            == format!("{expected_prefix}{verification}/tester/canonical-run.json")
+            && baseline_artifact.path
+                == format!("{expected_prefix}{verification}/target-baseline/tester-results.json"),
+        "failed landing artifacts do not describe one exact retained run"
+    );
+    let (results_ref, results_bytes) = crate::verification_assessment::bound_recovery_artifact(
+        project_root,
+        &results_artifact.path,
+    )?;
+    let (manifest_ref, manifest_bytes) = crate::verification_assessment::bound_recovery_artifact(
+        project_root,
+        &manifest_artifact.path,
+    )?;
+    let (_, baseline_bytes) = crate::verification_assessment::bound_recovery_artifact(
+        project_root,
+        &baseline_artifact.path,
+    )?;
+    let results: crate::tester::TesterResults = serde_json::from_slice(&results_bytes)?;
+    let manifest: crate::tester::CanonicalRunManifest = serde_json::from_slice(&manifest_bytes)?;
+    let baseline: crate::tester::TesterResults = serde_json::from_slice(&baseline_bytes)?;
+    anyhow::ensure!(
+        results.candidate_commit.as_deref() == Some(candidate.candidate_commit.as_str())
+            && results.error.is_none()
+            && manifest.schema_version == 1
+            && manifest.full_run
+            && manifest.commands.len() == results.commands.len(),
+        "failed landing does not retain a complete candidate-bound canonical run"
+    );
+    anyhow::ensure!(
+        results.commands.iter().all(|command| command
+            .process_settlement
+            .as_ref()
+            .is_none_or(|settlement| settlement.leaks.is_empty())),
+        "failed landing has unresolved command process leaks"
+    );
+    anyhow::ensure!(
+        results.summary.total == results.tests.len()
+            && results.summary.pass
+                == results
+                    .tests
+                    .iter()
+                    .filter(|test| test.status == "pass")
+                    .count()
+            && results.summary.fail
+                == results
+                    .tests
+                    .iter()
+                    .filter(|test| test.status == "fail")
+                    .count()
+            && results.summary.skipped
+                == results
+                    .tests
+                    .iter()
+                    .filter(|test| matches!(test.status.as_str(), "skipped" | "not_run"))
+                    .count(),
+        "failed landing Tester summary is incomplete"
+    );
+    let source_workspace = work_model::resolve_managed_sibling_workspace_path(
+        project_root,
+        &candidate.source_workspace.path,
+        "failed landing candidate workspace",
+    )?;
+    anyhow::ensure!(
+        crate::git::run_stdout(
+            &source_workspace,
+            &["rev-parse", "HEAD"],
+            "read failed landing candidate"
+        )? == candidate.candidate_commit
+            && crate::git::run_stdout(
+                &source_workspace,
+                &["status", "--porcelain=v1", "--untracked-files=all"],
+                "check failed landing candidate cleanliness"
+            )?
+            .is_empty(),
+        "failed landing candidate changed after Tester execution"
+    );
+    let repository = crate::verification_assessment::committed_object_repository(
+        project_root,
+        &candidate.source_workspace.path,
+        &[&candidate.candidate_commit],
+    )?;
+    let config_bytes = crate::git::run_raw(
+        &repository,
+        &[
+            "show",
+            &format!("{}:.fluent/tester.yaml", candidate.candidate_commit),
+        ],
+    )?;
+    let extractor_bytes = crate::git::run_raw(
+        &repository,
+        &[
+            "show",
+            &format!(
+                "{}:.fluent/extract-tester-results",
+                candidate.candidate_commit
+            ),
+        ],
+    )?;
+    anyhow::ensure!(
+        config_bytes.status.success()
+            && extractor_bytes.status.success()
+            && manifest.config_digest
+                == format!("sha256:{:x}", Sha256::digest(&config_bytes.stdout))
+            && manifest.extractor_digest
+                == format!("sha256:{:x}", Sha256::digest(&extractor_bytes.stdout)),
+        "failed landing Tester configuration differs from the candidate"
+    );
+    let config: crate::tester::TesterConfig = serde_yaml::from_slice(&config_bytes.stdout)?;
+    anyhow::ensure!(
+        config.commands == manifest.commands,
+        "failed landing manifest differs from the candidate Tester configuration"
+    );
+    let target_workspace = project_root.join(&candidate.target_workspace.path);
+    let target_head = crate::git::run_stdout(
+        &target_workspace,
+        &["rev-parse", &candidate.target_branch],
+        "read failed landing target",
+    )?;
+    let target_status = crate::git::run_stdout(
+        &target_workspace,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+        "check failed landing target cleanliness",
+    )?;
+    let target_is_clean = target_status.lines().all(|line| {
+        line.starts_with("?? ")
+            && line.get(3..).is_some_and(|path| {
+                path.starts_with(".fluent/work/") || path.starts_with(".fluent/build-output-locks/")
+            })
+    });
+    anyhow::ensure!(
+        baseline.error.is_none()
+            && baseline.candidate_commit.as_deref() == Some(target_head.as_str())
+            && baseline.commands.iter().all(|command| command
+                .process_settlement
+                .as_ref()
+                .is_none_or(|settlement| settlement.leaks.is_empty()))
+            && target_is_clean,
+        "failed landing target or baseline changed"
+    );
+
+    let area = results_artifact
+        .path
+        .strip_suffix("/tester-results.json")
+        .context("invalid merge Tester results path")?;
+    let mut logs = Vec::new();
+    for (index, result) in results.commands.iter().enumerate() {
+        let definition = manifest
+            .commands
+            .get(index)
+            .context("failed landing command is missing from its manifest")?;
+        anyhow::ensure!(
+            result.command == definition.command
+                && result.test_harness == definition.test_harness
+                && result.stdout_log == format!("commands/{index}-stdout.log")
+                && result.stderr_log == format!("commands/{index}-stderr.log"),
+            "failed landing command differs from its canonical occurrence"
+        );
+        for path in [&result.stdout_log, &result.stderr_log] {
+            logs.push(
+                crate::verification_assessment::bound_recovery_artifact(
+                    project_root,
+                    &format!("{area}/{path}"),
+                )?
+                .0,
+            );
+        }
+    }
+    manifest
+        .commands
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            results
+                .commands
+                .get(*index)
+                .is_some_and(|result| result.exit_code != 0)
+        })
+        .map(|(index, definition)| {
+            anyhow::ensure!(
+                definition.permissions.is_empty(),
+                "host evidence cannot replace a command with protected permissions"
+            );
+            let applicability = match manifest.applicability.get(index) {
+                Some(binding) => binding.clone(),
+                None if definition.applicability.is_default() => Default::default(),
+                None => anyhow::bail!("failed landing applicability binding is missing"),
+            };
+            anyhow::ensure!(
+                applicability.definition == definition.applicability
+                    && crate::check_applicability::resolve_check_applicability(
+                        &source_workspace,
+                        &definition.applicability,
+                    )? == applicability,
+                "failed landing check applicability changed"
+            );
+            Ok(work_model::RequiredCheck {
+                applicability,
+                id: format!(
+                    "landing:{}:{}:{index}",
+                    candidate.id,
+                    manifest
+                        .config_digest
+                        .strip_prefix("sha256:")
+                        .context("invalid Tester configuration digest")?
+                ),
+                work_item_id: item.id.clone(),
+                attempt_id: attempt.id.clone(),
+                candidate_commit: candidate.candidate_commit.clone(),
+                command: definition.command.clone(),
+                working_directory: ".".into(),
+                source: work_model::RequiredCheckSource::CanonicalTester {
+                    reconstruction: None,
+                    task_id: candidate.id.clone(),
+                    command_index: index,
+                    results: results_ref.clone(),
+                    manifest: manifest_ref.clone(),
+                    logs: logs.clone(),
+                    comparison_commit: baseline.candidate_commit.clone(),
+                },
+            })
+        })
+        .collect()
+}
+
+/// Attach authorized host evidence to one failed post-rebase command occurrence.
+/// The failed Merge Candidate remains terminal until targeted Tests Review passes
+/// and the operator explicitly retries landing.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_failed_landing_required_check(
+    project_root: &Path,
+    store: &WorkModelStore,
+    work_item_id: &str,
+    attempt_id: &str,
+    merge_candidate_id: &str,
+    candidate_commit: &str,
+    required_check: &str,
+    evidence_file: &Path,
+) -> Result<EvidenceRecovery> {
+    anyhow::ensure!(
+        !fs::symlink_metadata(evidence_file)?
+            .file_type()
+            .is_symlink(),
+        "evidence file must not be a symlink"
+    );
+    let bytes = fs::read(evidence_file)?;
+    let document = parse_evidence_document(&bytes)?;
+    let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+    let snapshot = snapshot_path(work_item_id, attempt_id, &digest)?;
+    let operation = work_model::RecoveryOperationRequest::new(
+        "host-evidence-failed-landing-attachment",
+        work_item_id,
+        attempt_id,
+        Some(candidate_commit.into()),
+        None,
+        Some(digest.clone()),
+        None,
+        None,
+        Some(format!(
+            "sha256:{:x}",
+            Sha256::digest(format!("{merge_candidate_id}\0{required_check}").as_bytes())
+        )),
+    );
+    let _land_lock = crate::land_lock::acquire(&crate::land_lock::lock_path(project_root))?;
+    Ok(store.mutate_work_item_from_external(
+        work_item_id,
+        format!("attach evidence for failed landing check {required_check}"),
+        Some(snapshot.clone()),
+        |item| {
+            let reject = |reason: String| WorkModelError::HostEvidenceRecoveryIneligible {
+                attempt_id: attempt_id.into(),
+                reason,
+            };
+            item.validate_recovery_operation(project_root, &operation)?;
+            let candidate = item
+                .merge_candidates
+                .iter()
+                .find(|candidate| candidate.id == merge_candidate_id)
+                .ok_or_else(|| reject("Merge Candidate is missing".into()))?;
+            if candidate.attempt_id != attempt_id || candidate.candidate_commit != candidate_commit
+            {
+                return Err(reject("failed landing candidate binding changed".into()));
+            }
+            let checks = failed_landing_required_checks(project_root, item, merge_candidate_id)
+                .map_err(|error| reject(format!("{error:#}")))?;
+            let check = checks
+                .into_iter()
+                .find(|check| check.id == required_check)
+                .ok_or_else(|| reject("required check is not a failed landing occurrence".into()))?;
+            if document.check != check.command
+                || document.working_directory != check.working_directory
+                || document.result != EvidenceResult::Pass
+            {
+                return Err(reject(
+                    "evidence must pass the exact failed command and working directory".into(),
+                ));
+            }
+            crate::verification_assessment::validate_check_applicability_at(
+                &check.applicability,
+                &document,
+                crate::check_applicability::evaluation_time(),
+            )
+            .map_err(|error| reject(format!("{error:#}")))?;
+            let attempt = item
+                .attempts
+                .iter()
+                .find(|attempt| attempt.id == attempt_id)
+                .ok_or_else(|| reject("Attempt is missing".into()))?;
+            attempt.ensure_not_canceled()?;
+            for task in &attempt.tasks {
+                if task.status == TaskStatus::Executing
+                    || crate::lease::is_leased(&crate::lease::task_lock_path(
+                        project_root,
+                        work_item_id,
+                        &task.id,
+                    ))
+                {
+                    return Err(reject("the Attempt has a live execution owner".into()));
+                }
+                if let Some(area) = &task.artifact_area
+                    && crate::execution::execution_is_live(
+                        &crate::execution::record_path_for_artifact(project_root, &area.path),
+                    )
+                    .map_err(|error| {
+                        reject(format!("cannot establish execution settlement: {error:#}"))
+                    })?
+                {
+                    return Err(reject("the Attempt has a live execution owner".into()));
+                }
+            }
+            let binding_bytes =
+                serde_json::to_vec_pretty(&check).map_err(|error| reject(error.to_string()))?;
+            let binding_digest = format!("sha256:{:x}", Sha256::digest(&binding_bytes));
+            let binding_path = snapshot_path(work_item_id, attempt_id, &binding_digest)
+                .map_err(|error| reject(error.to_string()))?;
+            if let Some(prior) = attempt.evidence_recoveries.iter().find(|prior| {
+                prior.required_check.as_ref() == Some(&check)
+                    && prior.attachment.digest == digest
+            }) {
+                for (path, expected) in [(&snapshot, &bytes), (&binding_path, &binding_bytes)] {
+                    let (_, actual) = crate::verification_assessment::bound_recovery_artifact(
+                        project_root,
+                        path,
+                    )
+                    .map_err(|error| reject(format!("{error:#}")))?;
+                    if actual != *expected {
+                        return Err(reject("recorded evidence bytes changed".into()));
+                    }
+                }
+                return Ok(prior.clone());
+            }
+            if attempt.active_evidence_recovery().is_some()
+                || attempt.tasks.iter().any(|task| task.status == TaskStatus::Planned)
+            {
+                return Err(reject(
+                    "another reserved Task or evidence review must settle first".into(),
+                ));
+            }
+            let recovery_id = format!(
+                "failed-landing-{:x}",
+                Sha256::digest(format!("{merge_candidate_id}\0{binding_digest}\0{digest}").as_bytes())
+            );
+            for (path, content) in [(&snapshot, &bytes), (&binding_path, &binding_bytes)] {
+                publish_snapshot(project_root, path, content)
+                    .map_err(|error| reject(format!("{error:#}")))?;
+            }
+            let attempt = item
+                .attempts
+                .iter_mut()
+                .find(|attempt| attempt.id == attempt_id)
+                .unwrap();
+            attempt.attach_evidence_recovery(EvidenceRecovery {
+                carried_finding: None,
+                required_check: Some(check),
+                id: recovery_id.clone(),
+                candidate_commit: candidate_commit.into(),
+                attachment: EvidenceAttachment {
+                    snapshot_path: snapshot.clone(),
+                    digest: digest.clone(),
+                },
+                targets: vec![EvidenceReviewTarget {
+                    role: "tests".into(),
+                    prior_review_artifact: binding_path.clone(),
+                    review_task_id: None,
+                    review_digest: None,
+                }],
+                state: EvidenceRecoveryState::Reviewing,
+                created_at: work_model::now_iso8601(),
+                code_change_classification: None,
+            })?;
+            let task_id = item.add_next_review_tasks(attempt_id, &["tests"])?[0].clone();
+            let attempt = item
+                .attempts
+                .iter_mut()
+                .find(|attempt| attempt.id == attempt_id)
+                .unwrap();
+            let task = attempt
+                .tasks
+                .iter_mut()
+                .find(|task| task.id == task_id)
+                .unwrap();
+            task.input_artifacts.extend([
+                ArtifactRef {
+                    producer_id: merge_candidate_id.into(),
+                    path: binding_path.clone(),
+                },
+                ArtifactRef {
+                    producer_id: "host-evidence".into(),
+                    path: snapshot.clone(),
+                },
+            ]);
+            let recovery = attempt
+                .evidence_recoveries
+                .iter_mut()
+                .find(|recovery| recovery.id == recovery_id)
+                .unwrap();
+            recovery.targets[0].review_task_id = Some(task.id.clone());
+            task.evidence_review_context = Some(EvidenceReviewContext {
+                recovery_id,
+                candidate_commit: candidate_commit.into(),
+                attachment: recovery.attachment.clone(),
+                prior_review_artifact: binding_path,
+            });
+            let task_id = task.id.clone();
+            let result = recovery.clone();
+            attempt.record_recovery_operation(
+                &operation,
+                Some(format!(
+                    "Run targeted Tests Review {} with `fluent attempt run {} {}`, then retry `fluent merge-candidate land {} {}` only after it passes.",
+                    task_id, work_item_id, attempt_id, work_item_id, merge_candidate_id
+                )),
+            )?;
+            Ok(result)
+        },
+    )?)
+}
+
 /// Attach explicit native test observations for an already-accepted canonical
 /// command. The evidence document must carry non-empty native_observations and
 /// name the exact accepted command. A new targeted Tests Review must pass before

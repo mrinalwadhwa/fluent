@@ -830,6 +830,7 @@ fn cmd_attempt(
                     recheck_artifact,
                     plan_row,
                     required_check,
+                    merge_candidate,
                     finding,
                 },
         } => {
@@ -850,19 +851,38 @@ fn cmd_attempt(
                 return Ok(());
             }
             if let Some(required_check) = required_check {
-                let recovery = fluent::host_evidence::attach_required_check(
-                    project_root,
-                    &store,
-                    &work_item_id,
-                    &attempt_id,
-                    &candidate,
-                    &required_check,
-                    Path::new(&evidence_file),
-                )?;
+                let recovery = if let Some(merge_candidate) = merge_candidate.as_deref() {
+                    fluent::host_evidence::attach_failed_landing_required_check(
+                        project_root,
+                        &store,
+                        &work_item_id,
+                        &attempt_id,
+                        merge_candidate,
+                        &candidate,
+                        &required_check,
+                        Path::new(&evidence_file),
+                    )?
+                } else {
+                    fluent::host_evidence::attach_required_check(
+                        project_root,
+                        &store,
+                        &work_item_id,
+                        &attempt_id,
+                        &candidate,
+                        &required_check,
+                        Path::new(&evidence_file),
+                    )?
+                };
                 println!(
                     "Attached host evidence {} for required check {}; targeted review: tests",
                     recovery.attachment.digest, required_check
                 );
+                if let Some(merge_candidate) = merge_candidate.as_deref() {
+                    println!("Next: fluent attempt run {work_item_id} {attempt_id}");
+                    println!(
+                        "After targeted Tests Review passes: fluent merge-candidate land {work_item_id} {merge_candidate}"
+                    );
+                }
                 return Ok(());
             }
             if let Some(plan_row) = plan_row {

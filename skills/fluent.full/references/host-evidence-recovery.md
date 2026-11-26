@@ -54,6 +54,30 @@ failed result and reuses other valid results from the complete canonical run.
 A diagnostic command cannot replace the required command. Creating this result
 still requires the existing authorization to run on its host.
 
+When `fluent merge-candidate land` retains a failed exact post-rebase Tester
+run, use the same attachment route with the failed candidate selector printed
+by the landing diagnostic:
+
+```sh
+fluent attempt evidence attach <work-item> <attempt> \
+  --candidate <exact-post-rebase-commit> \
+  --merge-candidate <merge-candidate-id> \
+  --required-check <landing-check-id> \
+  --evidence-file <host-result.json>
+```
+
+The landing check ID has the form
+`landing:<merge-candidate>:<tester.yaml-sha256>:<zero-based-command-index>`.
+Fluent accepts this route only for a settled, unmerged failed landing whose
+candidate, target baseline, complete canonical manifest, configuration,
+extractor, logs, and worktrees remain unchanged. Attachment preserves the
+failed result and schedules targeted Tests Review; it does not reopen or land
+the candidate. After that Review passes, explicitly retry the original
+`fluent merge-candidate land` command. The retry reruns every landing gate and
+credits proof only to its exact failed occurrence. A rebase, configuration
+change, additional failure, harness error, process leak, missing ordinary
+review, or missing Learning result still blocks the merge.
+
 If accepted command proof lacks named test results, attach another document
 with the same `--required-check` and unchanged clean candidate. Include
 `native_observations` with exact passing identities from the host log:
