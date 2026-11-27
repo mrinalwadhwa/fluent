@@ -92,16 +92,40 @@ fn authenticated_rebase_origin<'a>(
     let Some(tip) = prior_tip else {
         return Ok(None);
     };
-    anyhow::ensure!(
-        tip == candidate.candidate_commit,
-        "completed Rebase history does not reach the landing candidate"
-    );
-    crate::verification_assessment::committed_object_repository(
+    commits.push(&candidate.candidate_commit);
+    let repository = crate::verification_assessment::committed_object_repository(
         project_root,
         &candidate.source_workspace.path,
         &commits,
     )
     .context("authenticate completed Rebase history")?;
+    if tip != candidate.candidate_commit {
+        let writer_matches = attempt
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| task.kind == TaskKind::Write && task.status == TaskStatus::Complete)
+            .and_then(|task| task.output.as_ref())
+            .is_some_and(|output| {
+                output.commit == candidate.candidate_commit
+                    && output.workspace_id == candidate.source_workspace.id
+                    && output.workspace_path == candidate.source_workspace.path
+                    && output.source_branch == candidate.source_branch
+            });
+        let descendant = crate::git::run_raw(
+            &repository,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                tip,
+                &candidate.candidate_commit,
+            ],
+        )?;
+        anyhow::ensure!(
+            writer_matches && descendant.status.success(),
+            "completed Rebase history does not reach the landing candidate"
+        );
+    }
     Ok(origin)
 }
 

@@ -11,6 +11,11 @@ pub(crate) fn accepted_recoveries_for_current_context<'a>(
     item: &'a work_model::WorkItem,
     candidate: &work_model::MergeCandidate,
 ) -> Result<Vec<&'a work_model::EvidenceRecovery>> {
+    if candidate.merge_state.status != work_model::MergeCandidateMergeStatus::Failed
+        || candidate.merge_state.landing_intent.is_some()
+    {
+        return Ok(Vec::new());
+    }
     let checks = required_checks(project_root, item, &candidate.id)?;
     let attempt = item
         .attempts
