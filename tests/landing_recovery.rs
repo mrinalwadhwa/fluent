@@ -1135,6 +1135,8 @@ fn failed_landing_host_proof_preserves_normal_review_provenance() {
     }
 
     let (unrelated, _) = failed_landing_fixture_with_reviewed_learning_commit();
+    let unrelated_check = failed_landing_check_id(&unrelated);
+    let unrelated_evidence = write_host_proof(&unrelated, "false");
     unrelated
         .store
         .mutate_work_item("work-1", |item| {
@@ -1149,51 +1151,72 @@ fn failed_landing_host_proof_preserves_normal_review_provenance() {
             Ok(())
         })
         .unwrap();
-    let check = failed_landing_check_id(&unrelated);
-    let evidence = write_host_proof(&unrelated, "false");
-    let recovery = fluent::host_evidence::attach_failed_landing_required_check(
-        &unrelated.root,
-        &unrelated.store,
-        "work-1",
-        "attempt-1",
-        "attempt-1-merge-candidate",
-        &unrelated.candidate,
-        &check,
-        &evidence,
+    assert_failed_landing_attachment_preserves(&unrelated, &unrelated_check, &unrelated_evidence);
+
+    let (mut changed_source, _) = failed_landing_fixture_with_reviewed_learning_commit();
+    let changed_check = failed_landing_check_id(&changed_source);
+    let changed_evidence = write_host_proof(&changed_source, "false");
+    let workspace = changed_source
+        .root
+        .parent()
+        .unwrap()
+        .join("work-6-work-1-attempt-1");
+    fs::write(workspace.join("file.txt"), "changed after review\n").unwrap();
+    git_run(&workspace, &["add", "file.txt"]);
+    git_run(
+        &workspace,
+        &["commit", "-q", "-m", "Change reviewed source"],
+    );
+    let changed = git::run_stdout(&workspace, &["rev-parse", "HEAD"], "changed tip").unwrap();
+    changed_source
+        .store
+        .mutate_work_item("work-1", |item| {
+            let output = item.attempts[0]
+                .tasks
+                .iter_mut()
+                .find(|task| task.kind == fluent::work_model::TaskKind::Write)
+                .unwrap()
+                .output
+                .as_mut()
+                .unwrap();
+            let reviewed = output.base_commit.clone().unwrap();
+            output.commit = changed.clone();
+            output.learner_canonicalization = Some(LearnerCommitCanonicalization {
+                from_commit: reviewed,
+                to_commit: changed.clone(),
+            });
+            item.merge_candidates[0].candidate_commit = changed.clone();
+            Ok(())
+        })
+        .unwrap();
+    changed_source.candidate = changed;
+    assert_failed_landing_attachment_preserves(&changed_source, &changed_check, &changed_evidence);
+
+    let (tampered_artifact, _) = failed_landing_fixture_with_reviewed_learning_commit();
+    let tampered_check = failed_landing_check_id(&tampered_artifact);
+    let tampered_evidence = write_host_proof(&tampered_artifact, "false");
+    let item = tampered_artifact.store.read_work_item("work-1").unwrap();
+    let review = item.attempts[0]
+        .tasks
+        .iter()
+        .find(|task| {
+            task.kind == fluent::work_model::TaskKind::Review
+                && task.evidence_review_context.is_none()
+        })
+        .unwrap();
+    fs::write(
+        tampered_artifact
+            .root
+            .join(&review.artifact_area.as_ref().unwrap().path)
+            .join("review.md"),
+        "Verdict: fail\n",
     )
     .unwrap();
-    let before = unrelated.store.read_work_item("work-1").unwrap();
-    let target = head(&unrelated.root);
-    let review_id = recovery.targets[0].review_task_id.as_ref().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_fluent"))
-        .current_dir(&unrelated.root)
-        .args([
-            "task",
-            "run",
-            "work-1",
-            "attempt-1",
-            review_id,
-            "--no-sandbox",
-        ])
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                unrelated.bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
-        .env("FLUENT_TEST_HERMETIC_PROVIDERS", "1")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("review") || error.contains("coverage"),
-        "{error}"
+    assert_failed_landing_attachment_preserves(
+        &tampered_artifact,
+        &tampered_check,
+        &tampered_evidence,
     );
-    assert_eq!(unrelated.store.read_work_item("work-1").unwrap(), before);
-    assert_eq!(head(&unrelated.root), target);
 }
 
 #[test]

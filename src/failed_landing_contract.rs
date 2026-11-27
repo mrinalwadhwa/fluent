@@ -37,6 +37,11 @@ pub(crate) fn required_checks(
                 .is_some_and(|learning| learning.is_succeeded()),
         "failed landing no longer has its ordinary review and Learning gates"
     );
+    crate::recovery_contracts::review_coverage::ensure_landing_review_bindings(
+        project_root,
+        item,
+        candidate,
+    )?;
 
     let unique = |producer: &str| -> Result<&work_model::ArtifactRef> {
         let mut matches = candidate

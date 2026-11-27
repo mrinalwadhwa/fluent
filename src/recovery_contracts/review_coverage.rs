@@ -13,6 +13,38 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+fn learner_transition_preserves_reviewed_domains(project_root: &Path, output: &TaskOutput) -> bool {
+    let Some(transition) = output.learner_canonicalization.as_ref() else {
+        return true;
+    };
+    if transition.to_commit != output.commit {
+        return false;
+    }
+    resolve_managed_sibling_workspace_path(
+        project_root,
+        &output.workspace_path,
+        "ordinary review Learning workspace",
+    )
+    .map_err(anyhow::Error::from)
+    .and_then(|_| {
+        let repository = crate::verification_assessment::committed_object_repository(
+            project_root,
+            &output.workspace_path,
+            &[&transition.from_commit, &transition.to_commit],
+        )?;
+        crate::review_invalidation::changed_paths_between(
+            &repository,
+            &transition.from_commit,
+            &transition.to_commit,
+        )
+    })
+    .is_ok_and(|paths| {
+        paths
+            .iter()
+            .all(|path| path.starts_with(".fluent/expertise/"))
+    })
+}
+
 /// Retain ordinary results only while every intervening Writer delta leaves
 /// their domain unchanged. Targeted evidence never creates ordinary coverage.
 pub(crate) fn ordinary_review_tasks<'a>(
@@ -194,6 +226,10 @@ pub(crate) fn ensure_landing_review_bindings(
                         .as_ref()
                         .is_some_and(|transition| {
                             context.candidate_commit == transition.from_commit
+                                && learner_transition_preserves_reviewed_domains(
+                                    project_root,
+                                    output,
+                                )
                         })
             })
         });
