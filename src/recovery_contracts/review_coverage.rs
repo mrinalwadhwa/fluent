@@ -45,6 +45,66 @@ fn learner_transition_preserves_reviewed_domains(project_root: &Path, output: &T
     })
 }
 
+/// Authenticate the complete rebase chain and return its original Writer tip.
+/// A later no-op retry must extend the chain instead of replacing this origin.
+fn authenticated_rebase_origin<'a>(
+    project_root: &Path,
+    attempt: &'a Attempt,
+    candidate: &MergeCandidate,
+) -> Result<Option<&'a str>> {
+    let mut origin = None;
+    let mut prior_tip = None;
+    let mut commits = Vec::new();
+    for task in attempt
+        .tasks
+        .iter()
+        .filter(|task| task.kind == TaskKind::Rebase && task.status == TaskStatus::Complete)
+    {
+        let output = task
+            .output
+            .as_ref()
+            .with_context(|| format!("completed Rebase Task {} has no output", task.id))?;
+        let base = output
+            .base_commit
+            .as_deref()
+            .with_context(|| format!("completed Rebase Task {} has no input commit", task.id))?;
+        anyhow::ensure!(
+            !base.is_empty()
+                && !output.commit.is_empty()
+                && output.workspace_id == candidate.source_workspace.id
+                && output.workspace_path == candidate.source_workspace.path
+                && output.source_branch == candidate.source_branch,
+            "completed Rebase Task {} does not match the landing source",
+            task.id
+        );
+        if let Some(prior_tip) = prior_tip {
+            anyhow::ensure!(
+                base == prior_tip,
+                "completed Rebase Task {} does not continue the proven rebase history",
+                task.id
+            );
+        } else {
+            origin = Some(base);
+        }
+        prior_tip = Some(output.commit.as_str());
+        commits.extend([base, output.commit.as_str()]);
+    }
+    let Some(tip) = prior_tip else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        tip == candidate.candidate_commit,
+        "completed Rebase history does not reach the landing candidate"
+    );
+    crate::verification_assessment::committed_object_repository(
+        project_root,
+        &candidate.source_workspace.path,
+        &commits,
+    )
+    .context("authenticate completed Rebase history")?;
+    Ok(origin)
+}
+
 /// Retain ordinary results only while every intervening Writer delta leaves
 /// their domain unchanged. Targeted evidence never creates ordinary coverage.
 pub(crate) fn ordinary_review_tasks<'a>(
@@ -193,18 +253,7 @@ pub(crate) fn ensure_landing_review_bindings(
         .find(|task| task.kind == TaskKind::Tester && task.status == TaskStatus::Complete)
         .and_then(|task| task.review_context.as_ref())
         .map(|context| context.candidate_commit.as_str());
-    let rebased_from = attempt
-        .tasks
-        .iter()
-        .rev()
-        .find(|task| task.kind == TaskKind::Rebase && task.status == TaskStatus::Complete)
-        .and_then(|task| task.output.as_ref())
-        .filter(|output| {
-            output.workspace_id == candidate.source_workspace.id
-                && output.workspace_path == candidate.source_workspace.path
-                && output.source_branch == candidate.source_branch
-        })
-        .and_then(|output| output.base_commit.as_deref());
+    let rebased_from = authenticated_rebase_origin(project_root, attempt, candidate)?;
     // Rebase and capture Learning may move the final Writer's output pointer.
     // Normalize only proven commit transitions in this temporary selection view;
     // never rewrite saved contexts or turn an unknown commit into coverage.
@@ -244,19 +293,7 @@ pub(crate) fn ensure_landing_review_bindings(
             bindings.push((task, preceding_writer, authentic_commit));
         }
     }
-    let pre_rebase_tip = attempt
-        .tasks
-        .iter()
-        .rev()
-        .find(|task| task.kind == TaskKind::Rebase && task.status == TaskStatus::Complete)
-        .map(|task| {
-            task.output
-                .as_ref()
-                .and_then(|output| output.base_commit.as_deref())
-                .unwrap_or("")
-        });
-    let ordinary =
-        ordinary_review_tasks_for_landing(project_root, &coverage_attempt, pre_rebase_tip);
+    let ordinary = ordinary_review_tasks_for_landing(project_root, &coverage_attempt, rebased_from);
     for role in crate::review::REVIEWERS {
         anyhow::ensure!(
             ordinary.iter().any(|(task, verdict)| {

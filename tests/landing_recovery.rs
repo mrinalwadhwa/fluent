@@ -289,6 +289,102 @@ fn failed_landing_fixture_with_config(config: &str) -> LandingFixture {
     fx
 }
 
+fn failed_landing_fixture_with_carried_reviews() -> LandingFixture {
+    let mut fx = fixture_mode_with_candidate_tester(
+        LearnerMode::Capture,
+        Some((
+            "commands:\n  - command: false\n    test_harness: shell-harness\n",
+            "#!/bin/sh\nprintf '[{\"id\":\"host-only::qualification\",\"test_harness\":\"shell-harness\",\"status\":\"fail\"}]\\n'\n",
+        )),
+    );
+    let workspace = fx.root.parent().unwrap().join("work-6-work-1-attempt-1");
+    fs::create_dir_all(workspace.join("tests")).unwrap();
+    fs::write(
+        workspace.join("tests/repeated-landing.txt"),
+        "second Writer changed only the tests domain\n",
+    )
+    .unwrap();
+    git_run(&workspace, &["add", "tests/repeated-landing.txt"]);
+    git_run(
+        &workspace,
+        &["commit", "-q", "-m", "Add landing regression"],
+    );
+    let second_writer_commit =
+        git::run_stdout(&workspace, &["rev-parse", "HEAD"], "second Writer tip").unwrap();
+
+    fx.store
+        .mutate_work_item("work-1", |item| {
+            let mut candidate = item.merge_candidates.remove(0);
+            let writer_id = item.add_next_write_round("attempt-1", Vec::new())?;
+            let writer = item.attempts[0]
+                .tasks
+                .iter_mut()
+                .find(|task| task.id == writer_id)
+                .unwrap();
+            writer.status = TaskStatus::Complete;
+            writer.output = Some(TaskOutput {
+                workspace_id: writer.workspace_access.writes[0].id.clone(),
+                workspace_path: writer.workspace_access.writes[0].path.clone(),
+                source_branch: "main".into(),
+                base_commit: None,
+                commit: second_writer_commit.clone(),
+                no_change: None,
+                learner_canonicalization: None,
+            });
+            let review_ids = item.add_next_review_tasks("attempt-1", &["tests"])?;
+            for review_id in review_ids {
+                let review = item.attempts[0]
+                    .tasks
+                    .iter_mut()
+                    .find(|task| task.id == review_id)
+                    .unwrap();
+                review.status = TaskStatus::Complete;
+                let area = fx.root.join(&review.artifact_area.as_ref().unwrap().path);
+                fs::create_dir_all(&area).unwrap();
+                fs::write(area.join("review.md"), "Verdict: pass\n").unwrap();
+            }
+            item.attempts[0].status = AttemptStatus::Complete;
+            item.attempts[0].review_state = Some(AttemptReviewState::Passed);
+            candidate.candidate_commit = second_writer_commit.clone();
+            item.merge_candidates.push(candidate);
+            Ok(())
+        })
+        .unwrap();
+    fx.candidate = second_writer_commit;
+    let writer_artifact = fx
+        .root
+        .join(".fluent/work/artifacts/work-1/attempt-1/attempt-1-write-2");
+    fs::create_dir_all(&writer_artifact).unwrap();
+    fs::write(
+        writer_artifact.join("transcript.jsonl"),
+        "{\"type\":\"result\",\"subtype\":\"success\"}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        fx.root.join("README.md"),
+        "target-only documentation advance\n",
+    )
+    .unwrap();
+    git_run(&fx.root, &["add", "README.md"]);
+    git_run(
+        &fx.root,
+        &["commit", "-q", "-m", "Advance target documentation"],
+    );
+
+    let error = land(&fx).expect_err("the first post-rebase command must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("Exact post-rebase Tester verification failed"),
+        "{error:#}"
+    );
+    fx.candidate = fx.store.read_work_item("work-1").unwrap().merge_candidates[0]
+        .candidate_commit
+        .clone();
+    fx
+}
+
 fn failed_landing_fixture_with_reviewed_learning_commit() -> (LandingFixture, String) {
     let mut fx = fixture_mode_with_candidate_tester(
         LearnerMode::Capture,
@@ -1216,6 +1312,64 @@ fn failed_landing_host_proof_preserves_normal_review_provenance() {
         &tampered_artifact,
         &tampered_check,
         &tampered_evidence,
+    );
+}
+
+#[test]
+fn failed_landing_retry_preserves_carried_reviews_across_noop_rebases() {
+    let fx = failed_landing_fixture_with_carried_reviews();
+    let before = fx.store.read_work_item("work-1").unwrap();
+    let ordinary_contexts = before.attempts[0]
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.kind == fluent::work_model::TaskKind::Review
+                && task.evidence_review_context.is_none()
+        })
+        .map(|task| (task.id.clone(), task.review_context.clone()))
+        .collect::<Vec<_>>();
+    let first_rebase = before.attempts[0]
+        .tasks
+        .iter()
+        .find(|task| task.kind == fluent::work_model::TaskKind::Rebase)
+        .and_then(|task| task.output.as_ref())
+        .unwrap();
+    assert_ne!(
+        first_rebase.base_commit.as_deref(),
+        Some(first_rebase.commit.as_str())
+    );
+
+    let recovery = attach_failed_landing_proof_through_cli(&fx);
+    run_targeted_review_through_cli(&fx, &recovery.id);
+    let merged = land(&fx).expect("the no-op retry preserves carried ordinary Reviews");
+    assert_eq!(head(&fx.root), merged);
+
+    let landed = fx.store.read_work_item("work-1").unwrap();
+    let rebases = landed.attempts[0]
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.kind == fluent::work_model::TaskKind::Rebase && task.status == TaskStatus::Complete
+        })
+        .map(|task| task.output.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rebases.len(), 2);
+    assert_eq!(
+        rebases[1].base_commit.as_deref(),
+        Some(rebases[1].commit.as_str())
+    );
+    assert_eq!(
+        landed.attempts[0]
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.kind == fluent::work_model::TaskKind::Review
+                    && task.evidence_review_context.is_none()
+            })
+            .map(|task| (task.id.clone(), task.review_context.clone()))
+            .collect::<Vec<_>>(),
+        ordinary_contexts,
+        "landing must preserve ordinary Review contexts"
     );
 }
 
