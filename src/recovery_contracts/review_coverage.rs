@@ -124,11 +124,32 @@ fn authenticated_rebase_origin<'a>(
                     && output.source_branch == candidate.source_branch
             });
         anyhow::ensure!(
-            writer_matches && origin == Some(candidate.candidate_commit.as_str()),
+            source_head == tip || source_head == candidate.candidate_commit,
+            "candidate HEAD changed after the completed Rebase history"
+        );
+        let published_post_rebase_transition = if source_head == candidate.candidate_commit {
+            crate::git::run_raw(
+                &source_workspace,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    tip,
+                    &candidate.candidate_commit,
+                ],
+            )?
+            .status
+            .success()
+        } else {
+            false
+        };
+        anyhow::ensure!(
+            writer_matches
+                && ((origin == Some(candidate.candidate_commit.as_str()) && source_head == tip)
+                    || published_post_rebase_transition),
             "completed Rebase history does not start at the landing candidate"
         );
         anyhow::ensure!(
-            source_head == tip,
+            source_head == tip || published_post_rebase_transition,
             "candidate HEAD changed after the completed Rebase history"
         );
     }
