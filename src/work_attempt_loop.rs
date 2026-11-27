@@ -1538,16 +1538,10 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
             attempt,
         )? {
             mutate_attempt_work_item(config.store, config.work_item_id, |fresh| {
-                let attempt = fresh
-                    .attempts
-                    .iter_mut()
-                    .find(|attempt| attempt.id == config.attempt_id)
-                    .ok_or_else(|| WorkModelError::AttemptNotFound {
-                        id: config.attempt_id.to_string(),
-                    })?;
-                crate::recovery_contracts::complete_owned_plan_evidence_review(
+                crate::recovery_contracts::complete_owned_plan_evidence_review_in_item(
                     config.project_root,
-                    attempt,
+                    fresh,
+                    config.attempt_id,
                     false,
                 )
                 .map_err(|error| {

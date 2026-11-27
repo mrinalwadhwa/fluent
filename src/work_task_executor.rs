@@ -559,13 +559,17 @@ fn reserve_task_start_with_coder(
                 attempt_id: attempt_id.into(),
                 reason: format!("{error:#}"),
             })?;
-            crate::recovery_contracts::validate_owned_plan_evidence_review(project_root, attempt)
-                .map_err(
-                |error| crate::work_model::WorkModelError::HostEvidenceRecoveryIneligible {
+            crate::recovery_contracts::validate_owned_plan_evidence_review_in_item(
+                project_root,
+                item,
+                attempt,
+            )
+            .map_err(|error| {
+                crate::work_model::WorkModelError::HostEvidenceRecoveryIneligible {
                     attempt_id: attempt_id.into(),
                     reason: format!("{error:#}"),
-                },
-            )?;
+                }
+            })?;
         }
         if attempt.tasks[task_index].kind != expected_kind {
             return Err(crate::work_model::WorkModelError::TaskNotFound {

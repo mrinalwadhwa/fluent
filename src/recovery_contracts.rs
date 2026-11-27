@@ -242,6 +242,24 @@ pub(crate) fn validate_owned_plan_evidence_review(
 ) -> Result<bool> {
     validate_owned_plan_evidence_review_at(
         project_root,
+        None,
+        attempt,
+        crate::check_applicability::evaluation_time(),
+        false,
+    )
+}
+
+/// Revalidate an evidence Review while its Work Item is already loaded.
+/// Lock-held callers must use this form so failed-landing provenance does not
+/// try to read and lock the same Work Item again.
+pub(crate) fn validate_owned_plan_evidence_review_in_item(
+    project_root: &Path,
+    item: &work_model::WorkItem,
+    attempt: &work_model::Attempt,
+) -> Result<bool> {
+    validate_owned_plan_evidence_review_at(
+        project_root,
+        Some(item),
         attempt,
         crate::check_applicability::evaluation_time(),
         false,
@@ -250,6 +268,7 @@ pub(crate) fn validate_owned_plan_evidence_review(
 
 fn validate_owned_plan_evidence_review_at(
     project_root: &Path,
+    item: Option<&work_model::WorkItem>,
     attempt: &work_model::Attempt,
     now: chrono::DateTime<chrono::Utc>,
     settle_history: bool,
@@ -289,7 +308,11 @@ fn validate_owned_plan_evidence_review_at(
         );
     }
     if let Some(check) = &recovery.required_check {
-        validate_required_check_binding(project_root, attempt, check)?;
+        if let Some(item) = item {
+            validate_required_check_binding_in_item(project_root, item, attempt, check)?;
+        } else {
+            validate_required_check_binding(project_root, attempt, check)?;
+        }
         let output = attempt
             .tasks
             .iter()
@@ -557,12 +580,53 @@ pub(crate) fn complete_owned_plan_evidence_review(
 ) -> Result<bool> {
     if !validate_owned_plan_evidence_review_at(
         project_root,
+        None,
         attempt,
         crate::check_applicability::evaluation_time(),
         settle_history,
     )? {
         return Ok(false);
     }
+    complete_owned_plan_evidence_review_after_validation(project_root, attempt)
+}
+
+/// Settle an evidence Review inside an existing Work Item transaction without
+/// recursively acquiring the model lock.
+pub(crate) fn complete_owned_plan_evidence_review_in_item(
+    project_root: &Path,
+    item: &mut work_model::WorkItem,
+    attempt_id: &str,
+    settle_history: bool,
+) -> Result<bool> {
+    let accepted = {
+        let attempt = item
+            .attempts
+            .iter()
+            .find(|attempt| attempt.id == attempt_id)
+            .context("Plan evidence Attempt disappeared")?;
+        validate_owned_plan_evidence_review_at(
+            project_root,
+            Some(item),
+            attempt,
+            crate::check_applicability::evaluation_time(),
+            settle_history,
+        )?
+    };
+    if !accepted {
+        return Ok(false);
+    }
+    let attempt = item
+        .attempts
+        .iter_mut()
+        .find(|attempt| attempt.id == attempt_id)
+        .context("validated Plan evidence Attempt disappeared")?;
+    complete_owned_plan_evidence_review_after_validation(project_root, attempt)
+}
+
+fn complete_owned_plan_evidence_review_after_validation(
+    project_root: &Path,
+    attempt: &mut work_model::Attempt,
+) -> Result<bool> {
     let recovery = attempt
         .active_evidence_recovery()
         .context("validated Plan recovery disappeared")?;
@@ -1363,6 +1427,7 @@ fn validate_completed_plan_evidence(
         anyhow::ensure!(
             validate_owned_plan_evidence_review_at(
                 project_root,
+                None,
                 &replay,
                 crate::check_applicability::evaluation_time(),
                 historical,
@@ -6669,7 +6734,7 @@ pub(crate) fn inspect_expired_pending_evidence(
     if crate::check_applicability::evaluation_time() < expiry {
         return Ok(None);
     }
-    validate_owned_plan_evidence_review_at(project_root, attempt, issued, false)?;
+    validate_owned_plan_evidence_review_at(project_root, None, attempt, issued, false)?;
     Ok(Some(ExpiredPendingEvidence {
         recovery: recovery.clone(),
         selector,
