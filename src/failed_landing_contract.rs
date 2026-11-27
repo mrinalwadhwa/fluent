@@ -4,6 +4,30 @@ use std::path::Path;
 
 use crate::work_model;
 
+/// Select at most one accepted proof for each check in the Merge Candidate's
+/// current retained failed run. Earlier completed recoveries remain history.
+pub(crate) fn accepted_recoveries_for_current_context<'a>(
+    project_root: &Path,
+    item: &'a work_model::WorkItem,
+    candidate: &work_model::MergeCandidate,
+) -> Result<Vec<&'a work_model::EvidenceRecovery>> {
+    let checks = required_checks(project_root, item, &candidate.id)?;
+    let attempt = item
+        .attempts
+        .iter()
+        .find(|attempt| attempt.id == candidate.attempt_id)
+        .context("Merge Candidate Attempt is missing")?;
+    Ok(checks
+        .iter()
+        .filter_map(|check| {
+            attempt.evidence_recoveries.iter().rev().find(|recovery| {
+                recovery.state == work_model::EvidenceRecoveryState::Complete
+                    && recovery.required_check.as_ref() == Some(check)
+            })
+        })
+        .collect())
+}
+
 /// Reconstruct host-recoverable checks from one exact retained failed landing.
 /// This lifecycle contract is shared by attachment, targeted review settlement,
 /// and landing consumption; none of those callers owns the authority.

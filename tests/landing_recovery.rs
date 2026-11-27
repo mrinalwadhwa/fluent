@@ -586,7 +586,11 @@ fn attach_failed_landing_proof_through_cli(
         ),
         "{stdout}"
     );
-    fx.store.read_work_item("work-1").unwrap().attempts[0].evidence_recoveries[0].clone()
+    fx.store.read_work_item("work-1").unwrap().attempts[0]
+        .evidence_recoveries
+        .last()
+        .unwrap()
+        .clone()
 }
 
 fn land(fx: &LandingFixture) -> anyhow::Result<String> {
@@ -1373,6 +1377,180 @@ fn failed_landing_retry_preserves_carried_reviews_across_noop_rebases() {
     );
 }
 
+fn replace_ordinary_review_verdict(fx: &LandingFixture, role: &str, verdict: &str) {
+    let item = fx.store.read_work_item("work-1").unwrap();
+    let review = item.attempts[0]
+        .tasks
+        .iter()
+        .rev()
+        .find(|task| {
+            task.kind == fluent::work_model::TaskKind::Review
+                && task.role == role
+                && task.evidence_review_context.is_none()
+        })
+        .unwrap();
+    fs::write(
+        fx.root
+            .join(&review.artifact_area.as_ref().unwrap().path)
+            .join("review.md"),
+        format!("Verdict: {verdict}\n"),
+    )
+    .unwrap();
+}
+
+fn retain_later_failed_run(fx: &LandingFixture) -> fluent::work_model::EvidenceRecovery {
+    let historical = attach_failed_landing_proof_through_cli(fx);
+    run_targeted_review_through_cli(fx, &historical.id);
+    let item = fx.store.read_work_item("work-1").unwrap();
+    let review = item.attempts[0]
+        .tasks
+        .iter()
+        .find(|task| {
+            task.kind == fluent::work_model::TaskKind::Review
+                && task.role == "documentation"
+                && task.evidence_review_context.is_none()
+        })
+        .unwrap();
+    let review_path = fx
+        .root
+        .join(&review.artifact_area.as_ref().unwrap().path)
+        .join("review.md");
+    assert!(!review_path.to_string_lossy().contains('\''));
+    let provider = fx.bin.join("claude");
+    let provider_source = fs::read_to_string(&provider).unwrap();
+    let injected = provider_source.replacen(
+        "  git rebase \"$target\"\n",
+        &format!(
+            "  git rebase \"$target\"\n  printf 'Verdict: fail\\n' > '{}'\n",
+            review_path.display()
+        ),
+        1,
+    );
+    assert_ne!(injected, provider_source);
+    fs::write(&provider, injected).unwrap();
+    let error = land(fx).expect_err("the stale ordinary Review must reject the retry");
+    fs::write(&provider, provider_source).unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("ordinary documentation review binding changed before landing"),
+        "{error:#}"
+    );
+    replace_ordinary_review_verdict(fx, "documentation", "pass");
+    let current = fluent::host_evidence::failed_landing_required_checks(
+        &fx.root,
+        &fx.store.read_work_item("work-1").unwrap(),
+        "attempt-1-merge-candidate",
+    )
+    .unwrap();
+    assert_ne!(
+        historical.required_check.as_ref().unwrap().source,
+        current[0].source,
+        "the later failed retry must retain its own verification context"
+    );
+    fx.store.read_work_item("work-1").unwrap().attempts[0]
+        .evidence_recoveries
+        .iter()
+        .find(|recovery| recovery.id == historical.id)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn failed_landing_retry_keeps_prior_run_proofs_historical() {
+    let historical_only = failed_landing_fixture_with_carried_reviews();
+    let historical = retain_later_failed_run(&historical_only);
+    let retained_historical = historical_only
+        .store
+        .read_work_item("work-1")
+        .unwrap()
+        .attempts[0]
+        .evidence_recoveries
+        .iter()
+        .find(|recovery| recovery.id == historical.id)
+        .unwrap()
+        .clone();
+    let target = head(&historical_only.root);
+    assert!(
+        land(&historical_only).is_err(),
+        "historical proof alone must not accept a later retained failure"
+    );
+    assert_eq!(head(&historical_only.root), target);
+    assert_eq!(
+        historical_only
+            .store
+            .read_work_item("work-1")
+            .unwrap()
+            .attempts[0]
+            .evidence_recoveries
+            .iter()
+            .find(|recovery| recovery.id == historical.id)
+            .unwrap(),
+        &retained_historical
+    );
+
+    let current = failed_landing_fixture_with_carried_reviews();
+    let historical = retain_later_failed_run(&current);
+    let before_current = current.store.read_work_item("work-1").unwrap();
+    let historical_check = historical.required_check.as_ref().unwrap();
+    let current_check = fluent::host_evidence::failed_landing_required_checks(
+        &current.root,
+        &before_current,
+        "attempt-1-merge-candidate",
+    )
+    .unwrap()
+    .remove(0);
+    assert_ne!(historical_check.source, current_check.source);
+
+    let accepted = attach_failed_landing_proof_through_cli(&current);
+    assert_ne!(accepted.id, historical.id);
+    run_targeted_review_through_cli(&current, &accepted.id);
+    let merged = land(&current).expect("only the current retained proof supplies acceptance");
+    assert_eq!(head(&current.root), merged);
+    let landed = current.store.read_work_item("work-1").unwrap();
+    assert_eq!(landed.attempts[0].evidence_recoveries.len(), 2);
+    assert_eq!(
+        landed.attempts[0]
+            .evidence_recoveries
+            .iter()
+            .find(|recovery| recovery.id == historical.id)
+            .unwrap(),
+        &historical
+    );
+}
+
+#[test]
+fn failed_landing_retry_rejects_stale_provenance_after_noop_rebase() {
+    let fx = failed_landing_fixture_with_carried_reviews();
+    retain_later_failed_run(&fx);
+    fx.store
+        .mutate_work_item("work-1", |item| {
+            let mut rebases = item.attempts[0]
+                .tasks
+                .iter_mut()
+                .filter(|task| {
+                    task.kind == fluent::work_model::TaskKind::Rebase
+                        && task.status == TaskStatus::Complete
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rebases.len(), 2);
+            rebases[1].output.as_mut().unwrap().base_commit = Some("unproven-tip".into());
+            Ok(())
+        })
+        .unwrap();
+    let before = fx.store.read_work_item("work-1").unwrap();
+    let target = head(&fx.root);
+    let error = land(&fx).expect_err("a broken no-op rebase chain must refuse landing");
+    assert!(
+        error
+            .to_string()
+            .contains("does not continue the proven rebase history"),
+        "{error:#}"
+    );
+    assert_eq!(head(&fx.root), target);
+    assert_eq!(fx.store.read_work_item("work-1").unwrap(), before);
+}
+
 #[test]
 fn failed_landing_host_proof_rejects_stale_authority() {
     let fx = failed_landing_fixture();
@@ -1659,6 +1837,15 @@ fn failed_landing_host_proof_rejects_stale_authority() {
         .filter(|task| task.kind == fluent::work_model::TaskKind::Review)
     {
         review.review_context.as_mut().unwrap().candidate_commit = candidate.clone();
+    }
+    for rebase in item.attempts[0]
+        .tasks
+        .iter_mut()
+        .filter(|task| task.kind == fluent::work_model::TaskKind::Rebase)
+    {
+        let output = rebase.output.as_mut().unwrap();
+        output.base_commit = Some(candidate.clone());
+        output.commit = candidate.clone();
     }
     item.merge_candidates[0].candidate_commit = candidate.clone();
     let results_path = item.merge_candidates[0]

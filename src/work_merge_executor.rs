@@ -2133,20 +2133,14 @@ fn execute_merge_with_coder(
             .iter()
             .find(|attempt| attempt.id == candidate.attempt_id)
             .context("Merge Candidate Attempt is missing")?;
-        for check in attempt
-            .evidence_recoveries
+        let accepted = crate::failed_landing_contract::accepted_recoveries_for_current_context(
+            config.project_root,
+            item,
+            candidate,
+        )?;
+        for check in accepted
             .iter()
-            .filter(|recovery| recovery.state == crate::work_model::EvidenceRecoveryState::Complete)
             .filter_map(|recovery| recovery.required_check.as_ref())
-            .filter(|check| {
-                matches!(
-                    &check.source,
-                    crate::work_model::RequiredCheckSource::FailedLandingTester {
-                        merge_candidate_id,
-                        ..
-                    } if merge_candidate_id == &candidate.id
-                )
-            })
         {
             crate::recovery_contracts::validate_required_check_binding_in_item(
                 config.project_root,
@@ -2161,6 +2155,7 @@ fn execute_merge_with_coder(
             &candidate_commit,
             config.project_root,
             attempt,
+            &accepted,
         )?;
         if !reusable {
             crate::baseline_cache::record_final_tester_seed(
@@ -2324,6 +2319,7 @@ fn compare_merge_tester(
     candidate_commit: &str,
     project_root: &Path,
     attempt: &crate::work_model::Attempt,
+    accepted_recoveries: &[&crate::work_model::EvidenceRecovery],
 ) -> Result<()> {
     let results: crate::tester::TesterResults = serde_json::from_slice(&fs::read(results_path)?)?;
     anyhow::ensure!(
@@ -2353,9 +2349,10 @@ fn compare_merge_tester(
     );
     if introduced != 0 || unexplained != 0 {
         anyhow::ensure!(
-            crate::tester_evidence::reviewed_host_proof_covers_expertise_only_merge(
+            crate::tester_evidence::reviewed_host_proof_covers_expertise_only_merge_from(
                 project_root,
                 attempt,
+                accepted_recoveries,
                 candidate_commit,
                 results_path,
                 Some(baseline_path),
@@ -4296,6 +4293,12 @@ mod tests {
         WorkItem,
     };
 
+    fn all_evidence_recoveries(
+        attempt: &crate::work_model::Attempt,
+    ) -> Vec<&crate::work_model::EvidenceRecovery> {
+        attempt.evidence_recoveries.iter().collect()
+    }
+
     fn landing_review_history(fresh_roles: bool) -> (tempfile::TempDir, PathBuf, WorkItem) {
         landing_review_history_in_repository(fresh_roles, false)
     }
@@ -4729,6 +4732,7 @@ mod tests {
             merged,
             root.path(),
             &item.attempts[0],
+            &all_evidence_recoveries(&item.attempts[0]),
         )
         .unwrap();
 
@@ -4753,6 +4757,7 @@ mod tests {
                 merged,
                 root.path(),
                 &item.attempts[0],
+                &all_evidence_recoveries(&item.attempts[0]),
             )
             .expect_err(&format!("the reviewed proof must not cover {id}"));
             assert!(
@@ -4772,6 +4777,7 @@ mod tests {
                 merged,
                 root.path(),
                 &item.attempts[0],
+                &all_evidence_recoveries(&item.attempts[0]),
             )
             .is_err(),
             "the reviewed host check cannot cover a second new failed command"
@@ -4799,6 +4805,7 @@ mod tests {
             &fixture.candidate.candidate_commit,
             fixture.root.path(),
             attempt,
+            &all_evidence_recoveries(attempt),
         )
         .unwrap_err();
         assert!(error.to_string().contains("newly failing tests"), "{error}");
@@ -4839,6 +4846,7 @@ mod tests {
                     &candidate.candidate_commit,
                     fixture.root.path(),
                     attempt,
+                    &all_evidence_recoveries(attempt),
                 );
                 let history = assess_landed_tester_history(
                     fixture.root.path(),

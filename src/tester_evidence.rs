@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use crate::work_model::{Attempt, RequiredCheckSource, work_artifact_path};
+use crate::work_model::{Attempt, EvidenceRecovery, RequiredCheckSource, work_artifact_path};
 
 /// Reviewed host passes can cover their exact canonical command failures after
 /// Learning adds expertise. Other failed commands must match the target baseline
@@ -17,6 +17,27 @@ use crate::work_model::{Attempt, RequiredCheckSource, work_artifact_path};
 pub(crate) fn reviewed_host_proof_covers_expertise_only_merge(
     project_root: &Path,
     attempt: &Attempt,
+    merged_commit: &str,
+    current_path: &Path,
+    baseline_path: Option<&Path>,
+) -> Result<bool> {
+    let recoveries = attempt.evidence_recoveries.iter().collect::<Vec<_>>();
+    reviewed_host_proof_covers_expertise_only_merge_from(
+        project_root,
+        attempt,
+        &recoveries,
+        merged_commit,
+        current_path,
+        baseline_path,
+    )
+}
+
+/// Compare landing results using only proofs selected for the retained failed
+/// run. Historical recoveries cannot supply current command credit.
+pub(crate) fn reviewed_host_proof_covers_expertise_only_merge_from(
+    project_root: &Path,
+    attempt: &Attempt,
+    recoveries: &[&EvidenceRecovery],
     merged_commit: &str,
     current_path: &Path,
     baseline_path: Option<&Path>,
@@ -42,7 +63,7 @@ pub(crate) fn reviewed_host_proof_covers_expertise_only_merge(
         return Ok(false);
     }
     let mut reviewed_sources = BTreeMap::new();
-    for recovery in attempt.evidence_recoveries.iter().rev() {
+    for recovery in recoveries.iter().rev() {
         let Some(check) = recovery.required_check.as_ref() else {
             continue;
         };
