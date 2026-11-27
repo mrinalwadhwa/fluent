@@ -107,31 +107,6 @@ pub(crate) fn validate_required_check_binding_in_item(
         current_attempt == attempt,
         "failed landing Attempt changed before proof acceptance"
     );
-    let candidate_commit = check.candidate_commit.as_str();
-    for role in crate::review::REVIEWERS {
-        let review = current_attempt
-            .tasks
-            .iter()
-            .rev()
-            .find(|task| {
-                task.kind == TaskKind::Review
-                    && task.role == *role
-                    && task.evidence_review_context.is_none()
-            })
-            .with_context(|| format!("ordinary {role} Review is missing"))?;
-        let artifact = review_artifact_path(review)
-            .with_context(|| format!("ordinary {role} Review artifact is missing"))?;
-        let (_, bytes) = bound_recovery_artifact(project_root, &artifact)?;
-        anyhow::ensure!(
-            review.status == TaskStatus::Complete
-                && review
-                    .review_context
-                    .as_ref()
-                    .is_some_and(|context| context.candidate_commit == candidate_commit)
-                && review::extract_verdict(std::str::from_utf8(&bytes)?) == review::Verdict::Pass,
-            "ordinary {role} Review no longer passes for the failed landing candidate"
-        );
-    }
     anyhow::ensure!(
         current_attempt
             .learning
@@ -144,6 +119,7 @@ pub(crate) fn validate_required_check_binding_in_item(
         .iter()
         .find(|candidate| candidate.id == *merge_candidate_id)
         .context("failed landing Merge Candidate is missing")?;
+    review_coverage::ensure_landing_review_bindings(project_root, &item, candidate)?;
     let retrying_exact_candidate = candidate.merge_state.status
         == work_model::MergeCandidateMergeStatus::LandingPending
         && candidate

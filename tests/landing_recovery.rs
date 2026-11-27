@@ -3,8 +3,10 @@ use fluent::git;
 use fluent::work_merge_executor::{WorkMergeConfig, merge_candidate};
 use fluent::work_model::{
     AttemptCancellation, AttemptLearning, AttemptReviewState, AttemptStatus, EvidenceDocument,
-    EvidenceRecoveryState, EvidenceResult, LandingIntent, LearnerMode, MergeCandidateMergeState,
-    MergeCandidateMergeStatus, PauseKind, TaskOutput, TaskStatus, WorkItem, WorkModelStore,
+    EvidenceRecoveryState, EvidenceResult, LandingIntent, LearnerCommitCanonicalization,
+    LearnerMode, MergeCandidateMergeState, MergeCandidateMergeStatus, NoChangeOutput,
+    NoChangeVerification, NoChangeVerificationResult, PauseKind, TaskOutput, TaskStatus, WorkItem,
+    WorkModelStore,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -263,6 +265,79 @@ fn failed_landing_fixture_with_config(config: &str) -> LandingFixture {
         MergeCandidateMergeStatus::Failed
     );
     fx
+}
+
+fn failed_landing_fixture_with_reviewed_learning_commit() -> (LandingFixture, String) {
+    let mut fx = fixture_mode_with_candidate_tester(
+        LearnerMode::Capture,
+        Some((
+            "commands:\n  - command: false\n    test_harness: shell-harness\n",
+            "#!/bin/sh\nprintf '[{\"id\":\"host-only::qualification\",\"test_harness\":\"shell-harness\",\"status\":\"fail\"}]\\n'\n",
+        )),
+    );
+    let reviewed = fx.candidate.clone();
+    let workspace = fx.root.parent().unwrap().join("work-6-work-1-attempt-1");
+    fs::create_dir_all(workspace.join(".fluent/expertise")).unwrap();
+    fs::write(
+        workspace.join(".fluent/expertise/review-provenance.md"),
+        "# Review provenance\n\nRetain the reviewed source across Learning.\n",
+    )
+    .unwrap();
+    git_run(
+        &workspace,
+        &["add", ".fluent/expertise/review-provenance.md"],
+    );
+    git_run(&workspace, &["commit", "-q", "-m", "Capture expertise"]);
+    let learned = git::run_stdout(&workspace, &["rev-parse", "HEAD"], "learned tip").unwrap();
+
+    fx.store
+        .mutate_work_item("work-1", |item| {
+            let writer = item.attempts[0]
+                .tasks
+                .iter_mut()
+                .find(|task| task.kind == fluent::work_model::TaskKind::Write)
+                .unwrap();
+            let artifact = writer.artifact_area.as_ref().unwrap().path.clone();
+            let output = writer.output.as_mut().unwrap();
+            output.base_commit = Some(reviewed.clone());
+            output.commit = learned.clone();
+            output.no_change = Some(NoChangeOutput {
+                schema_version: 1,
+                declaration_path: format!("{artifact}/no-change.json"),
+                reason: "The reviewed candidate required no corrective product change".into(),
+                verification: vec![NoChangeVerification {
+                    command: "cargo nextest run --test landing_recovery".into(),
+                    result: NoChangeVerificationResult::Pass,
+                }],
+            });
+            output.learner_canonicalization = Some(LearnerCommitCanonicalization {
+                from_commit: reviewed.clone(),
+                to_commit: learned.clone(),
+            });
+            item.merge_candidates[0].candidate_commit = learned.clone();
+            Ok(())
+        })
+        .unwrap();
+    fx.candidate = learned;
+
+    let item = fx.store.read_work_item("work-1").unwrap();
+    for review in item.attempts[0].tasks.iter().filter(|task| {
+        task.kind == fluent::work_model::TaskKind::Review && task.evidence_review_context.is_none()
+    }) {
+        assert_eq!(
+            review.review_context.as_ref().unwrap().candidate_commit,
+            reviewed
+        );
+    }
+
+    let error = land(&fx).expect_err("the sandboxed post-Learning command must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("Exact post-rebase Tester verification failed"),
+        "{error:#}"
+    );
+    (fx, reviewed)
 }
 
 fn write_host_proof(fx: &LandingFixture, command: &str) -> PathBuf {
@@ -997,6 +1072,45 @@ fn failed_landing_host_proof_requires_targeted_review() {
         candidate.merge_state.status,
         MergeCandidateMergeStatus::Failed
     );
+}
+
+#[test]
+fn failed_landing_host_proof_preserves_normal_review_provenance() {
+    let (fx, reviewed) = failed_landing_fixture_with_reviewed_learning_commit();
+    let recovery = attach_failed_landing_proof_through_cli(&fx);
+
+    let attached = fx.store.read_work_item("work-1").unwrap();
+    for review in attached.attempts[0].tasks.iter().filter(|task| {
+        task.kind == fluent::work_model::TaskKind::Review && task.evidence_review_context.is_none()
+    }) {
+        assert_eq!(
+            review.review_context.as_ref().unwrap().candidate_commit,
+            reviewed,
+            "attachment must preserve each ordinary Review's native source"
+        );
+    }
+    assert_eq!(
+        attached.merge_candidates[0].candidate_commit, fx.candidate,
+        "the failed landing remains bound to the post-Learning candidate"
+    );
+
+    settle_targeted_review(&fx, &recovery.id, "pass");
+    let merged = land(&fx).expect("reviewed exact host proof permits an explicit retry");
+    assert_eq!(head(&fx.root), merged);
+    let landed = fx.store.read_work_item("work-1").unwrap();
+    assert_eq!(
+        landed.merge_candidates[0].merge_state.status,
+        MergeCandidateMergeStatus::Merged
+    );
+    for review in landed.attempts[0].tasks.iter().filter(|task| {
+        task.kind == fluent::work_model::TaskKind::Review && task.evidence_review_context.is_none()
+    }) {
+        assert_eq!(
+            review.review_context.as_ref().unwrap().candidate_commit,
+            reviewed,
+            "landing must not rewrite ordinary Review provenance"
+        );
+    }
 }
 
 #[test]
