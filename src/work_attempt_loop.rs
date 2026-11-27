@@ -10878,19 +10878,39 @@ fn settle_passing_targeted_evidence_review(
     recovery: &EvidenceRecovery,
     targeted: &[Task],
 ) -> Result<()> {
-    let mut restore_failed_landing_state = false;
-    if let Some(check) = &recovery.required_check {
-        let item = store.read_work_item(item_id)?;
-        let attempt = item
-            .attempts
-            .iter()
-            .find(|attempt| attempt.id == attempt_id)
-            .context("required check Attempt is missing")?;
-        crate::recovery_contracts::validate_required_check_binding(project_root, attempt, check)?;
-        restore_failed_landing_state =
-            crate::recovery_contracts::is_failed_landing_required_check(attempt, check);
-    }
     store.mutate_work_item(item_id, |fresh| {
+        let rejected = |reason: String| WorkModelError::HostEvidenceRecoveryIneligible {
+            attempt_id: attempt_id.into(),
+            reason,
+        };
+        let restore_failed_landing_state = {
+            let attempt = fresh
+                .attempts
+                .iter()
+                .find(|attempt| attempt.id == attempt_id)
+                .ok_or_else(|| WorkModelError::AttemptNotFound {
+                    id: attempt_id.into(),
+                })?;
+            recovery.required_check.as_ref().is_some_and(|check| {
+                crate::recovery_contracts::is_failed_landing_required_check(attempt, check)
+            })
+        };
+        if let Some(check) = &recovery.required_check {
+            let attempt = fresh
+                .attempts
+                .iter()
+                .find(|attempt| attempt.id == attempt_id)
+                .ok_or_else(|| WorkModelError::AttemptNotFound {
+                    id: attempt_id.into(),
+                })?;
+            crate::recovery_contracts::validate_required_check_binding_in_item(
+                project_root,
+                fresh,
+                attempt,
+                check,
+            )
+            .map_err(|error| rejected(format!("{error:#}")))?;
+        }
         let attempt = fresh
             .attempts
             .iter_mut()
@@ -10899,10 +10919,6 @@ fn settle_passing_targeted_evidence_review(
                 id: attempt_id.into(),
             })?;
         attempt.ensure_not_canceled()?;
-        let rejected = |reason: String| WorkModelError::HostEvidenceRecoveryIneligible {
-            attempt_id: attempt_id.into(),
-            reason,
-        };
         if recovery.carried_finding.is_some()
             && !crate::recovery_contracts::carried_finding_review_passes(
                 project_root,

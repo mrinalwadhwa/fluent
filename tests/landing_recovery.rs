@@ -109,6 +109,21 @@ if printf '%s' "$prompt" | grep -q 'Rebase the candidate branch'; then
   target=$(printf '%s' "$prompt" | grep -o 'onto `[^`]*`' | sed 's/onto `//;s/`//')
   git rebase "$target"
 fi
+case "$PWD" in
+  */.fluent/work/artifacts/*/attempt-*-review-*)
+    printf 'Verdict: pass\n\nExact host proof accepted.\n' > review.md
+    candidate=$(printf '%s\n' "$prompt" | sed -n 's/^- Workspace: //p' | head -1)
+    commit=$(printf '%s\n' "$prompt" | sed -n 's/^[[:space:]]*"candidate-commit": "\([^"]*\)",$/\1/p' | head -1)
+    role=$(printf '%s\n' "$prompt" | sed -n 's/^[[:space:]]*"role": "\([^"]*\)",$/\1/p' | head -1)
+    inspected=$(git -C "$candidate" ls-tree -r --name-only "$commit" | head -1)
+    jq -n --arg commit "$commit" --arg role "$role" --arg path "$inspected" \
+      '{"schema-version":1,"candidate-commit":$commit,role:$role,inspections:[{path:$path,summary:"Inspected the retained candidate source."}]}' \
+      > review-inspection.json
+    jq -cn --arg absolute "$candidate/$inspected" \
+      '{type:"assistant",message:{content:[{type:"tool_use",id:"review-read",name:"Read",input:{file_path:$absolute}}]}}'
+    jq -cn '{type:"user",message:{content:[{type:"tool_result",tool_use_id:"review-read",content:"source"}]}}'
+    ;;
+esac
 "##,
     )
     .unwrap();
@@ -154,6 +169,13 @@ fi
         no_change: None,
         learner_canonicalization: None,
     });
+    let write_artifact = root.join(&write.artifact_area.as_ref().unwrap().path);
+    fs::create_dir_all(&write_artifact).unwrap();
+    fs::write(
+        write_artifact.join("transcript.jsonl"),
+        "{\"type\":\"result\",\"subtype\":\"success\"}\n",
+    )
+    .unwrap();
     let reviews = item
         .add_review_tasks("attempt-1", fluent::review::REVIEWERS)
         .unwrap();
@@ -1094,7 +1116,7 @@ fn failed_landing_host_proof_preserves_normal_review_provenance() {
         "the failed landing remains bound to the post-Learning candidate"
     );
 
-    settle_targeted_review(&fx, &recovery.id, "pass");
+    run_targeted_review_through_cli(&fx, &recovery.id);
     let merged = land(&fx).expect("reviewed exact host proof permits an explicit retry");
     assert_eq!(head(&fx.root), merged);
     let landed = fx.store.read_work_item("work-1").unwrap();
@@ -1111,6 +1133,67 @@ fn failed_landing_host_proof_preserves_normal_review_provenance() {
             "landing must not rewrite ordinary Review provenance"
         );
     }
+
+    let (unrelated, _) = failed_landing_fixture_with_reviewed_learning_commit();
+    unrelated
+        .store
+        .mutate_work_item("work-1", |item| {
+            let target =
+                git::run_stdout(&unrelated.root, &["rev-parse", "main"], "main tip").unwrap();
+            for review in item.attempts[0].tasks.iter_mut().filter(|task| {
+                task.kind == fluent::work_model::TaskKind::Review
+                    && task.evidence_review_context.is_none()
+            }) {
+                review.review_context.as_mut().unwrap().candidate_commit = target.clone();
+            }
+            Ok(())
+        })
+        .unwrap();
+    let check = failed_landing_check_id(&unrelated);
+    let evidence = write_host_proof(&unrelated, "false");
+    let recovery = fluent::host_evidence::attach_failed_landing_required_check(
+        &unrelated.root,
+        &unrelated.store,
+        "work-1",
+        "attempt-1",
+        "attempt-1-merge-candidate",
+        &unrelated.candidate,
+        &check,
+        &evidence,
+    )
+    .unwrap();
+    let before = unrelated.store.read_work_item("work-1").unwrap();
+    let target = head(&unrelated.root);
+    let review_id = recovery.targets[0].review_task_id.as_ref().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fluent"))
+        .current_dir(&unrelated.root)
+        .args([
+            "task",
+            "run",
+            "work-1",
+            "attempt-1",
+            review_id,
+            "--no-sandbox",
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                unrelated.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("FLUENT_TEST_HERMETIC_PROVIDERS", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("review") || error.contains("coverage"),
+        "{error}"
+    );
+    assert_eq!(unrelated.store.read_work_item("work-1").unwrap(), before);
+    assert_eq!(head(&unrelated.root), target);
 }
 
 #[test]
@@ -1481,6 +1564,56 @@ fn settle_targeted_review(fx: &LandingFixture, recovery_id: &str, verdict: &str)
         "attempt-1",
     )
     .unwrap();
+}
+
+fn run_targeted_review_through_cli(fx: &LandingFixture, recovery_id: &str) {
+    let item = fx.store.read_work_item("work-1").unwrap();
+    let recovery = item.attempts[0]
+        .evidence_recoveries
+        .iter()
+        .find(|recovery| recovery.id == recovery_id)
+        .unwrap();
+    let review_id = recovery.targets[0].review_task_id.as_ref().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fluent"))
+        .current_dir(&fx.root)
+        .args(["attempt", "run", "work-1", "attempt-1", "--no-sandbox"])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fx.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("FLUENT_TEST_HERMETIC_PROVIDERS", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "public targeted Review failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let item = fx.store.read_work_item("work-1").unwrap();
+    let attempt = &item.attempts[0];
+    assert_eq!(
+        attempt
+            .tasks
+            .iter()
+            .find(|task| task.id == *review_id)
+            .unwrap()
+            .status,
+        TaskStatus::Complete
+    );
+    assert_eq!(
+        attempt
+            .evidence_recoveries
+            .iter()
+            .find(|recovery| recovery.id == recovery_id)
+            .unwrap()
+            .state,
+        EvidenceRecoveryState::Complete
+    );
 }
 
 #[test]
