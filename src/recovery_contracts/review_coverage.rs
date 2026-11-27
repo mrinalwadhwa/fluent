@@ -78,8 +78,9 @@ fn authenticated_rebase_origin<'a>(
             task.id
         );
         if let Some(prior_tip) = prior_tip {
+            let repeats_unpublished_transition = origin == Some(base) && output.commit == prior_tip;
             anyhow::ensure!(
-                base == prior_tip,
+                base == prior_tip || repeats_unpublished_transition,
                 "completed Rebase Task {} does not continue the proven rebase history",
                 task.id
             );
@@ -93,13 +94,23 @@ fn authenticated_rebase_origin<'a>(
         return Ok(None);
     };
     commits.push(&candidate.candidate_commit);
-    let repository = crate::verification_assessment::committed_object_repository(
+    crate::verification_assessment::committed_object_repository(
         project_root,
         &candidate.source_workspace.path,
         &commits,
     )
     .context("authenticate completed Rebase history")?;
     if tip != candidate.candidate_commit {
+        let source_workspace = resolve_managed_sibling_workspace_path(
+            project_root,
+            &candidate.source_workspace.path,
+            "landing source workspace",
+        )?;
+        let source_head = crate::git::run_stdout(
+            &source_workspace,
+            &["rev-parse", "HEAD"],
+            "read landing candidate HEAD",
+        )?;
         let writer_matches = attempt
             .tasks
             .iter()
@@ -112,18 +123,13 @@ fn authenticated_rebase_origin<'a>(
                     && output.workspace_path == candidate.source_workspace.path
                     && output.source_branch == candidate.source_branch
             });
-        let descendant = crate::git::run_raw(
-            &repository,
-            &[
-                "merge-base",
-                "--is-ancestor",
-                tip,
-                &candidate.candidate_commit,
-            ],
-        )?;
         anyhow::ensure!(
-            writer_matches && descendant.status.success(),
-            "completed Rebase history does not reach the landing candidate"
+            writer_matches && origin == Some(candidate.candidate_commit.as_str()),
+            "completed Rebase history does not start at the landing candidate"
+        );
+        anyhow::ensure!(
+            source_head == tip,
+            "candidate HEAD changed after the completed Rebase history"
         );
     }
     Ok(origin)

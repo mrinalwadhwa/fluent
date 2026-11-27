@@ -16,6 +16,24 @@ pub(crate) fn accepted_recoveries_for_current_context<'a>(
     {
         return Ok(Vec::new());
     }
+    // Some retryable landing failures occur before a canonical Tester run is
+    // retained (for example, a settled rebase whose provenance publication
+    // failed). They have no failed-run evidence context to select from.
+    if [
+        "merge-tester",
+        "merge-tester-manifest",
+        "merge-target-baseline",
+    ]
+    .iter()
+    .any(|producer| {
+        !candidate
+            .merge_state
+            .check_artifacts
+            .iter()
+            .any(|artifact| artifact.producer_id == *producer)
+    }) {
+        return Ok(Vec::new());
+    }
     let checks = required_checks(project_root, item, &candidate.id)?;
     let attempt = item
         .attempts

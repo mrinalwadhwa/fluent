@@ -2149,13 +2149,24 @@ fn execute_merge_with_coder(
                 check,
             )?;
         }
+        let mut effective_recoveries = attempt
+            .evidence_recoveries
+            .iter()
+            .filter(|recovery| {
+                !matches!(
+                    recovery.required_check.as_ref().map(|check| &check.source),
+                    Some(crate::work_model::RequiredCheckSource::FailedLandingTester { .. })
+                )
+            })
+            .collect::<Vec<_>>();
+        effective_recoveries.extend(accepted.iter().copied());
         compare_merge_tester(
             &results_path,
             &baseline_dir.join("tester-results.json"),
             &candidate_commit,
             config.project_root,
             attempt,
-            &accepted,
+            &effective_recoveries,
         )?;
         if !reusable {
             crate::baseline_cache::record_final_tester_seed(
