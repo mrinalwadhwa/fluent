@@ -841,8 +841,8 @@ fn resume_checked(
     // Read-only recovery validation may inspect revision audits, completion
     // matrices, worktrees, and downstream evidence. Do it before taking the
     // project-wide queue lock. An already-matching active resume is the one
-    // idempotent receipt-loss path that intentionally skips this full replay;
-    // its model and cancellation identity are checked again below. Re-read
+    // idempotent receipt-loss path that skips this full replay for ordinary
+    // resumes. A Learner retry must revalidate before any priority change. Re-read
     // the ledger under the queue lock and restart admission if it changed
     // while the lock-free validation ran.
     let mut preflight_ledger =
@@ -852,7 +852,7 @@ fn resume_checked(
             active.intent == DispatchIntent::ResumeAttempt
                 && active.bound_attempt_id.as_deref() == Some(attempt_id)
         });
-        if already_queued {
+        if already_queued && !learner_retry {
             if let Some(attempt) = item
                 .attempts
                 .iter()
@@ -2240,7 +2240,26 @@ mod tests {
         )
         .unwrap();
         fs::write(tmp.join("README.md"), "base\n").unwrap();
-        crate::git::run(tmp, &["add", "README.md"], "stage base").unwrap();
+        fs::write(
+            tmp.join(".fluent/tester.yaml"),
+            "commands:\n  - command: true\n    test_harness: shell-harness\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let extractor = tmp.join(".fluent/extract-tester-results");
+        fs::write(&extractor, "#!/bin/sh\necho '[]'\n").unwrap();
+        fs::set_permissions(&extractor, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::git::run(
+            tmp,
+            &[
+                "add",
+                "README.md",
+                ".fluent/tester.yaml",
+                ".fluent/extract-tester-results",
+            ],
+            "stage base",
+        )
+        .unwrap();
         crate::git::run(tmp, &["commit", "-q", "-m", "Create base"], "commit base").unwrap();
 
         let workspace_path = crate::work_model::initial_candidate_workspace_path(id, attempt_id);
@@ -2266,6 +2285,41 @@ mod tests {
         let candidate =
             crate::git::run_stdout(&workspace, &["rev-parse", "HEAD"], "candidate").unwrap();
 
+        let run_area = format!(
+            "{}/runs/run-1",
+            crate::learner::handoff_dir_rel(id, attempt_id)
+        );
+        let execution_path = crate::execution::record_path_for_artifact(tmp, &run_area);
+        fs::create_dir_all(execution_path.parent().unwrap()).unwrap();
+        crate::execution::prepare_launch(
+            &execution_path,
+            Some(crate::execution::AttemptExecutionOwner {
+                project_root: tmp.to_path_buf(),
+                work_item_id: id.into(),
+                attempt_id: attempt_id.into(),
+            }),
+        )
+        .unwrap()
+        .settle_unused()
+        .unwrap();
+
+        let native_area = crate::work_model::work_artifact_path(
+            id,
+            attempt_id,
+            &format!("{attempt_id}-learn-run-1"),
+        );
+        crate::execution::prepare_launch(
+            &tmp.join(&native_area).join("transcript.jsonl"),
+            Some(crate::execution::AttemptExecutionOwner {
+                project_root: tmp.to_path_buf(),
+                work_item_id: id.into(),
+                attempt_id: attempt_id.into(),
+            }),
+        )
+        .unwrap()
+        .settle_unused()
+        .unwrap();
+
         write_planned_attempt(tmp, id, attempt_id);
         add(tmp, id, Some(3)).unwrap();
         claim(tmp, id, attempt_id).unwrap().unwrap();
@@ -2285,6 +2339,72 @@ mod tests {
                 });
                 attempt.status = AttemptStatus::Complete;
                 attempt.review_state = Some(AttemptReviewState::Passed);
+                attempt.terminal_mode = crate::work_model::TerminalMode::Native;
+                let mut learner = writer.clone();
+                learner.id = format!("{attempt_id}-learn-run-1");
+                learner.kind = TaskKind::Learn;
+                learner.role = "learner".into();
+                learner.status = TaskStatus::Failed;
+                learner.workspace_access.reads.clear();
+                learner.workspace_access.writes.clear();
+                learner.output = None;
+                learner.artifact_area = Some(crate::work_model::TaskArtifactArea {
+                    path: crate::work_model::work_artifact_path(id, attempt_id, &learner.id),
+                });
+                let now = crate::work_model::now_iso8601();
+                learner.created_at = Some(now.clone());
+                learner.started_at = Some(now.clone());
+                learner.completed_at = Some(now);
+                let mut checked = learner.clone();
+                checked.status = TaskStatus::Complete;
+                checked.workspace_access.reads = vec![crate::work_model::WorkspaceRef {
+                    id: "candidate".into(),
+                    path: workspace_path.clone(),
+                }];
+                checked.review_context = Some(crate::work_model::ReviewContext {
+                    candidate_workspace_id: "candidate".into(),
+                    candidate_workspace_path: workspace_path.clone(),
+                    source_branch: "work/learner-retry".into(),
+                    candidate_commit: candidate.clone(),
+                    base_commit: None,
+                });
+                for role in crate::review::REVIEWERS {
+                    let mut review = checked.clone();
+                    review.id = format!("{attempt_id}-review-1-{role}");
+                    review.kind = TaskKind::Review;
+                    review.role = (*role).into();
+                    let area = crate::work_model::work_artifact_path(id, attempt_id, &review.id);
+                    let dir = tmp.join(&area);
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join("review.md"), "Verdict: pass\n").unwrap();
+                    review.artifact_area = Some(crate::work_model::TaskArtifactArea { path: area });
+                    attempt.tasks.push(review);
+                }
+                checked.id = format!("{attempt_id}-tester");
+                checked.kind = TaskKind::Tester;
+                checked.role = "tester".into();
+                let area = crate::work_model::work_artifact_path(id, attempt_id, &checked.id);
+                let dir = tmp.join(&area);
+                fs::create_dir_all(&dir).unwrap();
+                crate::tester::run(
+                    &workspace,
+                    &dir,
+                    true,
+                    &crate::content::ContentResolver::new(Some(&workspace)),
+                )
+                .unwrap();
+                crate::tester::bind_candidate_commit(&dir, &candidate).unwrap();
+                checked.artifact_area = Some(crate::work_model::TaskArtifactArea { path: area });
+                attempt.tasks.push(checked);
+                attempt.tasks.push(learner);
+                attempt.artifacts.push(ArtifactRef {
+                    producer_id: "local-execution".into(),
+                    path: execution_path
+                        .strip_prefix(tmp)
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                });
                 attempt.learning = Some(AttemptLearning::failed(1, "retry learner"));
                 item.create_or_get_merge_candidate(attempt_id)?;
                 Ok(())
@@ -2992,6 +3112,10 @@ mod tests {
         setup_project(&project);
         write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
 
+        let store = WorkModelStore::new(&project);
+        let before = store.read_work_item("wi-1").unwrap();
+        let record = project.join(&before.attempts[0].artifacts[0].path);
+        let execution_before = fs::read(&record).unwrap();
         assert_eq!(
             resume(&project, "wi-1", "attempt-1", Some(8)).unwrap(),
             ResumeDispatchOutcome::Created
@@ -3008,11 +3132,76 @@ mod tests {
             .unwrap()
             .expect("the unchanged Learner retry frontier remains claimable");
         assert_eq!(token.bound_attempt_id, "attempt-1");
-        let item = WorkModelStore::new(&project)
-            .read_work_item("wi-1")
-            .unwrap();
-        assert_eq!(item.attempts[0].tasks.len(), 1);
-        assert!(item.attempts[0].learning.as_ref().unwrap().is_failed());
+        assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+        assert_eq!(fs::read(record).unwrap(), execution_before);
+    }
+
+    #[test]
+    fn learner_retry_foreground_rechecks_and_runs_only_the_learner() {
+        use crate::work_attempt_loop::{WorkAttemptRunConfig, WorkAttemptRunOutcome, run_attempt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap().join("main");
+        setup_project(&project);
+        let workspace = write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        let store = WorkModelStore::new(&project);
+        let resolver = crate::content::ContentResolver::new(Some(&project));
+        let before = store.read_work_item("wi-1").unwrap();
+        let calls = AtomicUsize::new(0);
+        let learner = |_: &crate::work_attempt_loop::LearnerCoderRequest<'_>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let run = || {
+            run_attempt(WorkAttemptRunConfig {
+                project_root: &project,
+                store: &store,
+                work_item_id: "wi-1",
+                attempt_id: "attempt-1",
+                resolver: &resolver,
+                extra_args: &[],
+                no_sandbox: false,
+                tester_no_sandbox: false,
+                resume_cancellation_requested_at: None,
+                coder_mapping_inputs: None,
+                learner_run_coder: Some(&learner),
+            })
+        };
+        let unreviewed = workspace.join("unreviewed.txt");
+        fs::write(&unreviewed, "dirty\n").unwrap();
+        let error = run().unwrap_err();
+        assert!(
+            error.to_string().contains("candidate workspace is dirty"),
+            "{error:#}"
+        );
+        assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        fs::remove_file(unreviewed).unwrap();
+        let result = run().unwrap();
+        assert!(matches!(
+            result.outcomes.as_slice(),
+            [WorkAttemptRunOutcome::MergeCandidateReady { .. }]
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let after = store.read_work_item("wi-1").unwrap();
+        assert_eq!(after.attempts[0].learning.as_ref().unwrap().runs, 2);
+        let retained = &before.attempts[0].tasks;
+        assert_eq!(&after.attempts[0].tasks[..retained.len()], retained);
+        assert_eq!(after.attempts[0].tasks.len(), retained.len() + 1);
+        assert_eq!(
+            after.attempts[0].tasks.last().unwrap().kind,
+            TaskKind::Learn
+        );
+        assert_eq!(
+            after.attempts[0].tasks.last().unwrap().status,
+            TaskStatus::Complete
+        );
+        assert_eq!(
+            after.merge_candidates[0].candidate_commit,
+            before.merge_candidates[0].candidate_commit
+        );
     }
 
     #[test]
@@ -3030,7 +3219,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_rejects_a_learner_candidate_dirtied_after_resume() {
+    fn learner_retry_claim_rejects_candidate_dirtied_after_resume() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("main");
         setup_project(&project);
@@ -3038,6 +3227,10 @@ mod tests {
         resume(&project, "wi-1", "attempt-1", None).unwrap();
         fs::write(workspace.join("unreviewed.txt"), "dirty\n").unwrap();
 
+        let before = fs::read(queue_file(&project, "wi-1")).unwrap();
+        let error = resume(&project, "wi-1", "attempt-1", Some(10)).unwrap_err();
+        assert!(error.to_string().contains("candidate workspace is dirty"));
+        assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), before);
         let error = claim(&project, "wi-1", "attempt-1").unwrap_err();
         assert!(error.to_string().contains("candidate workspace is dirty"));
         let ledger = read_ledger(&project, "wi-1").unwrap().unwrap();
@@ -3046,7 +3239,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_rejects_a_non_relaunchable_learner_without_queue_mutation() {
+    fn learner_retry_rejects_non_relaunchable_failure_without_queue_mutation() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("main");
         setup_project(&project);
@@ -3069,7 +3262,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_rejects_a_live_learner_without_queue_mutation() {
+    fn learner_retry_rejects_live_owner_without_queue_mutation() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("main");
         setup_project(&project);
@@ -3088,23 +3281,97 @@ mod tests {
     }
 
     #[test]
-    fn resume_rejects_an_incomplete_task_in_a_learner_retry() {
+    fn learner_retry_claim_rejects_unsettled_execution_after_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("main");
+        setup_project(&project);
+        write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        resume(&project, "wi-1", "attempt-1", None).unwrap();
+        let before = fs::read(queue_file(&project, "wi-1")).unwrap();
+        let record = project
+            .join(crate::work_model::work_artifact_path(
+                "wi-1",
+                "attempt-1",
+                "attempt-1-learn-run-1",
+            ))
+            .join("execution.json");
+        let original = fs::read(&record).unwrap();
+        let resource = project.join(
+            ".fluent/work/terminal-sessions/wi-1/attempt-1/attempt-1-learn-run-1/resource.json",
+        );
+        fs::create_dir_all(resource.parent().unwrap()).unwrap();
+        fs::write(&resource, "{}").unwrap();
+        let error = claim(&project, "wi-1", "attempt-1").unwrap_err();
+        assert!(format!("{error:#}").contains("terminal resource owner"));
+        assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), before);
+        fs::remove_file(resource).unwrap();
+
+        fs::remove_file(&record).unwrap();
+        let error = claim(&project, "wi-1", "attempt-1").unwrap_err();
+        assert!(format!("{error:#}").contains("read settled native execution"));
+        assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), before);
+
+        let mut execution: crate::execution::ExecutionRecord =
+            serde_json::from_slice(&original).unwrap();
+        execution.state = crate::execution::ExecutionState::Running;
+        execution.settled_at = None;
+        fs::write(&record, serde_json::to_vec(&execution).unwrap()).unwrap();
+
+        let error = claim(&project, "wi-1", "attempt-1").unwrap_err();
+        assert!(format!("{error:#}").contains("execution is unsettled"));
+        assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), before);
+    }
+
+    #[test]
+    fn learner_retry_rejects_unrelated_incomplete_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("main");
         setup_project(&project);
         write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
         let store = WorkModelStore::new(&project);
-        let task_path = store
-            .work_task_path("wi-1", "attempt-1", "attempt-1-write-1")
-            .unwrap();
-        let mut task: serde_json::Value =
-            serde_json::from_slice(&fs::read(&task_path).unwrap()).unwrap();
-        task["status"] = serde_json::json!("planned");
-        fs::write(&task_path, serde_json::to_vec_pretty(&task).unwrap()).unwrap();
-        let before = fs::read(queue_file(&project, "wi-1")).unwrap();
+        let item = store.read_work_item("wi-1").unwrap();
+        let queue_before = fs::read(queue_file(&project, "wi-1")).unwrap();
+        for (kind, status) in [
+            (TaskKind::Write, TaskStatus::Failed),
+            (TaskKind::Review, TaskStatus::Failed),
+            (TaskKind::Tester, TaskStatus::Failed),
+            (TaskKind::Verification, TaskStatus::Failed),
+            (TaskKind::Learn, TaskStatus::Planned),
+            (TaskKind::Learn, TaskStatus::Executing),
+            (TaskKind::Learn, TaskStatus::Failed),
+        ] {
+            let task = item.attempts[0]
+                .tasks
+                .iter()
+                .find(|task| {
+                    task.kind == kind
+                        || (kind == TaskKind::Verification && task.kind == TaskKind::Tester)
+                })
+                .unwrap();
+            let path = store.work_task_path("wi-1", "attempt-1", &task.id).unwrap();
+            let original = fs::read(&path).unwrap();
+            let mut altered: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            altered["status"] = serde_json::to_value(&status).unwrap();
+            altered["kind"] = serde_json::to_value(&kind).unwrap();
+            altered.as_object_mut().unwrap().remove("output");
+            if kind == TaskKind::Learn && status == TaskStatus::Failed {
+                altered["artifact_area"]["path"] = serde_json::json!("unrelated-run");
+            }
+            let bytes = serde_json::to_vec_pretty(&altered).unwrap();
+            fs::write(&path, &bytes).unwrap();
 
-        resume(&project, "wi-1", "attempt-1", None).unwrap_err();
-        assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), before);
+            assert!(
+                resume(&project, "wi-1", "attempt-1", None).is_err(),
+                "{kind:?} {status:?}"
+            );
+            assert_eq!(
+                fs::read(queue_file(&project, "wi-1")).unwrap(),
+                queue_before
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::write(path, original).unwrap();
+            assert_eq!(store.read_work_item("wi-1").unwrap(), item);
+        }
     }
 
     #[test]

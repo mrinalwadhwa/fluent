@@ -1764,6 +1764,25 @@ pub(crate) fn settle_for_execution(path: &Path, record: &ExecutionRecord) -> Res
     Ok(true)
 }
 
+/// Require the terminal owner to finish pane cleanup before recovery.
+pub(crate) fn ensure_resource_retired(
+    owner: &crate::execution::AttemptExecutionOwner,
+    task_id: &str,
+) -> Result<()> {
+    let receipt = owner
+        .project_root
+        .join(".fluent/work/terminal-sessions")
+        .join(&owner.work_item_id)
+        .join(&owner.attempt_id)
+        .join(task_id)
+        .join("resource.json");
+    match std::fs::symlink_metadata(&receipt) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => bail!("Task {task_id:?} still has a terminal resource owner"),
+    }
+}
+
 /// Release only the resource receipt owned by the settled execution generation.
 pub(crate) fn retire_for_execution(path: &Path, record: &ExecutionRecord) -> Result<()> {
     let Some(owner) = &record.attempt_owner else {

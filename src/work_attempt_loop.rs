@@ -1729,17 +1729,6 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
                         config.attempt_id
                     );
                 }
-                if item.attempts[attempt_index]
-                    .learning
-                    .as_ref()
-                    .is_some_and(|learning| learning.is_failed())
-                {
-                    crate::lifecycle_recovery::inspect_learner_terminal_history(
-                        Some(config.project_root),
-                        &item.attempts[attempt_index],
-                        &item.id,
-                    )?;
-                }
                 let candidate = item
                     .merge_candidates
                     .iter()
@@ -1750,6 +1739,25 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
                             candidate_id
                         )
                     })?;
+                if let Some(learning) = &item.attempts[attempt_index].learning
+                    && learning.is_failed()
+                {
+                    if candidate.merge_state.status == MergeCandidateMergeStatus::Pending
+                        && learning.is_relaunchable()
+                    {
+                        crate::lifecycle_recovery::inspect_learner_retry_recovery(
+                            config.project_root,
+                            &item,
+                            config.attempt_id,
+                        )?;
+                    } else {
+                        crate::lifecycle_recovery::inspect_learner_terminal_history(
+                            Some(config.project_root),
+                            &item.attempts[attempt_index],
+                            &item.id,
+                        )?;
+                    }
+                }
                 let merged_commit =
                     if candidate.merge_state.status == MergeCandidateMergeStatus::Merged {
                         Some(candidate.merge_state.merged_commit.clone().ok_or_else(|| {
@@ -1798,6 +1806,8 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
                             provider_readiness: None,
                             no_sandbox: config.no_sandbox,
                         },
+                        #[cfg(test)]
+                        config.learner_run_coder.is_some(),
                     )?;
                     // A no-expertise Learner persists every terminal transition
                     // through its own fresh, field-level mutations and refreshes
@@ -4282,6 +4292,7 @@ fn run_learner_step(
     candidate_id: &str,
     mode: work_task_executor::LearnerExecutionMode,
     config: &LearnerConfig<'_>,
+    #[cfg(test)] replaces_provider_launch: bool,
 ) -> Result<()> {
     let work_item_id = item.id.clone();
     let attempt_id = item.attempts[attempt_index].id.clone();
@@ -4316,7 +4327,11 @@ fn run_learner_step(
         project_root,
     )
     .map_err(anyhow::Error::new)?;
-    if item.attempts[attempt_index].terminal_mode == crate::work_model::TerminalMode::Native {
+    let native =
+        item.attempts[attempt_index].terminal_mode == crate::work_model::TerminalMode::Native;
+    #[cfg(test)]
+    let native = native && !replaces_provider_launch;
+    if native {
         let pair = item.attempts[attempt_index]
             .coder_mapping
             .for_task_kind(TaskKind::Write);
@@ -4416,10 +4431,17 @@ fn run_prepared_learner_step(
 ) -> Result<()> {
     let work_item_id = item.id.clone();
     let attempt_id = item.attempts[attempt_index].id.clone();
-    let learner_coder = item.attempts[attempt_index]
-        .coder_mapping
-        .for_task_kind(TaskKind::Write)
-        .coder;
+    let attempt = &item.attempts[attempt_index];
+    let learner_coder = attempt.coder_mapping.for_task_kind(TaskKind::Write).coder;
+    let retrying_failed_native_learner = !mode.is_post_land()
+        && attempt
+            .learning
+            .as_ref()
+            .is_some_and(AttemptLearning::is_failed)
+        && attempt
+            .tasks
+            .iter()
+            .any(|task| task.kind == TaskKind::Learn && task.status == TaskStatus::Failed);
     let result = (|| {
         // A fresh, lock-held reservation with landing validation. It re-reads the durable
         // state under the model lock and decides whether THIS runner launches, so a
@@ -4429,12 +4451,20 @@ fn run_prepared_learner_step(
         // reserves the in-progress state leaves a retryable record rather than an orphan
         // handoff with no durable learning state.
         mutate_attempt_work_item(store, &work_item_id, |item| {
-            let attempt = item
-                .attempts
-                .iter_mut()
-                .find(|attempt| attempt.id == attempt_id)
-                .unwrap();
-            attempt.ensure_not_canceled()?;
+            let index = attempt_index_by_id(item, &attempt_id)?;
+            item.attempts[index].ensure_not_canceled()?;
+            if retrying_failed_native_learner {
+                crate::lifecycle_recovery::inspect_learner_retry_launch(
+                    project_root,
+                    item,
+                    &attempt_id,
+                )
+                .map_err(|error| WorkModelError::AttemptResumeIneligible {
+                    attempt_id: attempt_id.clone(),
+                    reason: format!("{error:#}"),
+                })?;
+            }
+            let attempt = &mut item.attempts[index];
             for directory in std::iter::once(&prepared_run.run_dir)
                 .chain(prepared_run.repairs.iter().map(|repair| &repair.run_dir))
             {
@@ -11602,6 +11632,8 @@ fn interpret_reviews(
             &candidate_id,
             mode,
             learner_config,
+            #[cfg(test)]
+            false,
         )?;
         // Advancement gate: a Learner ran in this path, so its result gates
         // readiness. A non-succeeded Learner blocks MergeCandidateReady with the same
@@ -22365,6 +22397,7 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
                             codex_worker: None,
                             no_sandbox: false,
                         },
+                        false,
                     )
                     .unwrap();
                 })
@@ -22411,6 +22444,7 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
                     codex_worker: None,
                     no_sandbox: false,
                 },
+                false,
             )
             .unwrap();
             assert_eq!(

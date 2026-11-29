@@ -589,10 +589,6 @@ pub(crate) fn is_learner_retry_recovery(item: &WorkItem, attempt_id: &str) -> bo
             .learning
             .as_ref()
             .is_some_and(|learning| learning.is_failed())
-        && item.merge_candidates.iter().any(|candidate| {
-            candidate.attempt_id == attempt_id
-                && candidate.merge_state.status == MergeCandidateMergeStatus::Pending
-        })
 }
 
 /// Verify that a completed passing Attempt still exposes exactly one safe,
@@ -600,6 +596,23 @@ pub(crate) fn is_learner_retry_recovery(item: &WorkItem, attempt_id: &str) -> bo
 /// function; the Attempt loop repeats its own candidate and Learning gates
 /// immediately before launch.
 pub(crate) fn inspect_learner_retry_recovery(
+    project_root: &Path,
+    item: &WorkItem,
+    attempt_id: &str,
+) -> Result<()> {
+    if crate::lease::is_leased(&crate::lease::learner_lock_path(
+        project_root,
+        &item.id,
+        attempt_id,
+    )) {
+        anyhow::bail!("Attempt {attempt_id:?} already has a live Learner run");
+    }
+    inspect_learner_retry_launch(project_root, item, attempt_id)
+}
+
+/// Recheck the same admission conditions when the caller already owns the
+/// Learner lease and is about to reserve the next run.
+pub(crate) fn inspect_learner_retry_launch(
     project_root: &Path,
     item: &WorkItem,
     attempt_id: &str,
@@ -615,7 +628,6 @@ pub(crate) fn inspect_learner_retry_recovery(
     {
         anyhow::bail!("Attempt {attempt_id:?} is not a completed, review-passed Learner retry");
     }
-    inspect_learner_terminal_history(Some(project_root), attempt, &item.id)?;
     let learning = attempt
         .learning
         .as_ref()
@@ -626,14 +638,6 @@ pub(crate) fn inspect_learner_retry_recovery(
     if !learning.is_relaunchable() {
         anyhow::bail!("Attempt {attempt_id:?} Learner failure is not relaunchable");
     }
-    if crate::lease::is_leased(&crate::lease::learner_lock_path(
-        project_root,
-        &item.id,
-        attempt_id,
-    )) {
-        anyhow::bail!("Attempt {attempt_id:?} already has a live Learner run");
-    }
-
     let mut candidates = item.merge_candidates.iter().filter(|candidate| {
         candidate.attempt_id == attempt_id
             && candidate.merge_state.status == MergeCandidateMergeStatus::Pending
@@ -674,7 +678,153 @@ pub(crate) fn inspect_learner_retry_recovery(
         anyhow::bail!("Learner retry candidate workspace is dirty");
     }
 
+    let has_failed_learn_task = attempt
+        .tasks
+        .iter()
+        .any(|task| task.kind == TaskKind::Learn && task.status == TaskStatus::Failed);
+    if has_failed_learn_task {
+        inspect_failed_learn_tasks(project_root, attempt, learning.runs)?;
+        crate::recovery_contracts::review_coverage::ensure_landing_review_bindings(
+            project_root,
+            item,
+            candidate,
+        )?;
+        anyhow::ensure!(
+            crate::recovery_contracts::assess_canonical_checks(project_root, attempt)?
+                .is_satisfied(),
+            "Learner retry candidate has unresolved canonical Tester checks"
+        );
+    } else {
+        inspect_learner_terminal_history(Some(project_root), attempt, &item.id)?;
+    }
+
     Ok(())
+}
+
+/// Bind native invocations to their reserved Learner run directories. The run
+/// directory number identifies an invocation, while Learning.runs counts the
+/// logical transactions that can each reserve several schema-repair invocations.
+fn inspect_failed_learn_tasks(project_root: &Path, attempt: &Attempt, runs: u32) -> Result<()> {
+    attempt.validate(&attempt.work_item_id)?;
+    let writer_index = attempt
+        .latest_materialized_write_index()
+        .context("Learner retry has no materialized Writer")?;
+    let candidate_commit = &attempt.tasks[writer_index]
+        .output
+        .as_ref()
+        .context("Learner retry Writer has no candidate output")?
+        .commit;
+    let tester_index = attempt
+        .tasks
+        .iter()
+        .enumerate()
+        .skip(writer_index + 1)
+        .rfind(|(_, task)| {
+            task.kind == TaskKind::Tester
+                && task.status == TaskStatus::Complete
+                && !task.is_failed_command_recheck()
+                && task
+                    .review_context
+                    .as_ref()
+                    .is_some_and(|context| context.candidate_commit == *candidate_commit)
+        })
+        .map(|(index, _)| index)
+        .context("Learner retry has no completed canonical Tester after the Writer")?;
+    let latest_learner = attempt
+        .tasks
+        .iter()
+        .rfind(|task| task.kind == TaskKind::Learn);
+    anyhow::ensure!(
+        attempt.terminal_mode == crate::work_model::TerminalMode::Native
+            && runs > 0
+            && latest_learner.is_some_and(|task| task.status == TaskStatus::Failed),
+        "Learner retry Tasks do not match the latest failed Learning run"
+    );
+    let run_prefix = format!(
+        "{}/runs/",
+        crate::learner::handoff_dir_rel(&attempt.work_item_id, &attempt.id)
+    );
+    let owner = crate::execution::AttemptExecutionOwner {
+        project_root: project_root.to_path_buf(),
+        work_item_id: attempt.work_item_id.clone(),
+        attempt_id: attempt.id.clone(),
+    };
+    let mut reserved_runs = std::collections::BTreeSet::new();
+    for reference in &attempt.artifacts {
+        if reference.producer_id != "local-execution" {
+            continue;
+        }
+        let Some(relative) = reference.path.strip_prefix(&run_prefix) else {
+            continue;
+        };
+        let name = relative.strip_suffix("/execution.json");
+        anyhow::ensure!(
+            name.is_some_and(|name| {
+                name.strip_prefix("run-")
+                    .and_then(|suffix| suffix.parse::<u64>().ok())
+                    .is_some_and(|number| number > 0 && name == format!("run-{number}"))
+                    && reserved_runs.insert(name)
+            }),
+            "Learner retry has an invalid or duplicate run execution reference"
+        );
+        let path =
+            crate::managed_artifact::validate_managed_file_path(project_root, &reference.path)?;
+        crate::execution::verify_settled(&path, &owner)?;
+    }
+    anyhow::ensure!(
+        reserved_runs.len() >= runs as usize,
+        "Learner retry is missing persisted run execution history"
+    );
+
+    let mut last_invocation = 0;
+    for (index, task) in attempt.tasks.iter().enumerate() {
+        if task.kind != TaskKind::Learn || task.status == TaskStatus::Superseded {
+            anyhow::ensure!(
+                matches!(task.status, TaskStatus::Complete | TaskStatus::Superseded),
+                "Attempt {:?} still has an active or incomplete Task {:?}",
+                attempt.id,
+                task.id
+            );
+            continue;
+        }
+        let area = work_artifact_path(&attempt.work_item_id, &attempt.id, &task.id);
+        let invocation = task.id.strip_prefix(&format!("{}-learn-", attempt.id));
+        let number = invocation
+            .filter(|name| reserved_runs.contains(name))
+            .and_then(|name| name.strip_prefix("run-"))
+            .and_then(|suffix| suffix.parse::<u64>().ok());
+        anyhow::ensure!(
+            index > tester_index
+                && number.is_some_and(|number| number > last_invocation)
+                && matches!(task.status, TaskStatus::Complete | TaskStatus::Failed)
+                && task.role == "learner"
+                && task.workspace_access.reads.is_empty()
+                && task.workspace_access.writes.is_empty()
+                && task
+                    .artifact_area
+                    .as_ref()
+                    .is_some_and(|record| record.path == area)
+                && task.started_at.is_some()
+                && task.completed_at.is_some(),
+            "Learner retry Task {:?} does not match a settled Learning invocation",
+            task.id
+        );
+        last_invocation = number.expect("checked invocation number");
+        let lock = crate::lease::task_lock_path(project_root, &attempt.work_item_id, &task.id);
+        anyhow::ensure!(
+            !crate::lease::is_leased(&lock),
+            "Learn Task {:?} has a live owner",
+            task.id
+        );
+        crate::terminal_sessions::ensure_resource_retired(&owner, &task.id)?;
+        let relative = format!("{area}/execution.json");
+        let path = crate::managed_artifact::validate_managed_file_path(project_root, &relative)
+            .with_context(|| {
+                format!("read settled native execution for Learn Task {:?}", task.id)
+            })?;
+        crate::execution::verify_settled(&path, &owner)?;
+    }
+    validate_superseded_learner_history(Some(project_root), attempt, &attempt.work_item_id)
 }
 
 /// A completed Attempt may retain superseded Tasks from supported recovery.
@@ -695,6 +845,14 @@ pub(crate) fn inspect_learner_terminal_history(
             attempt.id
         );
     }
+    validate_superseded_learner_history(project_root, attempt, work_item_id)
+}
+
+fn validate_superseded_learner_history(
+    project_root: Option<&Path>,
+    attempt: &Attempt,
+    work_item_id: &str,
+) -> Result<()> {
     if attempt
         .tasks
         .iter()
