@@ -4,8 +4,8 @@ use crate::check_applicability::resolve_check_applicability;
 use crate::managed_artifact::read_bound_tester_results;
 pub(crate) use crate::managed_artifact::{bound_recovery_artifact, validate_managed_file_path};
 use crate::work_model::{
-    ArtifactRef, EvidenceDocument, EvidenceRecovery, EvidenceRecoveryState, EvidenceResult, Task,
-    TaskKind, TaskStatus,
+    ArtifactRef, BoundRecheckArtifact, EvidenceDocument, EvidenceRecovery, EvidenceRecoveryState,
+    EvidenceResult, Task, TaskKind, TaskStatus,
 };
 use crate::{review, work_model};
 use anyhow::{Context, Result, bail};
@@ -949,20 +949,7 @@ fn assess_canonical_checks_at(
                 .any(|prior| prior.status == "fail" && prior.id == test.id)
         });
         if !covered && !preexisting && !native_recheck_credits.contains_key(&test_index) {
-            let native = references::normalized_result(test)
-                .map(|test| test.id)
-                .unwrap_or_else(|_| test.id.clone());
-            defects.push(CanonicalDefect {
-                id: format!(
-                    "tester-failure:{}:{}",
-                    manifest.config_digest,
-                    crate::verification_policy::digest(native.as_bytes())
-                ),
-                diagnostic: format!(
-                    "canonical Tester has an unresolved structured failure: {}",
-                    test.id
-                ),
-            });
+            defects.push(canonical_test_defect(&manifest.config_digest, test));
         }
     }
     defects.sort_by(|a, b| a.id.cmp(&b.id));
@@ -988,6 +975,175 @@ fn assess_canonical_checks_at(
         review_bindings,
         blockers,
     })
+}
+
+fn canonical_test_defect(config_digest: &str, test: &crate::tester::TestResult) -> CanonicalDefect {
+    let identity = references::normalized_result(test)
+        .map(|test| test.id)
+        .unwrap_or_else(|_| test.id.clone());
+    CanonicalDefect {
+        id: format!(
+            "tester-failure:{config_digest}:{}",
+            crate::verification_policy::digest(identity.as_bytes())
+        ),
+        diagnostic: format!(
+            "canonical Tester has an unresolved structured failure: {}",
+            test.id
+        ),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AcceptedVerificationFinding {
+    pub finding_id: String,
+    pub check_id: String,
+    pub proof: Vec<BoundRecheckArtifact>,
+}
+
+/// Resolve an exact historical native failure with proof already accepted by
+/// the canonical assessment. Keep the original failure and command binding.
+pub(crate) fn accepted_writer_retirement_findings(
+    project_root: &Path,
+    attempt: &work_model::Attempt,
+    findings: &[&work_model::WriterCompletionFinding],
+) -> Result<Option<Vec<AcceptedVerificationFinding>>> {
+    let now = crate::check_applicability::evaluation_time();
+    let canonical = assess_canonical_checks_at(project_root, attempt, now)?;
+    let results_path = canonical
+        .results_path
+        .strip_prefix(project_root)?
+        .to_str()
+        .context("canonical Tester results path is not UTF-8")?;
+    let (results_ref, bytes) = bound_recovery_artifact(project_root, results_path)?;
+    let results: crate::tester::TesterResults = serde_json::from_slice(&bytes)?;
+    let commands = results
+        .commands
+        .iter()
+        .map(|command| (command.command.as_str(), command.test_harness.as_str()))
+        .collect::<Vec<_>>();
+
+    let mut resolved = Vec::new();
+    for finding in findings {
+        let matches = results
+            .tests
+            .iter()
+            .filter(|test| {
+                let defect = canonical_test_defect(&canonical.config_digest, test);
+                test.status == "fail"
+                    && finding.id.strip_prefix("finding:verification:") == Some(defect.id.as_str())
+                    && finding.requirement == defect.diagnostic
+            })
+            .collect::<Vec<_>>();
+        let [test] = matches.as_slice() else {
+            bail!("verification Writer assignment does not name one exact canonical failure");
+        };
+        anyhow::ensure!(
+            finding.source == results_path,
+            "verification Writer assignment names a different canonical run"
+        );
+        let indexes = (0..commands.len())
+            .filter(|index| failed_test_covered_by_accepted_command(&commands, &[*index], test))
+            .collect::<Vec<_>>();
+        let [index] = indexes.as_slice() else {
+            return Ok(None);
+        };
+        let check = canonical
+            .checks
+            .get(*index)
+            .context("missing canonical command")?;
+        let work_model::RequiredCheckSource::CanonicalTester {
+            results: expected_results,
+            manifest,
+            logs,
+            reconstruction,
+            ..
+        } = &check.source
+        else {
+            bail!("retirement requires a canonical command occurrence");
+        };
+        anyhow::ensure!(
+            results_ref == *expected_results,
+            "canonical results changed during assessment"
+        );
+
+        let mut proof = vec![results_ref.clone(), manifest.clone()];
+        proof.extend(logs.iter().cloned());
+        proof.extend(reconstruction.iter().cloned());
+        let latest = attempt.evidence_recoveries.iter().rev().find(|recovery| {
+            recovery
+                .required_check
+                .as_ref()
+                .is_some_and(|saved| saved.id == check.id)
+        });
+        if let Some(recovery) = latest {
+            if recovery.state != EvidenceRecoveryState::Complete {
+                return Ok(None);
+            }
+            validate_required_check_acceptance_at(project_root, attempt, check, now)?;
+            let target = &recovery.targets[0];
+            let review = attempt
+                .tasks
+                .iter()
+                .find(|task| Some(task.id.as_str()) == target.review_task_id.as_deref())
+                .and_then(review_artifact_path)
+                .context("missing accepted Tests Review")?;
+            let review = bound_recovery_artifact(project_root, &review)?.0;
+            anyhow::ensure!(
+                target.review_digest.as_ref() == Some(&review.digest),
+                "accepted Tests Review bytes changed"
+            );
+            proof.push(review);
+            proof.push(bound_recovery_artifact(project_root, &target.prior_review_artifact)?.0);
+            proof.push(BoundRecheckArtifact {
+                path: recovery.attachment.snapshot_path.clone(),
+                digest: recovery.attachment.digest.clone(),
+            });
+        } else if let Some(replacement) = canonical.review_bindings.get(index) {
+            // Legacy evidence may lack a retained Review digest. Retirement
+            // requires the native owner to have recorded the accepted bytes.
+            if !attempt.evidence_recoveries.iter().any(|recovery| {
+                recovery.state == EvidenceRecoveryState::Complete
+                    && recovery.candidate_commit == check.candidate_commit
+                    && recovery.targets.iter().any(|target| {
+                        target.role == "tests"
+                            && target.review_task_id.as_deref().is_some_and(|id| {
+                                attempt
+                                    .tasks
+                                    .iter()
+                                    .find(|task| task.id == id)
+                                    .and_then(review_artifact_path)
+                                    .is_some_and(|path| {
+                                        replacement.iter().any(|binding| {
+                                            binding.path == path
+                                                && target.review_digest.as_ref()
+                                                    == Some(&binding.digest)
+                                        })
+                                    })
+                            })
+                    })
+            }) {
+                return Ok(None);
+            }
+            proof.extend(replacement.iter().cloned());
+        } else {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            !canonical.has_integrity_blockers && canonical.accepted.contains(index),
+            "canonical assessment did not accept the exact verification proof"
+        );
+        proof.sort_by(|left, right| (&left.path, &left.digest).cmp(&(&right.path, &right.digest)));
+        proof.dedup();
+        let accepted = AcceptedVerificationFinding {
+            finding_id: finding.id.clone(),
+            check_id: check.id.clone(),
+            proof,
+        };
+        if !resolved.contains(&accepted) {
+            resolved.push(accepted);
+        }
+    }
+    Ok(Some(resolved))
 }
 
 pub(crate) fn failed_test_covered_by_accepted_command(

@@ -1,0 +1,588 @@
+//! Retire canceled native verification Writers during explicit Attempt resume.
+
+use super::*;
+use crate::{
+    execution::{self, AttemptExecutionOwner, ExecutionRecord, ExecutionState},
+    verification_assessment::{self, AcceptedVerificationFinding, bound_recovery_artifact},
+    work_model::{
+        ArtifactRef, AttemptCancellation, AttemptStatus, BoundRecheckArtifact,
+        DurableTransitionMetadata, DurableTransitionOrigin, DurableWorkTransition,
+        ManagedWorkItemFile, RecoveryOperationRequest, Task, TaskKind, TaskStatus, now_iso8601,
+        work_artifact_path,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub(crate) const PRODUCER: &str = "verification-writer-retirement";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct RetiredWriter {
+    before: Task,
+    after: Task,
+    execution: BoundRecheckArtifact,
+    cancellation_transition: u64,
+    settlement_transition: u64,
+    predecessor_resume_transition: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct RetirementAudit {
+    schema_version: u32,
+    work_item_id: String,
+    attempt_id: String,
+    source_writer_id: String,
+    candidate_commit: String,
+    stop: AttemptCancellation,
+    stop_transition: u64,
+    resumed_at: String,
+    writers: Vec<RetiredWriter>,
+    obligations: Vec<AcceptedVerificationFinding>,
+}
+
+impl RetirementAudit {
+    fn artifact(&self) -> ArtifactRef {
+        ArtifactRef {
+            producer_id: PRODUCER.into(),
+            path: work_artifact_path(
+                &self.work_item_id,
+                &self.attempt_id,
+                &format!(
+                    "verification-writer-retirements/{}/retirement.json",
+                    self.writers[0].before.id
+                ),
+            ),
+        }
+    }
+
+    fn request(&self, digest: &str) -> RecoveryOperationRequest {
+        RecoveryOperationRequest::new(
+            PRODUCER,
+            &self.work_item_id,
+            &self.attempt_id,
+            Some(self.candidate_commit.clone()),
+            Some(self.source_writer_id.clone()),
+            None,
+            None,
+            Some(self.stop.requested_at.clone()),
+            Some(digest.into()),
+        )
+    }
+}
+
+fn attempt_in<'a>(item: &'a WorkItem, id: &str) -> Result<&'a Attempt> {
+    item.attempts
+        .iter()
+        .find(|attempt| attempt.id == id)
+        .with_context(|| format!("Attempt {id:?} not found"))
+}
+
+fn timestamp(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>> {
+    Ok(chrono::DateTime::parse_from_rfc3339(value)?)
+}
+
+fn transitions_for<'a>(
+    item: &'a WorkItem,
+    kind: &'a str,
+    id: &'a str,
+) -> impl DoubleEndedIterator<Item = &'a DurableWorkTransition> {
+    item.transitions
+        .iter()
+        .filter(move |transition| transition.object_kind == kind && transition.object_id == id)
+}
+
+fn execution_binding(
+    project: &Path,
+    item: &WorkItem,
+    attempt: &Attempt,
+    task: &Task,
+    settlement: &DurableWorkTransition,
+) -> Result<BoundRecheckArtifact> {
+    let area = task
+        .artifact_area
+        .as_ref()
+        .context("verification Writer has no artifacts")?;
+    ensure!(
+        area.path == work_artifact_path(&item.id, &attempt.id, &task.id),
+        "verification Writer does not own its artifact area"
+    );
+    let path = format!("{}/execution.json", area.path);
+    let (binding, bytes) = bound_recovery_artifact(project, &path)?;
+    let record: ExecutionRecord = serde_json::from_slice(&bytes)?;
+    let owner = AttemptExecutionOwner {
+        project_root: project.to_path_buf(),
+        work_item_id: item.id.clone(),
+        attempt_id: attempt.id.clone(),
+    };
+    let started = timestamp(&record.started_at)?;
+    let settled = timestamp(
+        record
+            .settled_at
+            .as_deref()
+            .context("missing execution settlement")?,
+    )?;
+    ensure!(
+        matches!(
+            record.state,
+            ExecutionState::Settled | ExecutionState::Canceled
+        ) && (record.attempt_owner.as_ref() == Some(&owner)
+            || (record.schema_version == 1 && record.attempt_owner.is_none()))
+            && timestamp(task.started_at.as_deref().context("missing Writer start")?)? <= started
+            && started <= settled
+            && settled <= timestamp(&settlement.occurred_at)?
+            && !execution::execution_is_live(&project.join(&path))?
+            && bound_recovery_artifact(project, &path)?.0 == binding,
+        "verification Writer execution is unsettled, changed, live, or owned by another Attempt"
+    );
+    Ok(binding)
+}
+
+fn canceled_writer(
+    project: &Path,
+    item: &WorkItem,
+    attempt: &Attempt,
+    task: &Task,
+    current_stop: &DurableWorkTransition,
+    resumed_at: &str,
+) -> Result<RetiredWriter> {
+    let mut history = transitions_for(item, "task", &task.id).rev();
+    let latest = history
+        .next()
+        .context("verification Writer has no transition history")?;
+    let (settlement, resume) = if task.status == TaskStatus::Planned {
+        ensure!(
+            latest.origin == DurableTransitionOrigin::AttemptExecutor
+                && latest.old_state.as_deref() == Some("needsuser")
+                && latest.new_state == "planned",
+            "verification Writer has no canceled predecessor resume"
+        );
+        (
+            history
+                .next()
+                .context("missing predecessor Writer settlement")?,
+            Some(latest),
+        )
+    } else {
+        (latest, None)
+    };
+    ensure!(
+        settlement.origin == DurableTransitionOrigin::AttemptExecutor
+            && settlement.old_state.as_deref() == Some("executing")
+            && settlement.new_state == "needsuser",
+        "verification Writer did not settle from canceled execution"
+    );
+    let cancellation = transitions_for(item, "attempt", &attempt.id)
+        .rev()
+        .find(|transition| {
+            transition.sequence < settlement.sequence && transition.new_state == "needs-user"
+        })
+        .context("verification Writer settlement has no preceding Attempt stop")?;
+    ensure!(
+        cancellation.origin == DurableTransitionOrigin::AttemptExecutor
+            && cancellation.sequence <= current_stop.sequence
+            && (cancellation.sequence == current_stop.sequence
+                || resume.is_some_and(|resume| resume.sequence < current_stop.sequence))
+            && timestamp(&cancellation.occurred_at)? <= timestamp(&settlement.occurred_at)?
+            && timestamp(&settlement.occurred_at)? <= timestamp(resumed_at)?,
+        "verification Writer settlement does not belong to the current or a resumed predecessor stop"
+    );
+    let mut after = task.clone();
+    after.status = TaskStatus::Superseded;
+    after.completed_at.get_or_insert_with(|| resumed_at.into());
+    Ok(RetiredWriter {
+        before: task.clone(),
+        after,
+        cancellation_transition: cancellation.sequence,
+        settlement_transition: settlement.sequence,
+        predecessor_resume_transition: resume.map(|transition| transition.sequence),
+        execution: execution_binding(project, item, attempt, task, settlement)?,
+    })
+}
+
+fn inspect(
+    project: &Path,
+    item: &WorkItem,
+    id: &str,
+    authorized_stop: Option<&str>,
+    resumed_at: &str,
+) -> Result<Option<RetirementAudit>> {
+    let attempt = attempt_in(item, id)?;
+    let Some((source_index, source)) = attempt
+        .tasks
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, task)| task.kind == TaskKind::Write && task.status == TaskStatus::Complete)
+    else {
+        return Ok(None);
+    };
+    let tasks = attempt.tasks[source_index + 1..]
+        .iter()
+        .filter(|task| {
+            task.kind == TaskKind::Write
+                && task.role == "author"
+                && task.output.is_none()
+                && task.started_at.is_some()
+                && matches!(task.status, TaskStatus::NeedsUser | TaskStatus::Planned)
+                && task
+                    .writer_correction_assignment
+                    .as_ref()
+                    .is_some_and(|assignment| {
+                        !assignment.findings.is_empty()
+                            && assignment.findings.iter().all(|finding| {
+                                finding.role == "verification"
+                                    && finding
+                                        .id
+                                        .starts_with("finding:verification:tester-failure:")
+                            })
+                    })
+        })
+        .collect::<Vec<_>>();
+    if tasks.is_empty() {
+        return Ok(None);
+    }
+    let Some(stop) = &attempt.cancellation else {
+        return Ok(None);
+    };
+    if !matches!(
+        attempt.status,
+        AttemptStatus::NeedsUser | AttemptStatus::Planned
+    ) {
+        return Ok(None);
+    }
+    let findings = tasks
+        .iter()
+        .flat_map(|task| &task.writer_correction_assignment.as_ref().unwrap().findings)
+        .collect::<Vec<_>>();
+    let Some(obligations) =
+        verification_assessment::accepted_writer_retirement_findings(project, attempt, &findings)?
+    else {
+        return Ok(None);
+    };
+
+    ensure!(
+        item.latest_attempt_id().as_deref() == Some(id)
+            && !item
+                .merge_candidates
+                .iter()
+                .any(|candidate| candidate.attempt_id == id)
+            && !attempt
+                .tasks
+                .iter()
+                .any(|task| task.status == TaskStatus::Executing),
+        "verification retirement Attempt has changed or has another execution owner"
+    );
+    let settled = timestamp(
+        stop.settled_at
+            .as_deref()
+            .context("current stop is unsettled")?,
+    )?;
+    let requested = timestamp(&stop.requested_at)?;
+    let resumed = timestamp(resumed_at)?;
+    ensure!(
+        requested <= settled && settled <= resumed,
+        "invalid cancellation times"
+    );
+    if let Some(previous_resume) = &stop.resumed_at {
+        ensure!(
+            previous_resume == resumed_at && attempt.status == AttemptStatus::Planned,
+            "verification retirement requires an already-resumed Planned predecessor"
+        );
+    } else {
+        ensure!(
+            authorized_stop == Some(stop.requested_at.as_str())
+                && attempt.status == AttemptStatus::NeedsUser
+                && attempt.pause_kind == Some(PauseKind::Interrupted),
+            "verification retirement is not authorized to resume the current cancellation"
+        );
+    }
+    let current_stop = transitions_for(item, "attempt", id)
+        .rev()
+        .find(|transition| {
+            transition.new_state == "needs-user"
+                && timestamp(&transition.occurred_at)
+                    .is_ok_and(|at| requested <= at && at <= settled)
+        })
+        .context("current verification cancellation transition is missing")?;
+    ensure!(
+        current_stop.origin == DurableTransitionOrigin::AttemptExecutor,
+        "verification cancellation has the wrong origin"
+    );
+    if stop.resumed_at.is_some() {
+        ensure!(
+            transitions_for(item, "attempt", id)
+                .next_back()
+                .is_some_and(|transition| {
+                    transition.sequence > current_stop.sequence
+                        && transition.origin == DurableTransitionOrigin::AttemptExecutor
+                        && transition.old_state.as_deref() == Some("needs-user")
+                        && transition.new_state == "planned"
+                        && timestamp(&transition.occurred_at).is_ok_and(|at| resumed <= at)
+                }),
+            "verification retirement predecessor has no matching Attempt resume"
+        );
+    }
+    ensure!(
+        attempt.tasks.iter().all(
+            |task| !crate::lease::is_leased(&crate::lease::task_lock_path(
+                project, &item.id, &task.id
+            ))
+        ) && !crate::lease::is_leased(&crate::lease::learner_lock_path(project, &item.id, id)),
+        "verification retirement has a live Task owner"
+    );
+    let output = source
+        .output
+        .as_ref()
+        .context("source Writer has no candidate")?;
+    ensure!(
+        crate::recovery_contracts::candidate_workspace_is_clean_at_managed(
+            project,
+            output,
+            &output.commit
+        ),
+        "verification retirement requires an unchanged clean candidate"
+    );
+    let mut writers = Vec::new();
+    for task in tasks {
+        let assignment = task.writer_correction_assignment.as_ref().unwrap();
+        crate::recovery_contracts::validate_writer_correction_assignment(
+            project, item, task, assignment,
+        )?;
+        ensure!(
+            assignment.source_candidate_commit == output.commit
+                && assignment
+                    .findings
+                    .iter()
+                    .all(|finding| assignment.evidence.iter().any(|input| {
+                        input.artifact.path == finding.source
+                            && obligations.iter().any(|obligation| {
+                                obligation.finding_id == finding.id
+                                    && obligation.proof.iter().any(|proof| {
+                                        proof.path == input.artifact.path
+                                            && proof.digest == input.digest
+                                    })
+                            })
+                    })),
+            "verification Writer assignment lost its exact candidate or failure binding"
+        );
+        writers.push(canceled_writer(
+            project,
+            item,
+            attempt,
+            task,
+            current_stop,
+            resumed_at,
+        )?);
+    }
+    Ok(Some(RetirementAudit {
+        schema_version: 1,
+        work_item_id: item.id.clone(),
+        attempt_id: id.into(),
+        source_writer_id: source.id.clone(),
+        candidate_commit: output.commit.clone(),
+        stop: stop.clone(),
+        stop_transition: current_stop.sequence,
+        resumed_at: resumed_at.into(),
+        writers,
+        obligations,
+    }))
+}
+
+pub(crate) fn resume(
+    project: &Path,
+    store: &WorkModelStore,
+    work: &str,
+    id: &str,
+    authorized_stop: Option<&str>,
+) -> Result<bool> {
+    let item = store.read_work_item(work)?;
+    let attempt = attempt_in(&item, id)?;
+    let resumed_at = attempt
+        .cancellation
+        .as_ref()
+        .and_then(|stop| stop.resumed_at.clone())
+        .unwrap_or_else(now_iso8601);
+    let Some(audit) = inspect(project, &item, id, authorized_stop, &resumed_at)? else {
+        return Ok(false);
+    };
+    let artifact = audit.artifact();
+    let file = ManagedWorkItemFile::new(&artifact.path, serde_json::to_vec_pretty(&audit)?);
+    let request = audit.request(&file.digest);
+    let metadata = DurableTransitionMetadata {
+        origin: DurableTransitionOrigin::AttemptExecutor,
+        reason: Some("retire resolved canceled verification Writers".into()),
+        evidence_ref: Some(artifact.path.clone()),
+    };
+    store.mutate_work_item_with_transition_and_files(work, &metadata, &[file], |fresh| {
+        let invalid = |reason| WorkModelError::AttemptResumeIneligible {
+            attempt_id: id.into(),
+            reason,
+        };
+        let current = inspect(project, fresh, id, authorized_stop, &resumed_at)
+            .map_err(|error| invalid(format!("{error:#}")))?;
+        if current.as_ref() != Some(&audit) {
+            return Err(invalid(
+                "verification retirement authority changed before publication".into(),
+            ));
+        }
+        let attempt = fresh
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == id)
+            .unwrap();
+        apply(&audit, attempt);
+        attempt.record_recovery_operation(&request, None)?;
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+/// Recompute the original decision before replaying a pending publication.
+pub(crate) fn validate_publication(
+    project: &Path,
+    base: &WorkItem,
+    target: &WorkItem,
+    files: &[ManagedWorkItemFile],
+) -> Result<bool> {
+    let mut publication = false;
+    for attempt in &target.attempts {
+        for operation in attempt.recovery_operations.iter().filter(|operation| {
+            operation.operation_kind == PRODUCER
+                && !base.attempts.iter().any(|prior| {
+                    prior.id == attempt.id
+                        && prior.recovery_operation(&operation.operation_id).is_some()
+                })
+        }) {
+            ensure!(
+                !publication,
+                "multiple verification retirements in one publication"
+            );
+            publication = true;
+            let digest = operation
+                .input_digest
+                .as_deref()
+                .context("retirement has no audit digest")?;
+            let file = files
+                .iter()
+                .find(|file| file.digest == digest)
+                .context("retirement journal lost its audit bytes")?;
+            let audit: RetirementAudit = serde_json::from_slice(&file.bytes)?;
+            let expected = inspect(
+                project,
+                base,
+                &attempt.id,
+                operation.authorization.as_deref(),
+                &audit.resumed_at,
+            )?
+            .context("retirement journal has no eligible predecessor")?;
+            let reference = expected.artifact();
+            ensure!(
+                audit == expected
+                    && file.path == reference.path
+                    && attempt.artifacts.contains(&reference)
+                    && operation.matches_request(&audit.request(digest))
+                    && attempt.cancellation.as_ref().is_some_and(|stop| {
+                        stop.requested_at == audit.stop.requested_at
+                            && stop.settled_at == audit.stop.settled_at
+                            && stop.resumed_at.as_ref() == Some(&audit.resumed_at)
+                    })
+                    && attempt.status == AttemptStatus::Planned,
+                "retirement journal no longer matches authorized inputs"
+            );
+            let mut expected = attempt_in(base, &attempt.id)?.clone();
+            apply(&audit, &mut expected);
+            ensure!(
+                attempt.tasks == expected.tasks
+                    && attempt.artifacts == expected.artifacts
+                    && attempt.recovery_operations.len() == expected.recovery_operations.len() + 1
+                    && expected
+                        .recovery_operations
+                        .iter()
+                        .all(|record| { attempt.recovery_operations.contains(record) }),
+                "retirement journal changed unrelated Task or recovery history"
+            );
+        }
+    }
+    Ok(publication)
+}
+
+fn apply(audit: &RetirementAudit, attempt: &mut Attempt) {
+    attempt.cancellation.as_mut().unwrap().resumed_at = Some(audit.resumed_at.clone());
+    for task in &mut attempt.tasks {
+        if let Some(writer) = audit
+            .writers
+            .iter()
+            .find(|writer| writer.before.id == task.id)
+        {
+            *task = writer.after.clone();
+        }
+    }
+    if audit.stop.resumed_at.is_none() {
+        super::reopen_canceled_tasks(attempt);
+    }
+    attempt.artifacts.push(audit.artifact());
+}
+
+pub(crate) fn has_authority(attempt: &Attempt) -> bool {
+    attempt
+        .artifacts
+        .iter()
+        .any(|reference| reference.producer_id == PRODUCER)
+        || attempt
+            .recovery_operations
+            .iter()
+            .any(|operation| operation.operation_kind == PRODUCER)
+}
+
+/// Recheck the immutable audit and resulting Tasks before using retirement as
+/// terminal history. Historical proof can age after the candidate qualifies.
+pub(crate) fn terminal_tasks(project: &Path, attempt: &Attempt) -> Result<BTreeSet<String>> {
+    let mut tasks = BTreeSet::new();
+    let mut operations = BTreeSet::new();
+    for reference in attempt
+        .artifacts
+        .iter()
+        .filter(|reference| reference.producer_id == PRODUCER)
+    {
+        let (binding, bytes) = bound_recovery_artifact(project, &reference.path)?;
+        let audit: RetirementAudit = serde_json::from_slice(&bytes)?;
+        ensure!(
+            audit.schema_version == 1
+                && !audit.writers.is_empty()
+                && audit.work_item_id == attempt.work_item_id
+                && audit.attempt_id == attempt.id
+                && audit.artifact() == *reference,
+            "verification retirement audit names a different Work Item, Attempt, or cohort"
+        );
+        let request = audit.request(&binding.digest);
+        let operation = attempt
+            .recovery_operation(&request.operation_id())
+            .context("verification retirement audit has no matching recorded operation")?;
+        ensure!(
+            operation.matches_request(&request) && operations.insert(&operation.operation_id),
+            "verification retirement operation changed or was recorded twice"
+        );
+        for writer in &audit.writers {
+            ensure!(
+                writer.after.status == TaskStatus::Superseded
+                    && writer.after.output.is_none()
+                    && attempt.tasks.contains(&writer.after)
+                    && tasks.insert(writer.after.id.clone()),
+                "verification retirement Task changed or was retired twice"
+            );
+        }
+    }
+    ensure!(
+        operations.len()
+            == attempt
+                .recovery_operations
+                .iter()
+                .filter(|operation| operation.operation_kind == PRODUCER)
+                .count(),
+        "verification retirement operation lost its audit"
+    );
+    Ok(tasks)
+}

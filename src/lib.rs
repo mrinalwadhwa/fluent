@@ -110,3 +110,11 @@ pub mod work_approval;
 
 #[doc(hidden)]
 pub mod tester_supervisor;
+
+#[cfg(feature = "test-support")]
+pub fn prepare_writer_correction_assignments_for_test(
+    project_root: &std::path::Path,
+    item: &mut work_model::WorkItem,
+) -> anyhow::Result<()> {
+    recovery_contracts::prepare_writer_correction_assignments(project_root, item)
+}

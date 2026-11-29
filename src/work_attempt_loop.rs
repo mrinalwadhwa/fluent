@@ -1324,13 +1324,21 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
         config.work_item_id,
         config.attempt_id,
     )?;
-    resume_canceled_attempt(
+    if !crate::lifecycle_recovery::verification_retirement::resume(
         config.project_root,
         config.store,
         config.work_item_id,
         config.attempt_id,
         config.resume_cancellation_requested_at,
-    )?;
+    )? {
+        resume_canceled_attempt(
+            config.project_root,
+            config.store,
+            config.work_item_id,
+            config.attempt_id,
+            config.resume_cancellation_requested_at,
+        )?;
+    }
     let _ = crate::lifecycle_recovery::recover_legacy_writer_correction_assignment(
         config.project_root,
         config.store,
@@ -1399,6 +1407,10 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
             .find(|attempt| attempt.id == config.attempt_id)
             .ok_or_else(|| anyhow::anyhow!("Attempt {:?} not found", config.attempt_id))?;
         attempt.ensure_not_canceled()?;
+        crate::lifecycle_recovery::verification_retirement::terminal_tasks(
+            config.project_root,
+            attempt,
+        )?;
         crate::recovery_contracts::validate_planning_resume(config.project_root, &item, attempt)?;
         if let Some(task) = attempt
             .tasks
@@ -6335,24 +6347,7 @@ fn resume_canceled_attempt(
             // active. Resume Learning without changing Tasks or readiness history.
             return Ok(());
         }
-        let stopped_at = attempt
-            .cancellation
-            .as_ref()
-            .unwrap()
-            .requested_at
-            .replace(':', "-");
-        for task in &mut attempt.tasks {
-            if task.kind == TaskKind::Verification && task.status == TaskStatus::NeedsUser {
-                if let Some(area) = &mut task.artifact_area {
-                    // Keep every canceled run's logs and any published receipt intact.
-                    area.path = format!(
-                        "{}/retries/{stopped_at}",
-                        work_artifact_path(work, id, &task.id)
-                    );
-                }
-            }
-        }
-        crate::work_model::reopen_attempt(attempt);
+        crate::lifecycle_recovery::reopen_canceled_tasks(attempt);
         if attempt.learning.is_some()
             && attempt.review_state == Some(AttemptReviewState::Passed)
             && attempt

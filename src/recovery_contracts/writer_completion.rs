@@ -30,7 +30,8 @@ pub(crate) fn validate_terminal_superseded_history(
         .filter(|task| task.status == TaskStatus::Superseded)
         .map(|task| task.id.clone())
         .collect::<BTreeSet<_>>();
-    let mut authorized = BTreeSet::new();
+    let mut authorized =
+        crate::lifecycle_recovery::verification_retirement::terminal_tasks(project_root, attempt)?;
     for reference in attempt
         .artifacts
         .iter()

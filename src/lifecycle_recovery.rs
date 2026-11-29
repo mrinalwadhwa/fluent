@@ -18,6 +18,31 @@ use crate::work_model::{
     work_artifact_path,
 };
 
+pub(crate) mod verification_retirement;
+
+/// Reopen the canceled Tasks while retaining Verification retries' earlier
+/// artifacts. The caller must consume the typed stop under the model lock.
+pub(crate) fn reopen_canceled_tasks(attempt: &mut Attempt) {
+    let stopped_at = attempt
+        .cancellation
+        .as_ref()
+        .unwrap()
+        .requested_at
+        .replace(':', "-");
+    for task in &mut attempt.tasks {
+        if task.kind == TaskKind::Verification
+            && task.status == TaskStatus::NeedsUser
+            && let Some(area) = &mut task.artifact_area
+        {
+            area.path = format!(
+                "{}/retries/{stopped_at}",
+                work_artifact_path(&attempt.work_item_id, &attempt.id, &task.id)
+            );
+        }
+    }
+    crate::work_model::reopen_attempt(attempt);
+}
+
 // Keep foreground and queued resume on the same immutable inspection boundary.
 pub(crate) use crate::usage_limit_contracts::resume_ready as usage_limit_writer_resume_ready;
 

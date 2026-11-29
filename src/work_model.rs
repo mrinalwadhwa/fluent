@@ -34,6 +34,7 @@ pub const WORK_MODEL_WRITER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WORK_MODEL_RECORD_SCHEMA_VERSION: u32 = 14;
 const NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION: u32 = 15;
 const CLAUDE_SESSION_RECORD_SCHEMA_VERSION: u32 = 16;
+const VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION: u32 = 17;
 pub const WORK_MODEL_UPGRADE_SCHEMA_VERSION: u32 = 1;
 pub const MIN_ADDITIONAL_WRITE_ROUNDS: usize = 1;
 pub const MAX_ADDITIONAL_WRITE_ROUNDS: usize = 3;
@@ -10178,9 +10179,13 @@ const WORK_MODEL_WRITER_ENVELOPE_FORMAT: &str = "fluent-work-item-writer";
 const WORK_MODEL_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 12;
 const NO_CHANGE_COMPLETION_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 13;
 const CLAUDE_SESSION_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 14;
+const VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 15;
 
 fn is_supported_writer_envelope_schema(version: u32) -> bool {
-    matches!(version, 1..=CLAUDE_SESSION_WRITER_ENVELOPE_SCHEMA_VERSION)
+    matches!(
+        version,
+        1..=VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION
+    )
 }
 
 /// Fence readers that deserialize the existing writer field as Option<String>.
@@ -10294,6 +10299,10 @@ struct WorkItemTransaction {
     /// digest lets replay validate children that already contain target records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assignment_context_base: Option<WorkItem>,
+    // Keep the bound predecessor across partial publication so a retry can
+    // recheck original proof and tell new retirement from established history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_retirement_base: Option<WorkItem>,
     work_item: WorkItem,
 }
 
@@ -10308,9 +10317,10 @@ impl WorkItemTransaction {
     const SCHEMA_VERSION: u32 = 14;
     const NO_CHANGE_COMPLETION_SCHEMA_VERSION: u32 = 15;
     const CLAUDE_SESSION_SCHEMA_VERSION: u32 = 16;
+    const VERIFICATION_RETIREMENT_SCHEMA_VERSION: u32 = 17;
 
     fn is_supported_schema(version: u32) -> bool {
-        matches!(version, 1..=Self::CLAUDE_SESSION_SCHEMA_VERSION)
+        matches!(version, 1..=Self::VERIFICATION_RETIREMENT_SCHEMA_VERSION)
     }
 
     /// Keep the base and operation list mandatory when retry authority exists.
@@ -10421,6 +10431,24 @@ struct TaskRecord {
     task: Task,
 }
 
+fn has_verification_retirement(item: &WorkItem) -> bool {
+    item.attempts
+        .iter()
+        .any(crate::lifecycle_recovery::verification_retirement::has_authority)
+}
+
+fn attempt_record_schema(attempt: &Attempt) -> u32 {
+    if crate::lifecycle_recovery::verification_retirement::has_authority(attempt) {
+        VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
+    } else if attempt_has_claude_session_authority(attempt) {
+        CLAUDE_SESSION_RECORD_SCHEMA_VERSION
+    } else if attempt_has_no_change_completion_authority(attempt) {
+        NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION
+    } else {
+        WORK_MODEL_RECORD_SCHEMA_VERSION
+    }
+}
+
 fn attempt_has_claude_session_authority(attempt: &Attempt) -> bool {
     attempt.recovery_operations.iter().any(|operation| {
         matches!(
@@ -10457,7 +10485,9 @@ impl From<&WorkItem> for WorkItemRecord {
     fn from(work_item: &WorkItem) -> Self {
         let no_change_authority = has_no_change_completion_authority(work_item);
         Self {
-            schema_version: if has_claude_session_authority(work_item) {
+            schema_version: if has_verification_retirement(work_item) {
+                VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
+            } else if has_claude_session_authority(work_item) {
                 CLAUDE_SESSION_RECORD_SCHEMA_VERSION
             } else if no_change_authority {
                 NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION
@@ -10468,7 +10498,9 @@ impl From<&WorkItem> for WorkItemRecord {
             title: work_item.title.clone(),
             model_writer_version: Some(StoredModelWriterVersion::Envelope {
                 format: WORK_MODEL_WRITER_ENVELOPE_FORMAT.to_string(),
-                schema_version: if has_claude_session_authority(work_item) {
+                schema_version: if has_verification_retirement(work_item) {
+                    VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION
+                } else if has_claude_session_authority(work_item) {
                     CLAUDE_SESSION_WRITER_ENVELOPE_SCHEMA_VERSION
                 } else if no_change_authority {
                     NO_CHANGE_COMPLETION_WRITER_ENVELOPE_SCHEMA_VERSION
@@ -10531,13 +10563,7 @@ impl From<WorkItemRecord> for WorkItem {
 impl AttemptRecord {
     fn from_attempt(attempt: &Attempt, order: usize) -> Self {
         Self {
-            schema_version: if attempt_has_claude_session_authority(attempt) {
-                CLAUDE_SESSION_RECORD_SCHEMA_VERSION
-            } else if attempt_has_no_change_completion_authority(attempt) {
-                NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION
-            } else {
-                WORK_MODEL_RECORD_SCHEMA_VERSION
-            },
+            schema_version: attempt_record_schema(attempt),
             id: attempt.id.clone(),
             work_item_id: attempt.work_item_id.clone(),
             kind: attempt.kind.clone(),
@@ -11066,7 +11092,9 @@ impl WorkModelStore {
 
         let mut upgraded = item.clone();
         let artifact_migrations = Self::plan_work_artifact_migrations(&mut upgraded);
-        let current_schema = if has_claude_session_authority(&item) {
+        let current_schema = if has_verification_retirement(&item) {
+            VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
+        } else if has_claude_session_authority(&item) {
             CLAUDE_SESSION_RECORD_SCHEMA_VERSION
         } else if has_no_change_completion_authority(&item) {
             NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION
@@ -11082,13 +11110,7 @@ impl WorkModelStore {
                     .iter()
                     .find(|attempt| attempt.id == *attempt_id)
                     .expect("loaded Attempt matches its persisted record");
-                let target_schema = if attempt_has_claude_session_authority(attempt) {
-                    CLAUDE_SESSION_RECORD_SCHEMA_VERSION
-                } else if attempt_has_no_change_completion_authority(attempt) {
-                    NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION
-                } else {
-                    WORK_MODEL_RECORD_SCHEMA_VERSION
-                };
+                let target_schema = attempt_record_schema(attempt);
                 (*version != target_schema).then(|| WorkModelAttemptUpgrade {
                     attempt_id: attempt_id.clone(),
                     from_record_schema_version: *version,
@@ -11710,6 +11732,7 @@ impl WorkModelStore {
             crate::recovery_contracts::context_retry::pending_publications(work_item, None);
         let mut base_children_digest = None;
         let mut assignment_context_base = None;
+        let mut verification_retirement_base = None;
         let mut context_retry_base = None;
         let base_revision = if path.exists() {
             let current: WorkItemRecord = read_json_file(&path)?;
@@ -11753,6 +11776,9 @@ impl WorkModelStore {
                     return Ok(());
                 }
                 base_children_digest = Some(work_item_children_digest(&current_item)?);
+                if has_verification_retirement(work_item) {
+                    verification_retirement_base = Some(current_item.clone());
+                }
                 reject_intake_contract_change(&current_item, work_item).map_err(|source| {
                     WorkModelStorageError::InvalidModel {
                         path: path.clone(),
@@ -11800,7 +11826,9 @@ impl WorkModelStore {
         };
         self.validate_managed_files(managed_files)?;
         let transaction = WorkItemTransaction {
-            schema_version: if has_claude_session_authority(work_item) {
+            schema_version: if has_verification_retirement(work_item) {
+                WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION
+            } else if has_claude_session_authority(work_item) {
                 WorkItemTransaction::CLAUDE_SESSION_SCHEMA_VERSION
             } else if has_no_change_completion_authority(work_item) {
                 WorkItemTransaction::NO_CHANGE_COMPLETION_SCHEMA_VERSION
@@ -11816,6 +11844,7 @@ impl WorkModelStore {
             context_retry_publications,
             context_retry_base,
             assignment_context_base,
+            verification_retirement_base,
             work_item: work_item.clone(),
         };
         let transaction_path = self.work_transaction_path(&work_item.id)?;
@@ -12365,6 +12394,47 @@ impl WorkModelStore {
                 actual_revision: current_revision.unwrap_or(0),
             });
         }
+
+        let validate_retirement = || -> anyhow::Result<()> {
+            if !has_verification_retirement(&transaction.work_item) {
+                anyhow::ensure!(
+                    transaction.verification_retirement_base.is_none(),
+                    "unexpected verification retirement journal base"
+                );
+                return Ok(());
+            }
+            let base = transaction
+                .verification_retirement_base
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("verification retirement journal lost its base"))?;
+            anyhow::ensure!(
+                transaction.schema_version
+                    == WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION
+                    && current_revision.is_some()
+                    && base.id == transaction.id
+                    && transaction.base_children_digest.as_deref()
+                        == Some(work_item_children_digest(base)?.as_str()),
+                "verification retirement journal base changed"
+            );
+            base.validate()?;
+            if crate::lifecycle_recovery::verification_retirement::validate_publication(
+                &self.project_root,
+                base,
+                &transaction.work_item,
+                &transaction.managed_files,
+            )? {
+                let current = self.read_work_item_file_unlocked(&path, false)?;
+                self.validate_recovery_children(&current, base, &transaction.work_item)?;
+            }
+            Ok(())
+        };
+        validate_retirement().map_err(|error| WorkModelStorageError::InvalidModel {
+            path: path.clone(),
+            source: WorkModelError::InvalidRecoveryOperation {
+                attempt_id: transaction.id.clone(),
+                reason: format!("pending verification retirement is unverifiable: {error:#}"),
+            },
+        })?;
 
         if path.exists() {
             let current = self.read_work_item_file_unlocked(&path, false)?;
@@ -13398,7 +13468,7 @@ fn ensure_supported_record_schema(
     record_kind: &'static str,
     version: u32,
 ) -> Result<(), WorkModelStorageError> {
-    if version <= CLAUDE_SESSION_RECORD_SCHEMA_VERSION {
+    if version <= VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION {
         return Ok(());
     }
     Err(WorkModelStorageError::InvalidModel {
@@ -13406,7 +13476,7 @@ fn ensure_supported_record_schema(
         source: WorkModelError::UnsupportedStoredRecordVersion {
             record_kind,
             found: version,
-            supported: CLAUDE_SESSION_RECORD_SCHEMA_VERSION,
+            supported: VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION,
         },
     })
 }
@@ -19243,6 +19313,7 @@ random banner prose that must be ignored
                 context_retry_publications: Vec::new(),
                 context_retry_base: None,
                 assignment_context_base: None,
+                verification_retirement_base: None,
                 work_item: target,
             },
         )
