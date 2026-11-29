@@ -20,6 +20,11 @@ use crate::work_model::{
 
 pub(crate) mod verification_retirement;
 
+use crate::recovery_contracts::learner::{
+    invocation_number as learner_invocation_number, learner_expertise_refs,
+    verify_expertise_successor, verify_retired_correction_sources,
+};
+
 /// Reopen the canceled Tasks while retaining Verification retries' earlier
 /// artifacts. The caller must consume the typed stop under the model lock.
 pub(crate) fn reopen_canceled_tasks(attempt: &mut Attempt) {
@@ -796,7 +801,6 @@ pub(crate) struct RetainedLearnerCapture {
     pub(crate) writer_index: usize,
     pub(crate) task_id: Option<String>,
     pub(crate) commit: String,
-    pub(crate) bindings: Vec<ArtifactRef>,
     pub(crate) handoff: crate::follow_up::LearnerHandoffV1,
 }
 
@@ -894,15 +898,14 @@ pub(crate) fn inspect_retained_learner_capture(
         (run, Some(task.id.clone()))
     } else {
         anyhow::ensure!(
-            learning.runs == 1
-                && !attempt
-                    .tasks
-                    .iter()
-                    .any(|task| task.kind == TaskKind::Learn),
+            !attempt
+                .tasks
+                .iter()
+                .any(|task| task.kind == TaskKind::Learn),
             "retained headless Learner has ambiguous logical run history"
         );
         (
-            inspect_retained_headless_invocation(project_root, attempt, &owner)?,
+            inspect_retained_headless_invocation(project_root, attempt, &owner, learning.runs)?,
             None,
         )
     };
@@ -928,38 +931,82 @@ pub(crate) fn inspect_retained_learner_capture(
             && gate.tester_results_path.as_deref() == Some(tester.path.as_str()),
         "retained Learner gate does not match the reviewed Writer, exact successor, and Tester"
     );
-    let bindings = crate::candidate_gate::recovered_learner_proof_bindings(
-        &attempt.artifacts,
-        &gate_binding,
-        tester,
-    )?;
-    let (_, draft) = crate::managed_artifact::bound_recovery_artifact(
+    crate::candidate_gate::verify_retained_learner_gate_binding(&attempt.artifacts, &gate_binding)?;
+    crate::candidate_gate::verify_learner_tester_binding(&attempt.artifacts, tester)?;
+    let draft = crate::recovery_contracts::learner::verified_capture_draft(
         project_root,
-        &format!("{run_dir}/submitted-draft.json"),
-    )
-    .context("read the settled Learner invocation's submitted draft")?;
+        attempt,
+        &run_dir,
+    )?;
     let handoff = crate::learner::stamp_handoff(
-        serde_json::from_slice(&draft)?,
+        draft,
         &item.id,
         &attempt.id,
         &candidate.id,
-        crate::work_attempt_loop::learner_expertise_refs(&workspace, &output.commit, &head)?,
+        learner_expertise_refs(&workspace, &output.commit, &head)?,
     )?;
     Ok(Some(RetainedLearnerCapture {
         writer_index,
         task_id,
         commit: head,
-        bindings,
         handoff,
     }))
+}
+
+type ExecutionTime = chrono::DateTime<chrono::FixedOffset>;
+
+struct RunBatch {
+    last_start: ExecutionTime,
+    first_settlement: ExecutionTime,
+    last_settlement: ExecutionTime,
+}
+
+/// Map reserved invocation numbers to their logical Learning runs.
+fn group_learner_reservations(
+    reservations: std::collections::BTreeMap<u64, (ExecutionTime, ExecutionTime)>,
+    runs: u32,
+) -> Result<(Vec<RunBatch>, std::collections::BTreeMap<u64, usize>)> {
+    // Fluent reserves the initial invocation and all repair slots before any
+    // launch, and settles every slot before releasing the Learner lease. A
+    // batch therefore shares an overlap, and successive batches are disjoint.
+    // Counting slots would let unused repairs stand in for a missing later run.
+    let mut batches: Vec<RunBatch> = Vec::new();
+    let mut invocation_batches = std::collections::BTreeMap::new();
+    for (number, (started, settled)) in reservations {
+        if let Some(batch) = batches.last_mut()
+            && started <= batch.last_settlement
+        {
+            anyhow::ensure!(
+                started >= batch.last_start && started < batch.first_settlement,
+                "Learner retry has ambiguous logical run execution history"
+            );
+            batch.last_start = started;
+            batch.first_settlement = batch.first_settlement.min(settled);
+            batch.last_settlement = batch.last_settlement.max(settled);
+        } else {
+            batches.push(RunBatch {
+                last_start: started,
+                first_settlement: settled,
+                last_settlement: settled,
+            });
+        }
+        invocation_batches.insert(number, batches.len());
+    }
+    anyhow::ensure!(
+        batches.len() == runs as usize,
+        "Learner retry execution history does not match the logical run count"
+    );
+    Ok((batches, invocation_batches))
 }
 
 fn inspect_retained_headless_invocation(
     project_root: &Path,
     attempt: &Attempt,
     owner: &crate::execution::AttemptExecutionOwner,
+    logical_runs: u32,
 ) -> Result<u64> {
     let mut runs = std::collections::BTreeMap::new();
+    let mut windows = std::collections::BTreeMap::new();
     let mut generations = std::collections::BTreeSet::new();
     for (reference, relative) in learner_run_execution_references(attempt) {
         let run = relative
@@ -969,42 +1016,56 @@ fn inspect_retained_headless_invocation(
         let path =
             crate::managed_artifact::validate_managed_file_path(project_root, &reference.path)?;
         let execution = crate::execution::verify_settled(&path, owner)?;
-        anyhow::ensure!(
+        let reserved = ExecutionTime::parse_from_rfc3339(
+            crate::recovery_contracts::learner::headless_reserved_at(attempt, &reference.path)?,
+        )?;
+        let started = ExecutionTime::parse_from_rfc3339(&execution.started_at)?;
+        let settled = ExecutionTime::parse_from_rfc3339(
             execution
-                .launch_generation
-                .as_ref()
-                .is_some_and(|generation| generations.insert(generation.clone())),
-            "retained Learner invocation has a missing or reused execution generation"
-        );
+                .settled_at
+                .as_deref()
+                .context("Learner has no settlement time")?,
+        )?;
         anyhow::ensure!(
-            runs.insert(run, (reference, execution)).is_none(),
-            "retained Learner has duplicate invocation history"
+            reserved <= started
+                && started <= settled
+                && reserved < settled
+                && execution
+                    .launch_generation
+                    .as_ref()
+                    .is_some_and(|generation| generations.insert(generation.clone()))
+                && windows.insert(run, (reserved, settled)).is_none(),
+            "retained Learner invocation has invalid or duplicate execution history"
         );
+        runs.insert(run, (reference, execution));
     }
     anyhow::ensure!(
-        runs.keys().copied().eq(1..=runs.len() as u64),
-        "retained Learner execution history is incomplete"
+        runs.len()
+            == attempt
+                .artifacts
+                .iter()
+                .filter(
+                    |artifact| crate::recovery_contracts::learner::is_headless_reservation(
+                        artifact
+                    )
+                )
+                .count(),
+        "retained headless Learner has incomplete reservation history"
     );
+    let (_, batches) = group_learner_reservations(windows, logical_runs)?;
     let (run, (reference, execution)) = runs
         .iter()
         .rev()
-        .find(|(_, (_, execution))| execution.leader_pid > 0)
-        .context("retained Learner has no settled child invocation")?;
+        .find(|(run, (_, execution))| {
+            batches.get(run) == Some(&(logical_runs as usize)) && execution.leader_pid > 0
+        })
+        .context("latest headless Learner run has no settled child invocation")?;
     let receipt_dir = reference.path.strip_suffix("execution.json").unwrap();
     let receipt_path = format!("{receipt_dir}execution-receipt");
     let (_, receipt) =
         crate::managed_artifact::bound_recovery_artifact(project_root, &receipt_path)
             .with_context(|| format!("read retained Learner child receipt {receipt_path}"))?;
     crate::execution::verify_settled_child(execution, &receipt, owner)?;
-    let settled = execution
-        .settled_at
-        .as_deref()
-        .context("Learner child has no settlement time")?;
-    anyhow::ensure!(
-        chrono::DateTime::parse_from_rfc3339(&execution.started_at)?
-            <= chrono::DateTime::parse_from_rfc3339(settled)?,
-        "retained Learner child settled before its launch"
-    );
     Ok(*run)
 }
 
@@ -1288,42 +1349,7 @@ fn inspect_native_learner_history(
         );
     }
 
-    // Fluent reserves the initial invocation and all repair slots before any
-    // launch, and settles every slot before releasing the Learner lease. A
-    // batch therefore shares an overlap, and successive batches are disjoint.
-    // Counting slots would let unused repairs stand in for a missing later run.
-    struct RunBatch {
-        last_start: chrono::DateTime<chrono::FixedOffset>,
-        first_settlement: chrono::DateTime<chrono::FixedOffset>,
-        last_settlement: chrono::DateTime<chrono::FixedOffset>,
-    }
-
-    let mut batches: Vec<RunBatch> = Vec::new();
-    let mut invocation_batches = std::collections::BTreeMap::new();
-    for (&number, &(started, settled)) in &reservations {
-        if let Some(batch) = batches.last_mut()
-            && started <= batch.last_settlement
-        {
-            anyhow::ensure!(
-                started >= batch.last_start && started < batch.first_settlement,
-                "Learner retry has ambiguous logical run execution history"
-            );
-            batch.last_start = started;
-            batch.first_settlement = batch.first_settlement.min(settled);
-            batch.last_settlement = batch.last_settlement.max(settled);
-        } else {
-            batches.push(RunBatch {
-                last_start: started,
-                first_settlement: settled,
-                last_settlement: settled,
-            });
-        }
-        invocation_batches.insert(number, batches.len());
-    }
-    anyhow::ensure!(
-        batches.len() == runs as usize,
-        "Learner retry execution history does not match the logical run count"
-    );
+    let (batches, invocation_batches) = group_learner_reservations(reservations, runs)?;
 
     let latest_learner = attempt
         .tasks
@@ -1457,11 +1483,6 @@ fn inspect_native_learner_history(
     Ok(settled_interruption)
 }
 
-fn learner_invocation_number(name: &str) -> Option<u64> {
-    let number = name.strip_prefix("run-")?.parse().ok()?;
-    (number > 0 && name == format!("run-{number}")).then_some(number)
-}
-
 /// A completed Attempt may retain superseded Tasks from supported recovery.
 /// Validate the Work-model structure before treating that history as terminal.
 pub(crate) fn inspect_learner_terminal_history(
@@ -1481,132 +1502,6 @@ pub(crate) fn inspect_learner_terminal_history(
         );
     }
     validate_superseded_learner_history(project_root, attempt, work_item_id)
-}
-
-pub(crate) fn verify_retired_correction_sources(
-    project_root: &Path,
-    item: &WorkItem,
-    attempt: &Attempt,
-    writer: &Task,
-) -> Result<()> {
-    let published = item
-        .transitions
-        .iter()
-        .filter(|transition| verification_retirement::is_retirement_transition(transition))
-        .collect::<Vec<_>>();
-    verification_retirement::validate_published_history(project_root, item, &published)?;
-    let retired = verification_retirement::terminal_tasks(project_root, attempt)?;
-    anyhow::ensure!(
-        attempt
-            .corrections_bound_to(writer)
-            .all(|task| retired.contains(&task.id)),
-        "Learner advancement requires audited retirement of corrections bound to the Writer"
-    );
-    validate_superseded_learner_history(Some(project_root), attempt, &item.id)
-}
-
-/// Verify a capture transition using the original Tester identity and the
-/// host-bound gates. The landing caller may supply a separately authenticated
-/// pre-rebase tip after landing has advanced the current candidate pointer.
-pub(crate) fn verify_historical_learner_bindings(
-    project_root: &Path,
-    item: &WorkItem,
-    attempt: &Attempt,
-    pre_rebase_tip: Option<&str>,
-) -> Result<()> {
-    let Some(writer_index) = attempt.latest_materialized_write_index() else {
-        return Ok(());
-    };
-    let writer = &attempt.tasks[writer_index];
-    let Some(output) = writer.output.as_ref() else {
-        return Ok(());
-    };
-    let Some(transition) = &output.learner_canonicalization else {
-        return Ok(());
-    };
-    if attempt.corrections_bound_to(writer).next().is_none() {
-        return Ok(());
-    }
-    verify_retired_correction_sources(project_root, item, attempt, writer)?;
-    let mut tested_attempt = attempt.clone();
-    let tested_output = tested_attempt.tasks[writer_index].output.as_mut().unwrap();
-    tested_output.commit.clone_from(&transition.from_commit);
-    tested_output.learner_canonicalization = None;
-    let canonical =
-        crate::recovery_contracts::assess_canonical_checks(project_root, &tested_attempt)?;
-    anyhow::ensure!(
-        canonical.is_satisfied(),
-        "Learner has unresolved canonical Tester checks"
-    );
-    let (tester, _) = canonical.tester_evidence();
-    crate::candidate_gate::verify_learner_tester_binding(&attempt.artifacts, tester)?;
-
-    let prefix = format!(
-        "{}/runs/",
-        crate::learner::handoff_dir_rel(&item.id, &attempt.id)
-    );
-    let mut gates = std::collections::BTreeMap::new();
-    for artifact in attempt
-        .artifacts
-        .iter()
-        .filter(|artifact| crate::candidate_gate::is_learner_gate_binding(artifact))
-    {
-        let run = artifact
-            .path
-            .strip_prefix(&prefix)
-            .and_then(|path| path.strip_suffix("/candidate-gate.json"))
-            .and_then(learner_invocation_number)
-            .context("Learner gate is outside its managed invocation")?;
-        let (binding, bytes) =
-            crate::managed_artifact::bound_recovery_artifact(project_root, &artifact.path)?;
-        crate::candidate_gate::verify_retained_learner_gate_binding(&attempt.artifacts, &binding)?;
-        let gate =
-            crate::candidate_gate::decode_candidate_gate(&bytes).map_err(anyhow::Error::msg)?;
-        crate::candidate_gate::validate_retained_learner_gate(&gate)?;
-        anyhow::ensure!(
-            gate.tester_results_path.as_deref() == Some(tester.path.as_str())
-                && gates.insert(run, gate).is_none(),
-            "Learner gate changed its invocation or canonical Tester binding"
-        );
-    }
-    let mut successor = pre_rebase_tip.unwrap_or(&transition.to_commit);
-    anyhow::ensure!(
-        successor != transition.from_commit,
-        "Learner successor matches the reviewed Writer"
-    );
-    for gate in gates.values().rev() {
-        anyhow::ensure!(
-            gate.candidate_commit == successor,
-            "Learner gate names a different historical successor"
-        );
-        if gate.base_commit != successor {
-            let repository = crate::verification_assessment::committed_object_repository(
-                project_root,
-                &output.workspace_path,
-                &[&gate.base_commit, successor],
-            )?;
-            verify_expertise_successor(&repository, &gate.base_commit, successor)?;
-        }
-        successor = &gate.base_commit;
-    }
-    anyhow::ensure!(
-        successor == transition.from_commit,
-        "Learner gates do not lead back to the retired corrections' reviewed Writer"
-    );
-    Ok(())
-}
-
-fn verify_expertise_successor(workspace: &Path, base: &str, successor: &str) -> Result<()> {
-    crate::work_attempt_loop::verify_canonical_expertise_commit(workspace, base, successor)?;
-    let paths = crate::review_invalidation::changed_paths_between(workspace, base, successor)?;
-    anyhow::ensure!(
-        !paths.is_empty()
-            && paths
-                .iter()
-                .all(|path| crate::work_attempt_loop::is_learner_path_in_bounds(path)),
-        "Learner candidate gate successor changes paths outside expertise or has no expertise change"
-    );
-    Ok(())
 }
 
 fn validate_superseded_learner_history(

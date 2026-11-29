@@ -528,6 +528,10 @@ pub(crate) struct LaunchReservation {
 }
 
 impl LaunchReservation {
+    pub(crate) fn started_at(&self) -> &str {
+        &self.record.started_at
+    }
+
     pub(crate) fn settle_unused(&self) -> Result<()> {
         let _lock = crate::lease::acquire_blocking(&lock_path(&self.path))?;
         let mut current: ExecutionRecord = serde_json::from_slice(&std::fs::read(&self.path)?)?;

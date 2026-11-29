@@ -38,8 +38,10 @@ pub(crate) use plan_evidence::{
     apply_completed_plan_host_evidence,
 };
 pub(crate) mod context_retry;
+pub(crate) mod learner;
 pub(crate) mod review_coverage;
 pub(crate) mod review_evidence;
+pub(crate) mod verification_retirement;
 pub(crate) mod writer_completion;
 pub(crate) use carried_finding::{
     apply_accepted_carried_findings, carried_finding_review_passes,

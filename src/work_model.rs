@@ -11753,32 +11753,35 @@ impl WorkModelStore {
             else {
                 continue;
             };
-            let Some(transition) = writer
+            if attempt.corrections_bound_to(writer).next().is_none() {
+                continue;
+            }
+            let transition = writer
                 .output
                 .as_ref()
-                .and_then(|output| output.learner_canonicalization.as_ref())
-                .filter(|_| attempt.corrections_bound_to(writer).next().is_some())
-            else {
+                .and_then(|output| output.learner_canonicalization.as_ref());
+            let bindings = attempt.artifacts.iter().filter(|artifact| {
+                crate::recovery_contracts::learner::is_capture_proof_binding(artifact)
+                    || crate::recovery_contracts::learner::is_headless_reservation(artifact)
+            });
+            if transition.is_none() && bindings.clone().next().is_none() {
                 continue;
-            };
+            }
             let next = target
                 .attempts
                 .iter()
                 .find(|next| next.id == attempt.id)
                 .ok_or_else(|| anyhow::anyhow!("Learner historical Attempt was removed"))?;
             anyhow::ensure!(
-                next.tasks
+                transition.is_none_or(|transition| next
+                    .tasks
                     .iter()
                     .find(|task| task.id == writer.id)
                     .and_then(|task| task.output.as_ref())
                     .and_then(|output| output.learner_canonicalization.as_ref())
-                    .is_some_and(|next| next.from_commit == transition.from_commit)
-                    && attempt
-                        .artifacts
-                        .iter()
-                        .filter(|artifact| crate::candidate_gate::is_learner_proof_binding(
-                            artifact
-                        ))
+                    .is_some_and(|next| next.from_commit == transition.from_commit))
+                    && bindings
+                        .into_iter()
                         .all(|artifact| next.artifacts.contains(artifact)),
                 "retained Learner historical proof changed"
             );
@@ -11814,7 +11817,7 @@ impl WorkModelStore {
                         candidate,
                     )?
                     .map(|history| history.origin);
-                crate::lifecycle_recovery::verify_historical_learner_bindings(
+                crate::recovery_contracts::learner::verify_historical_learner_bindings(
                     &self.project_root,
                     item,
                     attempt,

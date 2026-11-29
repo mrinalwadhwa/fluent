@@ -3026,11 +3026,14 @@ keep their original inputs and candidate. Fluent verifies the bound Learner
 gate, original Tester evidence, and retirement audit before publication and
 landing.
 
-If the capture committed its expertise before publishing the Work model, run
-`fluent attempt run <work-item-id> <attempt-id>` in the source checkout. Fluent can finish the retained
-invocation when its settled execution, submitted draft, and passing gate all
-match the exact clean expertise successor. The command reuses that invocation
-and publishes the handoff through the ordinary Learning and landing gates.
+Before advancing candidate pointers, Fluent records the original Learner gate
+and Tester digests and whether the invocation submitted a draft. If capture
+stops after that point, `fluent attempt run <work-item-id> <attempt-id>` can
+finish the same invocation. It checks the settled child and logical run,
+matches the original proof to the exact clean expertise successor, and
+publishes the handoff through the ordinary Learning and landing gates.
+If the Work record lacks original proof, recovery stops before accepting the
+successor.
 
 When the command carries explicit coder, model, or effort flags, it persists the
 changed coder mapping through a fresh field-level Work-model mutation under that

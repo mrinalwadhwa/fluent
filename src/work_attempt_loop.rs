@@ -11,6 +11,10 @@ use std::thread;
 use crate::coder::CoderKind;
 use crate::content::ContentResolver;
 use crate::git;
+use crate::recovery_contracts::learner::{
+    is_learner_path_in_bounds, learner_expertise_refs, verify_canonical_expertise_commit,
+    verify_retired_correction_sources,
+};
 use crate::recovery_contracts::review_coverage::ordinary_review_tasks;
 use crate::review::{self, Verdict};
 use crate::review_diff_command;
@@ -2330,7 +2334,7 @@ fn default_learner_run_coder(
 /// Settle only Learner invocations this transaction actually launched. A
 /// rejected draft keeps its own failed Task even if a later repair succeeds.
 /// Keep the in-memory aggregate in sync because capture finalization writes it.
-fn settle_native_learner_invocations<'a>(
+fn settle_learner_invocations<'a>(
     store: &WorkModelStore,
     item: &mut WorkItem,
     attempt_index: usize,
@@ -2338,10 +2342,27 @@ fn settle_native_learner_invocations<'a>(
     accepted: bool,
     before_learn: Option<&WorkItem>,
 ) -> Result<()> {
-    if item.attempts[attempt_index].terminal_mode != crate::work_model::TerminalMode::Native {
+    let pending = &item.attempts[attempt_index];
+    let native = pending.terminal_mode == crate::work_model::TerminalMode::Native;
+    let original = before_learn.map(|item| &item.attempts[attempt_index]);
+    let pending_bindings = original
+        .into_iter()
+        .flat_map(|original| {
+            pending.artifacts.iter().filter(|artifact| {
+                crate::recovery_contracts::learner::is_capture_proof_binding(artifact)
+                    && !original.artifacts.contains(artifact)
+            })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let retain_before_publication = accepted
+        && pending_bindings
+            .iter()
+            .any(crate::recovery_contracts::learner::is_capture_draft_binding);
+    if !native && !retain_before_publication {
         return Ok(());
     }
-    let attempt_id = item.attempts[attempt_index].id.clone();
+    let attempt_id = pending.id.clone();
     let work_item_id = item.id.clone();
     let outcomes: Vec<_> = run_dirs
         .into_iter()
@@ -2357,6 +2378,24 @@ fn settle_native_learner_invocations<'a>(
         })
         .collect();
     mutate_attempt_work_item(store, &work_item_id, |fresh| {
+        if retain_before_publication
+            && fresh
+                .merge_candidates
+                .iter()
+                .find(|candidate| candidate.attempt_id == attempt_id)
+                != before_learn.and_then(|before| {
+                    before
+                        .merge_candidates
+                        .iter()
+                        .find(|candidate| candidate.attempt_id == attempt_id)
+                })
+        {
+            return Err(WorkModelError::AttemptResumeIneligible {
+                attempt_id: attempt_id.clone(),
+                reason: "Learner capture proof no longer matches the reserved Merge Candidate"
+                    .into(),
+            });
+        }
         let attempt = fresh
             .attempts
             .iter_mut()
@@ -2364,6 +2403,32 @@ fn settle_native_learner_invocations<'a>(
             .ok_or_else(|| WorkModelError::AttemptNotFound {
                 id: attempt_id.clone(),
             })?;
+        if retain_before_publication {
+            let original = original.expect("capture proof has an original Attempt");
+            attempt.ensure_not_canceled()?;
+            let writer_unchanged = original
+                .latest_materialized_write_index()
+                .and_then(|index| original.tasks.get(index))
+                == attempt
+                    .latest_materialized_write_index()
+                    .and_then(|index| attempt.tasks.get(index));
+            if attempt.learning != original.learning
+                || attempt.status != original.status
+                || attempt.review_state != original.review_state
+                || !writer_unchanged
+            {
+                return Err(WorkModelError::AttemptResumeIneligible {
+                    attempt_id: attempt_id.clone(),
+                    reason: "Learner capture proof no longer matches the reserved run or Writer"
+                        .into(),
+                });
+            }
+            for binding in &pending_bindings {
+                if !attempt.artifacts.contains(binding) {
+                    attempt.artifacts.push(binding.clone());
+                }
+            }
+        }
         for (id, status) in &outcomes {
             if let Some(task) = attempt.tasks.iter_mut().find(|task| task.id == *id)
                 && task.status == TaskStatus::Executing
@@ -2379,8 +2444,8 @@ fn settle_native_learner_invocations<'a>(
     // only those intended pointer changes over the fresh model revision that
     // now contains the managed Learn Tasks; do not write a stale aggregate.
     if let Some(before) = before_learn {
-        let pending = &item.attempts[attempt_index];
         let original = &before.attempts[attempt_index];
+        let pending = &item.attempts[attempt_index];
         let persisted = fresh
             .attempts
             .iter_mut()
@@ -2388,12 +2453,9 @@ fn settle_native_learner_invocations<'a>(
             .expect("Learner Attempt remains persisted");
         // Keep the proof digests with the staged candidate pointer and the
         // Learning transition that will publish both.
-        for binding in pending.artifacts.iter().filter(|artifact| {
-            crate::candidate_gate::is_learner_proof_binding(artifact)
-                && !original.artifacts.contains(artifact)
-        }) {
-            if !persisted.artifacts.contains(binding) {
-                persisted.artifacts.push(binding.clone());
+        for binding in pending_bindings {
+            if !persisted.artifacts.contains(&binding) {
+                persisted.artifacts.push(binding);
             }
         }
         for task in pending
@@ -4359,11 +4421,6 @@ fn run_learner_step(
             candidate,
         )? {
             let runs = attempt.learning.as_ref().unwrap().runs;
-            for binding in recovered.bindings {
-                if !fresh.attempts[index].artifacts.contains(&binding) {
-                    fresh.attempts[index].artifacts.push(binding);
-                }
-            }
             if let Some(task_id) = recovered.task_id {
                 let task = fresh.attempts[index]
                     .tasks
@@ -4563,6 +4620,16 @@ fn run_prepared_learner_step(
                 attempt.artifacts.push(interruption);
             }
 
+            let bind_headless_windows = mode.expertise_writable()
+                && attempt.terminal_mode.is_headless()
+                && attempt
+                    .latest_materialized_write_index()
+                    .is_some_and(|index| {
+                        attempt
+                            .corrections_bound_to(&attempt.tasks[index])
+                            .next()
+                            .is_some()
+                    });
             for directory in std::iter::once(&prepared_run.run_dir)
                 .chain(prepared_run.repairs.iter().map(|repair| &repair.run_dir))
             {
@@ -4581,6 +4648,8 @@ fn run_prepared_learner_step(
                     attempt_id: attempt_id.clone(),
                     reason: format!("publish Learner execution identity: {error:#}"),
                 })?;
+                let reserved_at =
+                    bind_headless_windows.then(|| reservation.started_at().to_owned());
                 prepared_run.launch_reservations.push(reservation);
                 let relative = record.strip_prefix(project_root).map_err(|error| {
                     WorkModelError::AttemptResumeIneligible {
@@ -4592,6 +4661,14 @@ fn run_prepared_learner_step(
                     producer_id: "local-execution".into(),
                     path: relative.display().to_string(),
                 };
+                if let Some(reserved_at) = reserved_at {
+                    attempt.artifacts.push(
+                        crate::recovery_contracts::learner::headless_reservation(
+                            &reference.path,
+                            &reserved_at,
+                        ),
+                    );
+                }
                 if !attempt.artifacts.contains(&reference) {
                     attempt.artifacts.push(reference);
                 }
@@ -4652,7 +4729,7 @@ fn run_prepared_learner_step(
             config,
             prepared_run,
         ));
-        let settled = settle_native_learner_invocations(
+        let settled = settle_learner_invocations(
             store,
             item,
             attempt_index,
@@ -5050,7 +5127,7 @@ fn settle_no_expertise_learner(
     )) {
         Ok(handoff) => handoff,
         Err(run) => {
-            settle_native_learner_invocations(
+            settle_learner_invocations(
                 store,
                 item,
                 attempt_index,
@@ -5084,7 +5161,7 @@ fn settle_no_expertise_learner(
         &prepared_run.run_dir,
         None,
     ) {
-        settle_native_learner_invocations(
+        settle_learner_invocations(
             store,
             item,
             attempt_index,
@@ -5118,7 +5195,7 @@ fn settle_no_expertise_learner(
     )? {
         NoExpertisePreparation::Prepared => {}
         NoExpertisePreparation::Failed | NoExpertisePreparation::Superseded => {
-            settle_native_learner_invocations(
+            settle_learner_invocations(
                 store,
                 item,
                 attempt_index,
@@ -5156,7 +5233,7 @@ fn settle_no_expertise_learner(
             .find(|attempt| attempt.id == attempt_id)
             .and_then(|attempt| attempt.learning.as_ref())
             .is_some_and(|learning| learning.is_succeeded());
-    settle_native_learner_invocations(
+    settle_learner_invocations(
         store,
         item,
         attempt_index,
@@ -6081,7 +6158,7 @@ fn run_pre_land_learner(
         .canonical_commit
         .as_deref()
         .unwrap_or(write_output.commit.as_str());
-    let proof_bindings = run_learner_candidate_gate(
+    let mut proof_bindings = run_learner_candidate_gate(
         project_root,
         item,
         attempt_index,
@@ -6108,12 +6185,11 @@ fn run_pre_land_learner(
     let writer = &attempt.tasks[write_task_index];
     let retains_corrections = attempt.corrections_bound_to(writer).next().is_some();
     if normalized.canonical_commit.is_some() && retains_corrections {
-        crate::lifecycle_recovery::verify_retired_correction_sources(
+        verify_retired_correction_sources(project_root, item, attempt, writer)?;
+        proof_bindings.push(crate::recovery_contracts::learner::capture_draft_binding(
             project_root,
-            item,
-            attempt,
-            writer,
-        )?;
+            &current_run_dir,
+        )?);
     }
     let attempt = &mut item.attempts[attempt_index];
     if (retains_corrections || attempt.terminal_mode == crate::work_model::TerminalMode::Native)
@@ -7804,98 +7880,6 @@ fn apply_learner_confinement(
         expertise: Vec::new(),
         denied_paths: changed_paths,
     })
-}
-
-pub(crate) fn learner_expertise_refs(
-    workspace: &Path,
-    base: &str,
-    head: &str,
-) -> Result<Vec<crate::follow_up::ArtifactRef>> {
-    // The commit is the authority for deletions; produce artifact references
-    // only for the expertise blobs present in the accepted result.
-    let changed = git::run_raw(workspace, &["diff", "--name-only", "-z", base, head])?;
-    if !changed.status.success() {
-        bail!("failed to inventory the canonical expertise commit");
-    }
-    let mut expertise = Vec::new();
-    for raw in split_nul(&changed.stdout) {
-        let path = std::str::from_utf8(&raw)
-            .map_err(|_| anyhow::anyhow!("canonical expertise commit contains a non-UTF-8 path"))?;
-        if !is_learner_path_in_bounds(path) {
-            bail!("canonical expertise commit contains out-of-bounds path {path:?}");
-        }
-        let blob = git::run_raw(workspace, &["rev-parse", &format!("{head}:{path}")])?;
-        if !blob.status.success() {
-            // A deletion: the commit records it, but there is no blob to cite.
-            continue;
-        }
-        let digest = String::from_utf8_lossy(&blob.stdout);
-        expertise.push(crate::follow_up::ArtifactRef {
-            path: path.to_string(),
-            digest: format!("git:{}", digest.trim()),
-        });
-    }
-    Ok(expertise)
-}
-
-/// Verify the identity of the host-normalized expertise successor.
-pub(crate) fn verify_canonical_expertise_commit(
-    workspace: &Path,
-    base: &str,
-    head: &str,
-) -> Result<()> {
-    let parents = git::run_stdout(
-        workspace,
-        &[
-            "show",
-            "--no-patch",
-            "--format=%P",
-            "--end-of-options",
-            head,
-        ],
-        "resolve canonical commit parents",
-    )?;
-    let mut parents = parents.split_whitespace();
-    if parents.next() != Some(base) || parents.next().is_some() {
-        bail!("canonical expertise commit must have the Learner baseline as its sole parent");
-    }
-    let subject = git::run_stdout(
-        workspace,
-        &[
-            "show",
-            "--no-patch",
-            "--format=%s",
-            "--end-of-options",
-            head,
-        ],
-        "resolve canonical commit subject",
-    )?;
-    if subject != "Update expertise" {
-        bail!("canonical expertise commit has an unexpected subject {subject:?}");
-    }
-    Ok(())
-}
-
-/// Whether an accounted Learner path is a file strictly beneath
-/// `.fluent/expertise/`. The check is component-aware, not a textual prefix: it
-/// rejects the directory itself, sibling prefixes such as
-/// `.fluent/expertise-notes`, absolute paths, and any `.`/`..`/empty component,
-/// so a lexical near-miss can never be accepted as expertise.
-pub(crate) fn is_learner_path_in_bounds(path: &str) -> bool {
-    let mut components = path.split('/');
-    if components.next() != Some(".fluent") {
-        return false;
-    }
-    if components.next() != Some("expertise") {
-        return false;
-    }
-    let rest: Vec<&str> = components.collect();
-    // Require at least one further component (reject the directory itself and a
-    // trailing slash), and reject any empty, `.`, or `..` component.
-    !rest.is_empty()
-        && rest
-            .iter()
-            .all(|c| !c.is_empty() && *c != "." && *c != "..")
 }
 
 fn all_tester_artifact_paths(
@@ -12798,8 +12782,7 @@ mod tests {
             })
             .unwrap();
         let mut item = store.read_work_item("work-1").unwrap();
-        settle_native_learner_invocations(&store, &mut item, 0, [&first, &repair], true, None)
-            .unwrap();
+        settle_learner_invocations(&store, &mut item, 0, [&first, &repair], true, None).unwrap();
         let stored = store.read_work_item("work-1").unwrap();
         for snapshot in [&stored, &item] {
             let tasks = &snapshot.attempts[0].tasks;
@@ -12839,7 +12822,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        settle_native_learner_invocations(&store, &mut item, 0, [&third], false, None).unwrap();
+        settle_learner_invocations(&store, &mut item, 0, [&third], false, None).unwrap();
         let stored = store.read_work_item("work-1").unwrap();
         let tasks = &stored.attempts[0].tasks;
         assert_eq!(
@@ -12944,7 +12927,7 @@ mod tests {
                 &prepared,
             );
             assert_eq!(learned.is_ok(), expected_success);
-            settle_native_learner_invocations(
+            settle_learner_invocations(
                 &store,
                 &mut item,
                 0,
@@ -13043,15 +13026,8 @@ mod tests {
         .unwrap();
         assert!(handoff.learning.summary.is_empty());
         assert!(handoff.follow_ups.is_empty());
-        settle_native_learner_invocations(
-            &store,
-            &mut item,
-            0,
-            [&run_dir],
-            true,
-            Some(&before_learn),
-        )
-        .unwrap();
+        settle_learner_invocations(&store, &mut item, 0, [&run_dir], true, Some(&before_learn))
+            .unwrap();
         finalize_learning(&store, &mut item, 0, 1, Ok(handoff), |handoff| {
             crate::learner::write_handoff(&project_root, "work-1", "attempt-1", handoff)
         })

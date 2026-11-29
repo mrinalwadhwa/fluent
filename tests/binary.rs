@@ -67030,7 +67030,7 @@ impl VerificationRetirementFixture {
     }
 
     fn with_proof(proof: RetirementProof, before_launch: bool, second_failure: bool) -> Self {
-        Self::with_target(proof, before_launch, second_failure, "candidate")
+        Self::with_target(proof, before_launch, second_failure, "candidate", false)
     }
 
     fn with_target(
@@ -67038,6 +67038,7 @@ impl VerificationRetirementFixture {
         before_launch: bool,
         second_failure: bool,
         target_branch: &str,
+        with_source_input: bool,
     ) -> Self {
         use fluent::work_model::*;
 
@@ -67083,6 +67084,21 @@ impl VerificationRetirementFixture {
                             context.source_branch = target_branch.to_owned();
                         }
                     }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        if with_source_input {
+            let path = work_artifact_path(work, "attempt-1", "source-writer-input.json");
+            fs::write(project.join(&path), "{}\n").unwrap();
+            store
+                .mutate_work_item(work, |item| {
+                    let attempt = &mut item.attempts[0];
+                    let index = attempt.latest_materialized_write_index().unwrap();
+                    attempt.tasks[index].input_artifacts.push(ArtifactRef {
+                        producer_id: "fixture-source".into(),
+                        path,
+                    });
                     Ok(())
                 })
                 .unwrap();
@@ -67421,6 +67437,18 @@ impl VerificationRetirementFixture {
         );
     }
 
+    fn settle_reviews_before_capture(&self, reviewed: &str) {
+        self.prepare_expertise_capture(reviewed);
+        Self::complete_targeted_review(&self.project);
+        fluent::work_attempt_loop::interpret_completed_reviews_for_test(
+            &self.project,
+            &WorkModelStore::new(&self.project),
+            Self::WORK,
+            "attempt-1",
+        )
+        .unwrap();
+    }
+
     fn command(&self, action: &str) -> LoggedCommand {
         let mut command = fluent_cmd();
         command
@@ -67527,11 +67555,43 @@ fn resolved_verification_writers_retire_via_public_resume() {
 #[cfg(feature = "test-support")]
 #[test]
 fn capture_advances_audited_verification_retirement() {
-    let fixture = VerificationRetirementFixture::new(true);
+    use fluent::work_model::TaskStatus;
+
+    let fixture = VerificationRetirementFixture::with_target(
+        RetirementProof::Canonical,
+        false,
+        false,
+        "candidate",
+        true,
+    );
+    let reviewed = fixture.item().attempts[0]
+        .current_candidate_commit()
+        .unwrap()
+        .to_owned();
+    fixture.settle_reviews_before_capture(&reviewed);
     let before = fixture.item();
-    let reviewed = before.attempts[0].current_candidate_commit().unwrap();
-    let assignment = fixture.writer().writer_correction_assignment;
-    fixture.prepare_expertise_capture(reviewed);
+    let attempt = &before.attempts[0];
+    let reviewed = attempt.current_candidate_commit().unwrap();
+    let retired = fixture.writer();
+    assert_eq!(retired.status, TaskStatus::Superseded);
+    let assignment = retired.writer_correction_assignment.as_ref().unwrap();
+    let source = attempt
+        .tasks
+        .iter()
+        .find(|task| task.id == assignment.source_task_id)
+        .unwrap();
+    assert!(!source.input_artifacts.is_empty());
+    assert_eq!(
+        assignment.source_task_inputs[0].artifact,
+        source.input_artifacts[0]
+    );
+    let audit = attempt
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.producer_id == "verification-writer-retirement")
+        .unwrap();
+    let audit_bytes = fs::read(fixture.project.join(&audit.path)).unwrap();
+    let original_inputs = snapshot_tree(&fixture.artifact());
 
     fixture
         .command("run")
@@ -67540,9 +67600,244 @@ fn capture_advances_audited_verification_retirement() {
         .success()
         .stdout(predicate::str::contains("is ready"));
     let ready = fixture.item();
-    assert_eq!(fixture.writer().writer_correction_assignment, assignment);
+    assert_eq!(fixture.writer(), retired);
+    assert_eq!(snapshot_tree(&fixture.artifact()), original_inputs);
+    let published = &ready.attempts[0];
+    let published_source = published
+        .tasks
+        .iter()
+        .find(|task| task.id == source.id)
+        .unwrap();
+    assert_eq!(published_source.input_artifacts, source.input_artifacts);
+    assert_eq!(
+        published_source
+            .output
+            .as_ref()
+            .unwrap()
+            .learner_canonicalization
+            .as_ref()
+            .unwrap()
+            .from_commit,
+        reviewed
+    );
+    assert!(published.artifacts.contains(audit));
+    assert_eq!(
+        fs::read(fixture.project.join(&audit.path)).unwrap(),
+        audit_bytes
+    );
+    let handoff = published
+        .learning
+        .as_ref()
+        .unwrap()
+        .handoff
+        .as_ref()
+        .unwrap();
+    assert!(fixture.project.join(&handoff.path).is_file());
+
     assert!(ready.attempts[0].learning.as_ref().unwrap().is_succeeded());
     assert_ne!(ready.merge_candidates[0].candidate_commit, reviewed);
+    ready.merge_candidates[0]
+        .validate_advancement(&ready)
+        .unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn learner_retired_correction_retry_recovers_later_headless_run_without_draft() {
+    let fixture = VerificationRetirementFixture::new(true);
+    let reviewed = fixture.item().attempts[0]
+        .current_candidate_commit()
+        .unwrap()
+        .to_owned();
+    fixture.prepare_expertise_capture(&reviewed);
+    write_mock_claude(
+        &fixture.bin,
+        &learner_mock_script("{}").replace(
+            r#"  if [ -n "$DRAFT" ]; then"#,
+            r#"  exit 86
+  if [ -n "$DRAFT" ]; then"#,
+        ),
+    );
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .success();
+    assert!(
+        fixture.item().attempts[0]
+            .learning
+            .as_ref()
+            .unwrap()
+            .is_failed()
+    );
+    write_mock_claude(
+        &fixture.bin,
+        r#"#!/bin/sh
+set -eu
+test "$FLUENT_TASK_KIND" = learner
+mkdir -p .fluent/expertise
+echo learned > .fluent/expertise/history.md
+"#,
+    );
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .env("FLUENT_TEST_INTERRUPT_LEARNER_CAPTURE_PUBLICATION", "1")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "injected interruption before Learner publication",
+        ));
+    let interrupted = fixture.item();
+    assert_eq!(interrupted.attempts[0].learning.as_ref().unwrap().runs, 2);
+    let retired = fixture.writer();
+    let successor = git_head(&fixture._workspace.workspace);
+    write_mock_claude(&fixture.bin, "#!/bin/sh\nexit 93\n");
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("is ready"));
+    let ready = fixture.item();
+    assert_eq!(ready.attempts[0].learning.as_ref().unwrap().runs, 2);
+    assert_eq!(ready.merge_candidates[0].candidate_commit, successor);
+    assert_eq!(fixture.writer(), retired);
+    let handoff = ready.attempts[0]
+        .learning
+        .as_ref()
+        .unwrap()
+        .handoff
+        .as_ref()
+        .unwrap();
+    let handoff: fluent::follow_up::LearnerHandoffV1 =
+        serde_json::from_slice(&fs::read(fixture.project.join(&handoff.path)).unwrap()).unwrap();
+    assert!(handoff.follow_ups.is_empty());
+    assert_eq!(handoff.learning.expertise.len(), 1);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+#[serial]
+fn learner_retired_correction_retry_recovers_settled_native_task() {
+    use fluent::content::ContentResolver;
+    use fluent::native_agent::claude::{ClaudeNativeTask, with_native_launcher_for_test};
+    use fluent::terminal_sessions::TerminalSession;
+    use fluent::work_attempt_loop::{WorkAttemptRunConfig, run_attempt};
+    use fluent::work_model::*;
+
+    fn capture(task: ClaudeNativeTask<'_>) -> anyhow::Result<()> {
+        assert_eq!(task.identity.role, "learner");
+        let mut child = std::process::Command::new("/bin/sleep");
+        child.arg("1");
+        let mut session = TerminalSession::start_owned_fixture(task.identity, child, || Ok(()))?;
+        session.finish()?;
+        let expertise = task.workspace.join(".fluent/expertise");
+        fs::create_dir_all(&expertise)?;
+        fs::write(expertise.join("native.md"), "Native capture")?;
+        Ok(())
+    }
+
+    let fixture = VerificationRetirementFixture::new(true);
+    let work = VerificationRetirementFixture::WORK;
+    let store = WorkModelStore::new(&fixture.project);
+    let reviewed = fixture.item().attempts[0]
+        .current_candidate_commit()
+        .unwrap()
+        .to_owned();
+    fixture.settle_reviews_before_capture(&reviewed);
+    store
+        .mutate_work_item(work, |item| {
+            let attempt = &mut item.attempts[0];
+            attempt.terminal_mode = TerminalMode::Native;
+            attempt.coder_mapping.write.model = "sonnet".into();
+            attempt.coder_mapping.write.effort = Some("low".into());
+            Ok(())
+        })
+        .unwrap();
+    write_mock_executable(
+        &fixture.bin,
+        "claude",
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo '2.1.295 (Claude Code)' ;;
+  --help) echo '--settings --setting-sources --resume --effort' ;;
+  auth) echo '{"loggedIn":true}' ;;
+  *) exit 93 ;;
+esac
+"#,
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    let interrupt = "FLUENT_TEST_INTERRUPT_LEARNER_CAPTURE_PUBLICATION";
+    unsafe {
+        std::env::set_var("PATH", mock_path(&fixture.bin));
+        std::env::set_var(interrupt, "1");
+    }
+    let first = with_native_launcher_for_test(capture, || {
+        run_attempt(WorkAttemptRunConfig {
+            project_root: &fixture.project,
+            store: &store,
+            work_item_id: work,
+            attempt_id: "attempt-1",
+            resolver: &ContentResolver::new(Some(&fixture.project)),
+            extra_args: &[],
+            no_sandbox: false,
+            tester_no_sandbox: false,
+            resume_cancellation_requested_at: None,
+            coder_mapping_inputs: None,
+        })
+    });
+    unsafe {
+        std::env::remove_var(interrupt);
+        std::env::set_var("PATH", path);
+    }
+    let error = first.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected interruption before Learner publication"),
+        "{error:#}"
+    );
+    let interrupted = fixture.item();
+    let attempt = &interrupted.attempts[0];
+    let task = attempt
+        .tasks
+        .iter()
+        .find(|task| task.kind == TaskKind::Learn)
+        .unwrap();
+    assert_eq!(task.status, TaskStatus::Complete);
+    assert!(attempt.learning.as_ref().unwrap().is_in_progress());
+    assert!(interrupted.merge_candidates[0].ready_at.is_none());
+    let area = fixture
+        .project
+        .join(&task.artifact_area.as_ref().unwrap().path);
+    let receipt = area.join("execution-receipt");
+    let original_receipt = fs::read(&receipt).unwrap();
+    let execution = fs::read(area.join("execution.json")).unwrap();
+    let retired = fixture.writer();
+
+    fs::write(&receipt, b"invalid receipt").unwrap();
+    fixture
+        .command("run")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("receipt"));
+    assert_eq!(fixture.item(), interrupted);
+    fs::write(&receipt, &original_receipt).unwrap();
+    fixture
+        .command("run")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("is ready"));
+    let ready = fixture.item();
+    let learn_tasks: Vec<_> = ready.attempts[0]
+        .tasks
+        .iter()
+        .filter(|task| task.kind == TaskKind::Learn)
+        .collect();
+    assert_eq!(learn_tasks, vec![task]);
+    assert_eq!(ready.attempts[0].learning.as_ref().unwrap().runs, 1);
+    assert_eq!(fixture.writer(), retired);
+    assert_eq!(fs::read(&receipt).unwrap(), original_receipt);
+    assert_eq!(fs::read(area.join("execution.json")).unwrap(), execution);
     ready.merge_candidates[0]
         .validate_advancement(&ready)
         .unwrap();
@@ -67558,6 +67853,7 @@ fn learner_retired_correction_retry_reaches_landing() {
         false,
         false,
         "main",
+        false,
     );
     let work = VerificationRetirementFixture::WORK;
     let store = WorkModelStore::new(&fixture.project);
@@ -67584,6 +67880,23 @@ fn learner_retired_correction_retry_reaches_landing() {
     let workspace = &fixture._workspace.workspace;
     let successor = git_head(workspace);
     assert_ne!(successor, reviewed);
+    // Exercise the same proposed pointer change directly at split-store
+    // publication while the real audit, assignments and gate still exist.
+    let mut proposal = interrupted.clone();
+    let proposed_attempt = &mut proposal.attempts[0];
+    proposed_attempt.learning = Some(AttemptLearning::handoff_pending(1));
+    let source = proposed_attempt.latest_materialized_write_index().unwrap();
+    let output = proposed_attempt.tasks[source].output.as_mut().unwrap();
+    output.commit.clone_from(&successor);
+    output.learner_canonicalization = Some(LearnerCommitCanonicalization {
+        from_commit: reviewed.clone(),
+        to_commit: successor.clone(),
+    });
+    proposal.merge_candidates[0]
+        .candidate_commit
+        .clone_from(&successor);
+    proposal.validate().unwrap();
+
     let retired = fixture.writer();
     let results = fs::read(&fixture.results).unwrap();
     let audit_path = fixture.project.join(
@@ -67601,6 +67914,19 @@ fn learner_retired_correction_retry_reaches_landing() {
         "learner/runs/run-1/candidate-gate.json",
     ));
     let proof = fs::read(&gate).unwrap();
+    let proof_edit = store.mutate_work_item(work, |item| {
+        item.attempts[0]
+            .artifacts
+            .retain(|artifact| !artifact.producer_id.starts_with("learner-candidate-gate:"));
+        Ok(())
+    });
+    assert!(
+        proof_edit
+            .unwrap_err()
+            .to_string()
+            .contains("retained Learner historical proof changed")
+    );
+    assert_eq!(fixture.item(), interrupted);
 
     write_mock_claude(
         &fixture.bin,
@@ -67608,7 +67934,48 @@ fn learner_retired_correction_retry_reaches_landing() {
 exit 93
 ",
     );
+    let mut changed_bytes = proof.clone();
+    changed_bytes.push(b'\n');
+    fs::write(&gate, &changed_bytes).unwrap();
+    let error = store.write_work_item(&proposal).unwrap_err().to_string();
+    assert!(
+        error.contains("differs from its recorded digest"),
+        "{error}"
+    );
+    assert_eq!(fixture.item(), interrupted);
+
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("differs from its recorded digest"));
+    assert_eq!(fixture.item(), interrupted);
+    fs::write(&gate, &proof).unwrap();
+
+    for replacement in [None, Some([audit.as_slice(), b"\n"].concat())] {
+        match replacement {
+            Some(bytes) => fs::write(&audit_path, bytes).unwrap(),
+            None => fs::remove_file(&audit_path).unwrap(),
+        }
+        let error = store.write_work_item(&proposal).unwrap_err().to_string();
+        assert!(error.contains("verification retirement audit"), "{error}");
+        assert_eq!(fixture.item(), interrupted);
+        fixture
+            .command("run")
+            .arg("--no-sandbox")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("retirement"));
+        assert_eq!(fixture.item(), interrupted);
+        assert!(fixture.item().merge_candidates[0].ready_at.is_none());
+        fs::write(&audit_path, &audit).unwrap();
+    }
     fs::remove_file(&gate).unwrap();
+    let error = store.write_work_item(&proposal).unwrap_err().to_string();
+    assert!(error.contains("candidate-gate.json"), "{error}");
+    assert_eq!(fixture.item(), interrupted);
+
     fixture
         .command("run")
         .arg("--no-sandbox")
@@ -67637,6 +68004,19 @@ exit 93
         .stderr(predicate::str::contains("execution-receipt"));
     assert_eq!(fixture.item(), interrupted);
     fs::write(&receipt, original_receipt).unwrap();
+    let draft = gate.with_file_name("submitted-draft.json");
+    let original_draft = fs::read(&draft).unwrap();
+    fs::remove_file(&draft).unwrap();
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "submitted draft differs from its recorded proof",
+        ));
+    assert_eq!(fixture.item(), interrupted);
+    fs::write(&draft, original_draft).unwrap();
 
     fixture
         .command("run")
