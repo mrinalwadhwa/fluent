@@ -741,6 +741,11 @@ fn resume_checked(
         bail!("Work Item {id:?} not found");
     }
     let snapshot = WorkModelStore::new(project_root).read_work_item_snapshot(id)?;
+    crate::lifecycle_recovery::verification_retirement::resume_ready(
+        project_root,
+        &snapshot,
+        attempt_id,
+    )?;
     let context_retry_ready = crate::recovery_contracts::context_retry::resume_ready(
         project_root,
         &snapshot,
@@ -1396,6 +1401,11 @@ fn ensure_resume_eligible(
     crate::host_evidence::ensure_owned_host_resume_ready_for_item(project_root, item, attempt)?;
     #[cfg(test)]
     crate::test_lock_probe::reach("queue-lifecycle", id, "resume", "EVIDENCE");
+    let verification_retirement = crate::lifecycle_recovery::verification_retirement::resume_ready(
+        project_root,
+        item,
+        attempt_id,
+    )?;
     let allows_planned_approach_correction =
         crate::recovery_contracts::validate_planning_resume_for_queue(project_root, item, attempt)?;
     let candidate_ancestry_repair = known_candidate_ancestry_repair
@@ -1472,7 +1482,7 @@ fn ensure_resume_eligible(
         ensure_attempt_resume_ready(
             attempt,
             legacy_review_evidence_round_cap || completed_recheck_evidence_round_cap,
-            allows_planned_approach_correction,
+            allows_planned_approach_correction || verification_retirement,
         )?;
         if attempt.is_uncertain_review_pause() {
             crate::lifecycle_recovery::inspect_uncertain_review_recovery(

@@ -1006,7 +1006,7 @@ pub(crate) fn accepted_writer_retirement_findings(
     project_root: &Path,
     attempt: &work_model::Attempt,
     findings: &[&work_model::WriterCompletionFinding],
-) -> Result<Option<Vec<AcceptedVerificationFinding>>> {
+) -> Result<Vec<AcceptedVerificationFinding>> {
     let now = crate::check_applicability::evaluation_time();
     let canonical = assess_canonical_checks_at(project_root, attempt, now)?;
     let results_path = canonical
@@ -1045,7 +1045,7 @@ pub(crate) fn accepted_writer_retirement_findings(
             .filter(|index| failed_test_covered_by_accepted_command(&commands, &[*index], test))
             .collect::<Vec<_>>();
         let [index] = indexes.as_slice() else {
-            return Ok(None);
+            continue;
         };
         let check = canonical
             .checks
@@ -1077,7 +1077,7 @@ pub(crate) fn accepted_writer_retirement_findings(
         });
         if let Some(recovery) = latest {
             if recovery.state != EvidenceRecoveryState::Complete {
-                return Ok(None);
+                continue;
             }
             validate_required_check_acceptance_at(project_root, attempt, check, now)?;
             let target = &recovery.targets[0];
@@ -1093,7 +1093,17 @@ pub(crate) fn accepted_writer_retirement_findings(
                 "accepted Tests Review bytes changed"
             );
             proof.push(review);
-            proof.push(bound_recovery_artifact(project_root, &target.prior_review_artifact)?.0);
+            let source = bound_recovery_artifact(project_root, &target.prior_review_artifact)?.0;
+            anyhow::ensure!(
+                snapshot_path(&attempt.work_item_id, &attempt.id, &source.digest)? == source.path
+                    && snapshot_path(
+                        &attempt.work_item_id,
+                        &attempt.id,
+                        &recovery.attachment.digest
+                    )? == recovery.attachment.snapshot_path,
+                "accepted verification evidence lost its content-addressed binding"
+            );
+            proof.push(source);
             proof.push(BoundRecheckArtifact {
                 path: recovery.attachment.snapshot_path.clone(),
                 digest: recovery.attachment.digest.clone(),
@@ -1122,11 +1132,11 @@ pub(crate) fn accepted_writer_retirement_findings(
                             })
                     })
             }) {
-                return Ok(None);
+                continue;
             }
             proof.extend(replacement.iter().cloned());
         } else {
-            return Ok(None);
+            continue;
         }
         anyhow::ensure!(
             !canonical.has_integrity_blockers && canonical.accepted.contains(index),
@@ -1143,7 +1153,7 @@ pub(crate) fn accepted_writer_retirement_findings(
             resolved.push(accepted);
         }
     }
-    Ok(Some(resolved))
+    Ok(resolved)
 }
 
 pub(crate) fn failed_test_covered_by_accepted_command(

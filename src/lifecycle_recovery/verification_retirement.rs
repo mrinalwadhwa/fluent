@@ -38,7 +38,9 @@ struct RetirementAudit {
     candidate_commit: String,
     stop: AttemptCancellation,
     stop_transition: u64,
+    stop_resume_transition: Option<u64>,
     resumed_at: String,
+    recorded_at: String,
     writers: Vec<RetiredWriter>,
     obligations: Vec<AcceptedVerificationFinding>,
 }
@@ -140,13 +142,34 @@ fn execution_binding(
     Ok(binding)
 }
 
+fn is_bound_evidence_resume(
+    transition: &DurableWorkTransition,
+    obligations: &[AcceptedVerificationFinding],
+) -> bool {
+    transition.origin == DurableTransitionOrigin::External
+        && transition.old_state.as_deref() == Some("needs-user")
+        && transition.new_state == "reviewing"
+        && obligations.iter().any(|obligation| {
+            transition.reason.as_deref()
+                == Some(&format!(
+                    "attach evidence for required check {}",
+                    obligation.check_id
+                ))
+                && obligation.proof.iter().any(|binding| {
+                    transition.evidence_ref.as_deref() == Some(binding.path.as_str())
+                })
+        })
+}
+
 fn canceled_writer(
     project: &Path,
     item: &WorkItem,
     attempt: &Attempt,
     task: &Task,
     current_stop: &DurableWorkTransition,
+    obligations: &[AcceptedVerificationFinding],
     resumed_at: &str,
+    recorded_at: &str,
 ) -> Result<RetiredWriter> {
     let mut history = transitions_for(item, "task", &task.id).rev();
     let latest = history
@@ -180,26 +203,41 @@ fn canceled_writer(
             transition.sequence < settlement.sequence && transition.new_state == "needs-user"
         })
         .context("verification Writer settlement has no preceding Attempt stop")?;
+    let predecessor_resume = resume
+        .filter(|resume| resume.sequence < current_stop.sequence)
+        .or_else(|| {
+            transitions_for(item, "attempt", &attempt.id).find(|transition| {
+                settlement.sequence < transition.sequence
+                    && transition.sequence < current_stop.sequence
+                    && is_bound_evidence_resume(transition, obligations)
+            })
+        });
     ensure!(
         cancellation.origin == DurableTransitionOrigin::AttemptExecutor
             && cancellation.sequence <= current_stop.sequence
-            && (cancellation.sequence == current_stop.sequence
-                || resume.is_some_and(|resume| resume.sequence < current_stop.sequence))
+            && (cancellation.sequence == current_stop.sequence || predecessor_resume.is_some())
             && timestamp(&cancellation.occurred_at)? <= timestamp(&settlement.occurred_at)?
             && timestamp(&settlement.occurred_at)? <= timestamp(resumed_at)?,
         "verification Writer settlement does not belong to the current or a resumed predecessor stop"
     );
-    let mut after = task.clone();
-    after.status = TaskStatus::Superseded;
-    after.completed_at.get_or_insert_with(|| resumed_at.into());
+    let after = superseded(task, recorded_at);
     Ok(RetiredWriter {
         before: task.clone(),
         after,
         cancellation_transition: cancellation.sequence,
         settlement_transition: settlement.sequence,
-        predecessor_resume_transition: resume.map(|transition| transition.sequence),
+        predecessor_resume_transition: resume
+            .or(predecessor_resume)
+            .map(|transition| transition.sequence),
         execution: execution_binding(project, item, attempt, task, settlement)?,
     })
+}
+
+fn superseded(task: &Task, resumed_at: &str) -> Task {
+    let mut after = task.clone();
+    after.status = TaskStatus::Superseded;
+    after.completed_at.get_or_insert_with(|| resumed_at.into());
+    after
 }
 
 fn inspect(
@@ -207,7 +245,7 @@ fn inspect(
     item: &WorkItem,
     id: &str,
     authorized_stop: Option<&str>,
-    resumed_at: &str,
+    recorded_at: &str,
 ) -> Result<Option<RetirementAudit>> {
     let attempt = attempt_in(item, id)?;
     let Some((source_index, source)) = attempt
@@ -249,7 +287,7 @@ fn inspect(
     };
     if !matches!(
         attempt.status,
-        AttemptStatus::NeedsUser | AttemptStatus::Planned
+        AttemptStatus::NeedsUser | AttemptStatus::Planned | AttemptStatus::Reviewing
     ) {
         return Ok(None);
     }
@@ -257,14 +295,44 @@ fn inspect(
         .iter()
         .flat_map(|task| &task.writer_correction_assignment.as_ref().unwrap().findings)
         .collect::<Vec<_>>();
-    let Some(obligations) =
-        verification_assessment::accepted_writer_retirement_findings(project, attempt, &findings)?
-    else {
+    let obligations =
+        verification_assessment::accepted_writer_retirement_findings(project, attempt, &findings)?;
+    let tasks = tasks
+        .into_iter()
+        .filter(|task| {
+            task.writer_correction_assignment
+                .as_ref()
+                .unwrap()
+                .findings
+                .iter()
+                .all(|finding| {
+                    obligations
+                        .iter()
+                        .any(|accepted| accepted.finding_id == finding.id)
+                })
+        })
+        .collect::<Vec<_>>();
+    if tasks.is_empty() {
         return Ok(None);
-    };
+    }
+    let obligations = obligations
+        .into_iter()
+        .filter(|accepted| {
+            tasks.iter().any(|task| {
+                task.writer_correction_assignment
+                    .as_ref()
+                    .unwrap()
+                    .findings
+                    .iter()
+                    .any(|finding| finding.id == accepted.finding_id)
+            })
+        })
+        .collect::<Vec<_>>();
 
+    item.ensure_not_abandoned()?;
+    item.ensure_execution_ready()?;
     ensure!(
-        item.latest_attempt_id().as_deref() == Some(id)
+        item.latest_attempt_id() == Some(id)
             && !item
                 .merge_candidates
                 .iter()
@@ -281,17 +349,13 @@ fn inspect(
             .context("current stop is unsettled")?,
     )?;
     let requested = timestamp(&stop.requested_at)?;
+    let resumed_at = stop.resumed_at.as_deref().unwrap_or(recorded_at);
     let resumed = timestamp(resumed_at)?;
     ensure!(
-        requested <= settled && settled <= resumed,
+        requested <= settled && settled <= resumed && resumed <= timestamp(recorded_at)?,
         "invalid cancellation times"
     );
-    if let Some(previous_resume) = &stop.resumed_at {
-        ensure!(
-            previous_resume == resumed_at && attempt.status == AttemptStatus::Planned,
-            "verification retirement requires an already-resumed Planned predecessor"
-        );
-    } else {
+    if stop.resumed_at.is_none() {
         ensure!(
             authorized_stop == Some(stop.requested_at.as_str())
                 && attempt.status == AttemptStatus::NeedsUser
@@ -311,20 +375,22 @@ fn inspect(
         current_stop.origin == DurableTransitionOrigin::AttemptExecutor,
         "verification cancellation has the wrong origin"
     );
-    if stop.resumed_at.is_some() {
-        ensure!(
-            transitions_for(item, "attempt", id)
-                .next_back()
-                .is_some_and(|transition| {
-                    transition.sequence > current_stop.sequence
-                        && transition.origin == DurableTransitionOrigin::AttemptExecutor
-                        && transition.old_state.as_deref() == Some("needs-user")
-                        && transition.new_state == "planned"
-                        && timestamp(&transition.occurred_at).is_ok_and(|at| resumed <= at)
-                }),
-            "verification retirement predecessor has no matching Attempt resume"
-        );
-    }
+    let stop_resume_transition = if stop.resumed_at.is_some() {
+        let resume = transitions_for(item, "attempt", id)
+            .find(|transition| {
+                transition.sequence > current_stop.sequence
+                    && timestamp(&transition.occurred_at).is_ok_and(|at| resumed <= at)
+                    && (is_bound_evidence_resume(transition, &obligations)
+                        || (attempt.status == AttemptStatus::Planned
+                            && transition.origin == DurableTransitionOrigin::AttemptExecutor
+                            && transition.old_state.as_deref() == Some("needs-user")
+                            && transition.new_state == "planned"))
+            })
+            .context("verification retirement predecessor has no matching Attempt resume")?;
+        Some(resume.sequence)
+    } else {
+        None
+    };
     ensure!(
         attempt.tasks.iter().all(
             |task| !crate::lease::is_leased(&crate::lease::task_lock_path(
@@ -352,7 +418,8 @@ fn inspect(
             project, item, task, assignment,
         )?;
         ensure!(
-            assignment.source_candidate_commit == output.commit
+            assignment.origin == crate::work_model::WriterCorrectionAssignmentOrigin::Captured
+                && assignment.source_candidate_commit == output.commit
                 && assignment
                     .findings
                     .iter()
@@ -374,7 +441,9 @@ fn inspect(
             attempt,
             task,
             current_stop,
+            &obligations,
             resumed_at,
+            recorded_at,
         )?);
     }
     Ok(Some(RetirementAudit {
@@ -385,10 +454,22 @@ fn inspect(
         candidate_commit: output.commit.clone(),
         stop: stop.clone(),
         stop_transition: current_stop.sequence,
+        stop_resume_transition,
         resumed_at: resumed_at.into(),
+        recorded_at: recorded_at.into(),
         writers,
         obligations,
     }))
+}
+
+pub(crate) fn resume_ready(project: &Path, item: &WorkItem, id: &str) -> Result<bool> {
+    let attempt = attempt_in(item, id)?;
+    terminal_tasks(project, attempt)?;
+    let requested_at = attempt
+        .cancellation
+        .as_ref()
+        .map(|stop| stop.requested_at.as_str());
+    Ok(inspect(project, item, id, requested_at, &now_iso8601())?.is_some())
 }
 
 pub(crate) fn resume(
@@ -400,12 +481,9 @@ pub(crate) fn resume(
 ) -> Result<bool> {
     let item = store.read_work_item(work)?;
     let attempt = attempt_in(&item, id)?;
-    let resumed_at = attempt
-        .cancellation
-        .as_ref()
-        .and_then(|stop| stop.resumed_at.clone())
-        .unwrap_or_else(now_iso8601);
-    let Some(audit) = inspect(project, &item, id, authorized_stop, &resumed_at)? else {
+    terminal_tasks(project, attempt)?;
+    let recorded_at = now_iso8601();
+    let Some(audit) = inspect(project, &item, id, authorized_stop, &recorded_at)? else {
         return Ok(false);
     };
     let artifact = audit.artifact();
@@ -421,7 +499,7 @@ pub(crate) fn resume(
             attempt_id: id.into(),
             reason,
         };
-        let current = inspect(project, fresh, id, authorized_stop, &resumed_at)
+        let current = inspect(project, fresh, id, authorized_stop, &recorded_at)
             .map_err(|error| invalid(format!("{error:#}")))?;
         if current.as_ref() != Some(&audit) {
             return Err(invalid(
@@ -475,7 +553,7 @@ pub(crate) fn validate_publication(
                 base,
                 &attempt.id,
                 operation.authorization.as_deref(),
-                &audit.resumed_at,
+                &audit.recorded_at,
             )?
             .context("retirement journal has no eligible predecessor")?;
             let reference = expected.artifact();
@@ -488,14 +566,32 @@ pub(crate) fn validate_publication(
                         stop.requested_at == audit.stop.requested_at
                             && stop.settled_at == audit.stop.settled_at
                             && stop.resumed_at.as_ref() == Some(&audit.resumed_at)
-                    })
-                    && attempt.status == AttemptStatus::Planned,
+                    }),
                 "retirement journal no longer matches authorized inputs"
             );
             let mut expected = attempt_in(base, &attempt.id)?.clone();
             apply(&audit, &mut expected);
             ensure!(
-                attempt.tasks == expected.tasks
+                target.transitions.starts_with(&base.transitions)
+                    && audit.writers.iter().all(|writer| {
+                        target.transitions[base.transitions.len()..]
+                            .iter()
+                            .any(|transition| {
+                                transition.object_kind == "task"
+                                    && transition.object_id == writer.before.id
+                                    && transition.origin == DurableTransitionOrigin::AttemptExecutor
+                                    && transition.new_state == "superseded"
+                                    && transition.evidence_ref.as_deref()
+                                        == Some(file.path.as_str())
+                            })
+                    }),
+                "retirement journal lost its audited Superseded transitions"
+            );
+            ensure!(
+                attempt.status == expected.status
+                    && attempt.pause_kind == expected.pause_kind
+                    && attempt.pause_recovery == expected.pause_recovery
+                    && attempt.tasks == expected.tasks
                     && attempt.artifacts == expected.artifacts
                     && attempt.recovery_operations.len() == expected.recovery_operations.len() + 1
                     && expected
@@ -567,8 +663,13 @@ pub(crate) fn terminal_tasks(project: &Path, attempt: &Attempt) -> Result<BTreeS
         );
         for writer in &audit.writers {
             ensure!(
-                writer.after.status == TaskStatus::Superseded
-                    && writer.after.output.is_none()
+                writer.before.kind == TaskKind::Write
+                    && matches!(
+                        writer.before.status,
+                        TaskStatus::NeedsUser | TaskStatus::Planned
+                    )
+                    && writer.before.output.is_none()
+                    && writer.after == superseded(&writer.before, &audit.recorded_at)
                     && attempt.tasks.contains(&writer.after)
                     && tasks.insert(writer.after.id.clone()),
                 "verification retirement Task changed or was retired twice"

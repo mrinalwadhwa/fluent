@@ -1407,7 +1407,7 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
             .find(|attempt| attempt.id == config.attempt_id)
             .ok_or_else(|| anyhow::anyhow!("Attempt {:?} not found", config.attempt_id))?;
         attempt.ensure_not_canceled()?;
-        crate::lifecycle_recovery::verification_retirement::terminal_tasks(
+        let retired_writers = crate::lifecycle_recovery::verification_retirement::terminal_tasks(
             config.project_root,
             attempt,
         )?;
@@ -2115,7 +2115,7 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
             .next()
             .is_some()
             || final_tester_needs_reviews)
-            && (!has_open_review_round(attempt.tasks.as_slice())
+            && (!has_open_review_round(attempt.tasks.as_slice(), &retired_writers)
                 || (final_tester_needs_reviews
                     && !attempt.tasks.iter().any(|task| {
                         task.kind == TaskKind::Review
@@ -4112,10 +4112,13 @@ fn has_completed_write(tasks: &[Task]) -> bool {
         .any(|task| task.kind == TaskKind::Write && task.status == TaskStatus::Complete)
 }
 
-fn has_open_review_round(tasks: &[Task]) -> bool {
+fn has_open_review_round(
+    tasks: &[Task],
+    retired_writers: &std::collections::BTreeSet<String>,
+) -> bool {
     for task in tasks.iter().rev() {
         match task.kind {
-            TaskKind::Write => return false,
+            TaskKind::Write if !retired_writers.contains(&task.id) => return false,
             TaskKind::Review | TaskKind::Tester
                 if !matches!(task.status, TaskStatus::Complete | TaskStatus::Superseded) =>
             {
@@ -11074,6 +11077,19 @@ fn settle_passing_targeted_evidence_review(
             attempt.review_state = Some(AttemptReviewState::Passed);
             attempt.pause_kind = None;
         }
+        if recovery.required_check.as_ref().is_some_and(|check| {
+            matches!(
+                check.source,
+                crate::work_model::RequiredCheckSource::CanonicalTester { .. }
+            )
+        }) {
+            crate::lifecycle_recovery::verification_retirement::resume_ready(
+                project_root,
+                fresh,
+                attempt_id,
+            )
+            .map_err(|error| rejected(format!("{error:#}")))?;
+        }
         Ok(())
     })?;
     Ok(())
@@ -11226,6 +11242,20 @@ fn interpret_reviews(
                     &recovery,
                     &targeted,
                 )?;
+                if recovery.required_check.as_ref().is_some_and(|check| {
+                    matches!(
+                        check.source,
+                        crate::work_model::RequiredCheckSource::CanonicalTester { .. }
+                    )
+                }) {
+                    crate::lifecycle_recovery::verification_retirement::resume(
+                        project_root,
+                        store,
+                        &item.id,
+                        attempt_id,
+                        None,
+                    )?;
+                }
                 item = store.read_work_item(&item.id)?;
                 if let Some(crate::work_model::RequiredCheckSource::FailedLandingTester {
                     merge_candidate_id,
@@ -14159,7 +14189,7 @@ mod tests {
             },
         ];
 
-        assert!(!has_open_review_round(&tasks));
+        assert!(!has_open_review_round(&tasks, &Default::default()));
     }
 
     #[test]
