@@ -45,14 +45,28 @@ another `needs-user` outcome, and fail-closed mismatch cases.
 
 A current pre-land Learner failure uses the same explicit authorization even
 though the Attempt is complete and the scheduler recorded `blocked` rather than
-`needs-user`. Admit that recovery only when reviews passed, every Task is
-complete, the failed Learning disposition is relaunchable, exactly one pending
-unreviewed candidate remains clean at its recorded commit, and no Learner lease
-is live. Repeat the read-only inspection at claim, then let the Attempt loop
-repeat its reservation-time checks and retry only the Learner. Preserve the
-prior blocked dispatch, Tasks, review evidence, Tester evidence, and candidate.
-Reject a moved, dirty, reviewed, landed, or ambiguous candidate, or one with a
-live Learner run, without changing the queue.
+`needs-user`. Queue resume, including updates to an existing dispatch, and
+claim require a relaunchable Learning failure, exactly one pending unreviewed
+candidate clean at its recorded commit, and no live Learner owner. A settled
+native interruption whose Learning record is still in progress has a foreground
+recovery route through `fluent attempt run`.
+
+Complete Tasks and valid Superseded Tasks are eligible history. Either a native
+Learn Task or retained native execution evidence selects the native retry check.
+That check requires matching Task and settled execution history, passing ordinary
+reviews, and canonical Tester proof. The latest logical run must match a failed
+Learn Task, or a completed Learn Task when Fluent accepted its result and recorded
+a typed handoff publication failure. Missing native Task or execution evidence
+blocks retry. The older terminal-history check applies when both signals of
+native history are absent.
+
+Foreground retry bypasses ordinary review correction and checks eligibility again
+under the Learner lease before reserving a replacement. Reject changed proof or
+unrelated failed or incomplete Tasks before changing the queue or completed work.
+Retry only the Learner and preserve the prior blocked dispatch, Tasks, execution
+records, review and Tester evidence, and candidate. See
+[[learner-launch-proof-binds-task-and-generation]] and
+[[superseded-history-requires-recovery-provenance]].
 
 Apply the same boundary to a `candidate-gate` pause. When gate evidence says
 the candidate was rejected, one explicit resume may plan one corrective Writer
@@ -84,8 +98,7 @@ preallocate later empty run directories, but any later directory containing
 evidence makes the compatibility state ambiguous and non-resumable.
 The same read-only compatibility predicate must gate both enqueue and claim.
 Execution then normalizes the evidence to the post-Tester gate and changes the
-Work model in one fresh lock-held mutation. Every other complete Attempt remains
-non-resumable through the queue.
+Work model in one fresh lock-held mutation.
 
 Related: [[needs-user-not-terminal-for-cleanup]],
 [[next-action-guidance-is-an-executable-interface]],

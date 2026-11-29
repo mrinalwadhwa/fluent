@@ -96,6 +96,7 @@
 - [landed-status-separates-history-from-recovery](landed-status-separates-history-from-recovery.md) — Show merged Work from retained evidence history while keeping current recovery and verification for unmerged candidates
 - [landing-effect-lock-protects-cancellation](landing-effect-lock-protects-cancellation.md) — Serialize Attempt cancellation with landing intent publication and the target Git effect under a project-wide effect lock
 - [landing-recovery-tests-check-publication](landing-recovery-tests-check-publication.md) — Landing recovery tests must compare the retained intent with the published merge and its downstream effects
+- [learner-launch-proof-binds-task-and-generation](learner-launch-proof-binds-task-and-generation.md) — Bind retained native Learn execution to its managed Task path and launch generation before retrying
 - [lease-acquire-types-contention-vs-infrastructure](lease-acquire-types-contention-vs-infrastructure.md) — Lock/lease acquisition must return a typed result — only a non-blocking flock WouldBlock is a live peer (fail open); every other lock-path IO error propagates as a real failure
 - [lease-observers-serialize-probes](lease-observers-serialize-probes.md) — Serialize lease observers on the existing parent directory before probing ownership, and retain uncertainty on infrastructure errors
 - [legacy-evidence-compatibility-stays-isolated](legacy-evidence-compatibility-stays-isolated.md) — Recover historical evidence through a separate exact compatibility classifier that cannot weaken current execution rules
