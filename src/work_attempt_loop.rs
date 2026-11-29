@@ -12463,7 +12463,7 @@ fn read_work_item_or_not_found(store: &WorkModelStore, id: &str) -> Result<WorkI
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     mod native_observation_recovery {
@@ -31665,58 +31665,77 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
         }));
     }
 
-    #[test]
-    fn learner_successor_preserves_retired_correction_bindings() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let (store, project, _, reviewed) = make_learner_passing_fixture(tmp.path(), 1);
+    pub(crate) fn run_retired_capture_fixture(
+        tmp: &Path,
+    ) -> (WorkModelStore, PathBuf, WorkItem, WorkItem) {
+        let (store, project, _, reviewed) = make_learner_passing_fixture(tmp, 1);
+        let before = crate::work_model::seed_retired_capture_fixture(&store, &project, &reviewed);
         let outcome = run_pre_land_learner_outcome(&project, &store, &|request| {
+            let expertise = request.workspace_path.join(".fluent/expertise");
+            fs::create_dir_all(&expertise)?;
+            fs::write(expertise.join("history.md"), "Retain historical proof")?;
             write_valid_learner_draft(request);
             Ok(())
         });
-        assert!(matches!(
-            outcome,
-            WorkAttemptRunOutcome::MergeCandidateReady { .. }
-        ));
-        let mut item = store.read_work_item("work-1").unwrap();
-        let candidate = item.merge_candidates.pop().unwrap();
-        let candidate_id = candidate.id.clone();
-        let task_id = item.add_next_write_round("attempt-1", vec![]).unwrap();
-        item.merge_candidates.push(candidate);
-        let attempt = &mut item.attempts[0];
-        let writer_id = attempt.tasks[0].id.clone();
-        let correction = attempt.tasks.last_mut().unwrap();
-        correction.status = TaskStatus::Superseded;
-        correction.writer_correction_assignment =
-            Some(crate::work_model::WriterCorrectionAssignment {
-                schema_version: crate::work_model::WRITER_CORRECTION_ASSIGNMENT_SCHEMA_VERSION,
-                work_item_id: "work-1".into(),
-                attempt_id: "attempt-1".into(),
-                writer_task_id: task_id,
-                source_task_id: writer_id,
-                source_candidate_commit: reviewed.clone(),
-                source_task_inputs: Vec::new(),
-                evidence: Vec::new(),
-                findings: Vec::new(),
-                origin: crate::work_model::WriterCorrectionAssignmentOrigin::Captured,
-            });
-        let retired = correction.clone();
-        let mut original_writer = attempt.tasks[0].clone();
-
-        publish_learner_successor(&mut item, 0, 0, &candidate_id, "expertise".into());
-
-        let attempt = &item.attempts[0];
-        assert_eq!(attempt.tasks.last().unwrap(), &retired);
-        let output = attempt.tasks[0].output.as_ref().unwrap();
-        assert_eq!(
-            output.learner_canonicalization,
-            Some(LearnerCommitCanonicalization {
-                from_commit: reviewed,
-                to_commit: "expertise".into(),
-            }),
+        assert!(
+            matches!(outcome, WorkAttemptRunOutcome::MergeCandidateReady { .. }),
+            "{outcome:?}"
         );
-        original_writer.output = Some(output.clone());
-        assert_eq!(attempt.tasks[0], original_writer);
-        assert_eq!(item.merge_candidates[0].candidate_commit, output.commit);
+        let ready = store.read_work_item("work-1").unwrap();
+        (store, project, before, ready)
+    }
+
+    #[test]
+    fn learner_successor_preserves_retired_correction_bindings() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_, project, before, ready) = run_retired_capture_fixture(tmp.path());
+        let source = &before.attempts[0].tasks[0];
+        let retired = before.attempts[0].tasks.last().unwrap();
+        assert_eq!(retired.status, TaskStatus::Superseded);
+        let assignment = retired.writer_correction_assignment.as_ref().unwrap();
+        assert_eq!(
+            assignment.source_task_inputs[0].artifact,
+            source.input_artifacts[0]
+        );
+        assert_eq!(ready.attempts[0].tasks.last(), Some(retired));
+        assert_eq!(
+            ready.attempts[0].tasks[0].input_artifacts,
+            source.input_artifacts
+        );
+        let original = source.output.as_ref().unwrap();
+        let current = ready.attempts[0].tasks[0].output.as_ref().unwrap();
+        let candidate = &ready.merge_candidates[0];
+        assert_eq!(
+            current
+                .learner_canonicalization
+                .as_ref()
+                .unwrap()
+                .from_commit,
+            original.commit
+        );
+        assert_eq!(candidate.candidate_commit, current.commit);
+        assert_ne!(current.commit, original.commit);
+        assert!(candidate.ready_at.is_some());
+        assert!(ready.attempts[0].learning.as_ref().unwrap().is_succeeded());
+        candidate.validate_advancement(&ready).unwrap();
+        let artifact = before.attempts[0]
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.producer_id == "verification-writer-retirement")
+            .unwrap();
+        assert!(ready.attempts[0].artifacts.contains(artifact));
+        let (bound, _) =
+            crate::managed_artifact::bound_recovery_artifact(&project, &artifact.path).unwrap();
+        assert_eq!(
+            before.attempts[0].recovery_operations,
+            ready.attempts[0].recovery_operations
+        );
+        assert_eq!(
+            ready.attempts[0].recovery_operations[0]
+                .input_digest
+                .as_deref(),
+            Some(bound.digest.as_str())
+        );
     }
 
     #[test]

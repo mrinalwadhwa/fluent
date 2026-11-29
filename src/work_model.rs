@@ -14171,6 +14171,120 @@ pub fn from_json<T: for<'de> Deserialize<'de>>(content: &str) -> Result<T, serde
 }
 
 #[cfg(test)]
+pub(crate) fn seed_retired_capture_fixture(
+    store: &WorkModelStore,
+    project: &Path,
+    reviewed: &str,
+) -> WorkItem {
+    use crate::recovery_contracts::verification_retirement::{
+        RetiredWriter, RetirementAudit, superseded,
+    };
+
+    let mut item = store.read_work_item("work-1").unwrap();
+    let input = ArtifactRef {
+        producer_id: "fixture-input".into(),
+        path: work_artifact_path("work-1", "attempt-1", "retained-input.json"),
+    };
+    fs::write(project.join(&input.path), b"{}").unwrap();
+    let (bound, _) =
+        crate::managed_artifact::bound_recovery_artifact(project, &input.path).unwrap();
+    let source_input = WriterCorrectionAssignmentInput {
+        artifact: input.clone(),
+        digest: bound.digest,
+    };
+    item.attempts[0].tasks[0]
+        .input_artifacts
+        .push(input.clone());
+    let task_id = item
+        .add_next_write_round("attempt-1", vec![input.clone()])
+        .unwrap();
+    let attempt = &mut item.attempts[0];
+    let source_id = attempt.tasks[0].id.clone();
+    let correction = attempt.tasks.last_mut().unwrap();
+    let now = now_iso8601();
+    correction.status = TaskStatus::NeedsUser;
+    correction.writer_correction_assignment = Some(WriterCorrectionAssignment {
+        schema_version: WRITER_CORRECTION_ASSIGNMENT_SCHEMA_VERSION,
+        work_item_id: "work-1".into(),
+        attempt_id: "attempt-1".into(),
+        writer_task_id: task_id,
+        source_task_id: source_id.clone(),
+        source_candidate_commit: reviewed.to_owned(),
+        source_task_inputs: vec![source_input.clone()],
+        evidence: vec![source_input],
+        findings: vec![WriterCompletionFinding {
+            id: "finding:verification:tester-failure:retained".into(),
+            role: "verification".into(),
+            source: input.path,
+            requirement: "Retain the verified candidate".into(),
+        }],
+        origin: WriterCorrectionAssignmentOrigin::Captured,
+    });
+    let before = correction.clone();
+    let after = superseded(&before, &now);
+    let audit = RetirementAudit {
+        schema_version: 1,
+        work_item_id: item.id.clone(),
+        attempt_id: attempt.id.clone(),
+        source_writer_id: source_id,
+        candidate_commit: reviewed.to_owned(),
+        stop: AttemptCancellation {
+            requested_at: now.clone(),
+            settled_at: Some(now.clone()),
+            resumed_at: None,
+        },
+        stop_transition: 1,
+        stop_resume_transition: None,
+        resumed_at: now.clone(),
+        recorded_at: now.clone(),
+        writers: vec![RetiredWriter {
+            before,
+            after: after.clone(),
+            execution: BoundRecheckArtifact {
+                path: "fixture-execution.json".into(),
+                digest: String::new(),
+            },
+            cancellation_transition: 1,
+            settlement_transition: 2,
+            predecessor_resume_transition: None,
+        }],
+        obligations: Vec::new(),
+    };
+    let reference = audit.artifact();
+    let path = project.join(&reference.path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, serde_json::to_vec_pretty(&audit).unwrap()).unwrap();
+    let (bound, _) =
+        crate::managed_artifact::bound_recovery_artifact(project, &reference.path).unwrap();
+    let prior = item.clone();
+    let attempt = &mut item.attempts[0];
+    *attempt.tasks.last_mut().unwrap() = after;
+    attempt.artifacts.push(reference.clone());
+    attempt
+        .record_recovery_operation(&audit.request(&bound.digest), None)
+        .unwrap();
+    append_transition_ledger(
+        &prior,
+        &mut item,
+        &DurableTransitionMetadata {
+            origin: DurableTransitionOrigin::AttemptExecutor,
+            reason: Some(
+                crate::recovery_contracts::verification_retirement::TRANSITION_REASON.into(),
+            ),
+            evidence_ref: Some(reference.path),
+        },
+    );
+    item.validate().unwrap();
+    store.write_attempt_records(&item).unwrap();
+    write_json_file(
+        &store.work_item_path("work-1").unwrap(),
+        &WorkItemRecord::from(&item),
+    )
+    .unwrap();
+    store.read_work_item("work-1").unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -19038,6 +19152,40 @@ random banner prose that must be ignored
 
     #[test]
     fn learner_successor_rejects_unproven_historical_assignment() {
+        let capture = tempfile::TempDir::new().unwrap();
+        let (capture_store, project, _, verified) =
+            crate::work_attempt_loop::tests::run_retired_capture_fixture(capture.path());
+        let mut proposal = verified.clone();
+        proposal.title.push_str(" (publication probe)");
+        for producer in ["learner-candidate-gate:", "verification-writer-retirement"] {
+            let artifact = verified.attempts[0]
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.producer_id.starts_with(producer))
+                .unwrap();
+            let path = project.join(&artifact.path);
+            let original = fs::read(&path).unwrap();
+            for replacement in [None, Some([original.as_slice(), b"\n"].concat())] {
+                match replacement {
+                    Some(bytes) => fs::write(&path, bytes).unwrap(),
+                    None => fs::remove_file(&path).unwrap(),
+                }
+                let error = capture_store
+                    .write_work_item(&proposal)
+                    .unwrap_err()
+                    .to_string();
+                let diagnostic = if producer.starts_with("learner") {
+                    "Learner gate"
+                } else {
+                    "verification retirement audit"
+                };
+                assert!(error.contains(diagnostic), "{error}");
+                assert_eq!(capture_store.read_work_item("work-1").unwrap(), verified);
+                fs::write(&path, &original).unwrap();
+            }
+        }
+        capture_store.write_work_item(&proposal).unwrap();
+
         let tmp = tempfile::TempDir::new().unwrap();
         let (store, before) = persisted_writer_assignment_fixture(tmp.path());
         let mut successor = before.clone();
