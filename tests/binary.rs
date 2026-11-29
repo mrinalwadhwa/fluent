@@ -65600,6 +65600,458 @@ fn native_recheck_proof_binds_parallel_supervisor_positions() {
     }));
 }
 
+#[cfg(all(target_os = "macos", feature = "test-support"))]
+fn exercise_permission_bearing_native_recheck() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = NativeRecheckFixture::configured(&tmp, None, true);
+    let (id, area) = fixture.run(&fixture.source, "partial");
+    let original_attempt = fixture.attempt();
+    let rejected = fluent::verification_assessment::assess_current_verification(
+        &fixture.project,
+        &original_attempt,
+    )
+    .unwrap_err();
+    assert!(
+        rejected
+            .to_string()
+            .contains("production macOS Seatbelt launch")
+    );
+
+    let source = read_json_path(&fixture.source);
+    let recheck = read_json_path(&area.join("tester-results.json"));
+    let source_id = source["commands"][0]["permission_receipt_id"]
+        .as_str()
+        .unwrap();
+    let recheck_id = recheck["commands"][0]["permission_receipt_id"]
+        .as_str()
+        .unwrap();
+    assert_ne!(source_id, recheck_id);
+    let authority = PathBuf::from(std::env::var_os("FLUENT_TEST_TESTER_PERMISSION_STORE").unwrap());
+    let source_path = authority.join(source_id);
+    let protected = authority.join(recheck_id);
+    let raw_copy = area.join("commands/0-permission-receipt.json");
+
+    let untouched = fs::read(&raw_copy).unwrap();
+    assert_eq!(untouched, fs::read(&protected).unwrap());
+    let registered = fixture.proof(&id);
+    let mut proof = read_json_path(&registered);
+    let relative = raw_copy
+        .strip_prefix(&fixture.project)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let binding = proof["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|binding| binding["path"] == relative)
+        .expect("native proof must bind the untouched permission receipt");
+    assert_eq!(
+        binding["digest"],
+        format!("sha256:{:x}", Sha256::digest(&untouched))
+    );
+
+    // The test-support launcher deliberately emits untrusted synthetic
+    // receipts. Model protected production receipts using the observed
+    // outputs and approval, then assess the resulting historical fixture.
+    for (host, copy) in [
+        (
+            &source_path,
+            fixture
+                .source
+                .with_file_name("commands")
+                .join("0-permission-receipt.json"),
+        ),
+        (&protected, raw_copy.clone()),
+    ] {
+        let mut claims = read_json_path(host);
+        assert_eq!(claims["execution_mode"], "synthetic");
+        claims["execution_mode"] = serde_json::json!("macos-seatbelt");
+        let bytes = serde_json::to_vec_pretty(&claims).unwrap();
+        fs::write(host, &bytes).unwrap();
+        fs::write(copy, bytes).unwrap();
+    }
+    let source_bytes = fs::read(&source_path).unwrap();
+    let original = fs::read(&raw_copy).unwrap();
+    binding["digest"] = serde_json::json!(format!("sha256:{:x}", Sha256::digest(&original)));
+    let bytes = serde_json::to_vec_pretty(&proof).unwrap();
+    let sealed = registered.with_file_name(format!("{:x}.json", Sha256::digest(&bytes)));
+    fs::write(&sealed, bytes).unwrap();
+    let mut attempt = original_attempt;
+    let registration = attempt
+        .artifacts
+        .iter_mut()
+        .find(|artifact| {
+            Path::new(&artifact.path) == registered.strip_prefix(&fixture.project).unwrap()
+        })
+        .unwrap();
+    registration.path = sealed
+        .strip_prefix(&fixture.project)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .into();
+
+    assert_eq!(fixture.defects(&attempt), ["b", "c"]);
+    fs::remove_file(protected).unwrap();
+    assert_eq!(fixture.defects(&attempt), ["a", "b", "c"]);
+    assert_eq!(fs::read(source_path).unwrap(), source_bytes);
+    assert_eq!(fs::read(raw_copy).unwrap(), original);
+}
+
+#[test]
+fn native_recheck_proof_rejects_invalid_bindings() {
+    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    {
+        if std::env::var_os("FIXTURE_PROOF_PERMISSION_JOURNEY").is_some() {
+            exercise_permission_bearing_native_recheck();
+            return;
+        }
+        let child = TempDir::new().unwrap();
+        let launcher = child.path().join("approved-launcher");
+        write_recheck_profile_launcher(&launcher);
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_recheck_proof_rejects_invalid_bindings",
+                "--nocapture",
+            ])
+            .env("FIXTURE_PROOF_PERMISSION_JOURNEY", "1")
+            .env(
+                "FLUENT_TEST_TESTER_PERMISSION_STORE",
+                child.path().canonicalize().unwrap().join("authority"),
+            )
+            .env("FLUENT_TEST_FOCUSED_EVIDENCE_SANDBOX_EXEC", launcher)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    #[cfg(feature = "test-support")]
+    {
+        let tmp = TempDir::new().unwrap();
+        let fixture = NativeRecheckFixture::new(&tmp);
+        fixture.run(&fixture.source, "partial");
+        assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+        let barrier = tmp.path().join("substitute-generation");
+        let (id, area, mut runner) = fixture.extracting_recheck(&barrier);
+        let path = area.join("execution.json");
+        let mut running = read_json_path(&path);
+        let replacement = "0123456789abcdef0123456789abcdef";
+        running["launch_generation"] = serde_json::json!(replacement);
+        write_json_path(&path, &running);
+        fs::write(
+            area.join("execution-receipt"),
+            format!(
+                "2 {replacement} {:010}\n",
+                running["leader_pid"].as_u64().unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(barrier.with_extension("read"), b"").unwrap();
+        fs::write(barrier.with_extension("finish"), b"").unwrap();
+        let output = runner.wait_with_output().unwrap();
+        assert!(
+            !output.status.success(),
+            "forged running identity must fail settlement"
+        );
+        let attempt = fixture.attempt();
+        assert!(
+            !attempt
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.producer_id == id
+                    && artifact.path.contains("/native-recheck-proofs/"))
+        );
+        assert_eq!(fixture.defects(&attempt), ["b", "c"]);
+    }
+
+    let indexed_root = TempDir::new().unwrap();
+    let indexed = NativeRecheckFixture::with_repeated_harness(&indexed_root, Some(true));
+    indexed.run(&indexed.source, "partial");
+    assert_eq!(indexed.defects(&indexed.attempt()), ["b", "c"]);
+    let bad_root = TempDir::new().unwrap();
+    let bad = NativeRecheckFixture::with_repeated_harness(&bad_root, Some(true));
+    let (bad_id, _) = bad.run(&bad.source, "invalid-index");
+    assert!(bad.proof(&bad_id).is_file());
+    assert_eq!(bad.defects(&bad.attempt()), ["a", "b", "c"]);
+    let tmp = TempDir::new().unwrap();
+    let fixture = NativeRecheckFixture::new(&tmp);
+    let (id, area) = fixture.run(&fixture.source, "partial");
+    for path in [
+        fixture.source.clone(),
+        fixture.proof(&id),
+        area.join("tester-results.json"),
+        area.join("failed-command-recheck.json"),
+        area.join("canonical-run.json"),
+        area.join("commands.json"),
+        area.join("commands/0-stdout.log"),
+        area.join("commands/0-stderr.log"),
+        area.join("execution.json"),
+        area.join("execution-receipt"),
+    ] {
+        assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"], "{path:?}");
+        let saved = fs::read(&path).unwrap();
+        let mut changed = saved.clone();
+        changed.push(b' ');
+        fs::write(&path, changed).unwrap();
+        assert_eq!(
+            fixture.defects(&fixture.attempt()),
+            ["a", "b", "c"],
+            "{path:?}"
+        );
+        fs::write(&path, saved).unwrap();
+    }
+
+    let results = area.join("tester-results.json");
+    let manifest = area.join("canonical-run.json");
+    let mapping = area.join("failed-command-recheck.json");
+    let execution = area.join("execution.json");
+    let result_bytes = fs::read(&results).unwrap();
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    let mapping_bytes = fs::read(&mapping).unwrap();
+    let execution_bytes = fs::read(&execution).unwrap();
+    // Rewrite semantically meaningful fields even if the raw records agree.
+    for (path, original, field, replacement) in [
+        (
+            &results,
+            &result_bytes,
+            "/candidate_commit",
+            serde_json::json!("different-candidate"),
+        ),
+        (
+            &results,
+            &result_bytes,
+            "/tests/0/identity/name",
+            serde_json::json!("different-assertion"),
+        ),
+        (
+            &mapping,
+            &mapping_bytes,
+            "/failed_command_indexes/0",
+            serde_json::json!(1),
+        ),
+        (
+            &manifest,
+            &manifest_bytes,
+            "/config_digest",
+            serde_json::json!("sha256:other-config"),
+        ),
+        (
+            &manifest,
+            &manifest_bytes,
+            "/extractor_digest",
+            serde_json::json!("sha256:other-extractor"),
+        ),
+        (
+            &manifest,
+            &manifest_bytes,
+            "/permission_receipts",
+            serde_json::json!(["receipt-fake.json"]),
+        ),
+        (
+            &execution,
+            &execution_bytes,
+            "/launch_generation",
+            serde_json::json!("0123456789abcdef0123456789abcdef"),
+        ),
+    ] {
+        assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"], "{field}");
+        let mut value: serde_json::Value = serde_json::from_slice(original).unwrap();
+        if let Some(slot) = value.pointer_mut(field) {
+            *slot = replacement;
+        } else {
+            assert_eq!(field, "/permission_receipts");
+            value["permission_receipts"] = replacement;
+        }
+        fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        assert_eq!(
+            fixture.defects(&fixture.attempt()),
+            ["a", "b", "c"],
+            "{field}"
+        );
+        fs::write(path, original).unwrap();
+    }
+
+    // Recompute the receipt and artifact addresses in a fixture snapshot so
+    // the semantic validators, rather than the content-address check, decide.
+    let registered = fixture.proof(&id);
+    let original_proof = read_json_path(&registered);
+    for (artifact, field, replacement) in [
+        (None, "/candidate_commit", serde_json::json!("other")),
+        (None, "/original_command_indexes/0", serde_json::json!(1)),
+        (
+            None,
+            "/command_children/0/child/record/launch_generation",
+            serde_json::json!("0123456789abcdef0123456789abcdef"),
+        ),
+        (
+            Some(&manifest),
+            "/config_digest",
+            serde_json::json!("sha256:other"),
+        ),
+        (
+            Some(&manifest),
+            "/extractor_digest",
+            serde_json::json!("sha256:other"),
+        ),
+        (
+            Some(&results),
+            "/tests/0/identity/name",
+            serde_json::json!("other"),
+        ),
+    ] {
+        assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+        let mut altered = original_proof.clone();
+        let saved = artifact.map(|path| {
+            let saved = fs::read(path).unwrap();
+            let mut contents: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            *contents.pointer_mut(field).unwrap() = replacement.clone();
+            let bytes = serde_json::to_vec_pretty(&contents).unwrap();
+            let relative = path
+                .strip_prefix(&fixture.project)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let entry = altered["artifacts"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|entry| entry["path"] == relative)
+                .unwrap();
+            entry["digest"] = serde_json::json!(format!("sha256:{:x}", Sha256::digest(&bytes)));
+            fs::write(path, bytes).unwrap();
+            saved
+        });
+        if artifact.is_none() {
+            *altered.pointer_mut(field).unwrap() = replacement;
+        }
+        let bytes = serde_json::to_vec_pretty(&altered).unwrap();
+        let replacement_path =
+            registered.with_file_name(format!("{:x}.json", Sha256::digest(&bytes)));
+        fs::write(&replacement_path, bytes).unwrap();
+        let mut attempt = fixture.attempt();
+        let expected = registered.strip_prefix(&fixture.project).unwrap();
+        let entry = attempt
+            .artifacts
+            .iter_mut()
+            .find(|entry| Path::new(&entry.path) == expected)
+            .unwrap();
+        entry.path = replacement_path
+            .strip_prefix(&fixture.project)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into();
+        assert_eq!(fixture.defects(&attempt), ["a", "b", "c"], "{field}");
+        fs::remove_file(replacement_path).unwrap();
+        if let (Some(path), Some(bytes)) = (artifact, saved) {
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+        let log = area.join("commands/0-stdout.log");
+        let bytes = fs::read(&log).unwrap();
+        let alias = tmp.path().join("alias.log");
+        fs::write(&alias, &bytes).unwrap();
+        fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(alias, &log).unwrap();
+        assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
+        fs::remove_file(&log).unwrap();
+        fs::write(log, bytes).unwrap();
+    }
+    assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+    fs::remove_file(fixture.proof(&id)).unwrap();
+    assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
+
+    #[cfg(feature = "test-support")]
+    {
+        // A stopped Task with a settled command must never register a proof.
+        fixture.run(&fixture.source, "partial");
+        assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+        let barrier = tmp.path().join("cancel-recheck");
+        let (canceled_id, mut runner) = fixture.paused_recheck("unrelated", &barrier);
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("fluent"));
+        command
+            .current_dir(&fixture.project)
+            .env("FLUENT_NO_UPDATE_CHECK", "1")
+            .args(["attempt", "cancel", NATIVE_RECHECK_WORK, "attempt-1"]);
+        let mut cancel = OwnedFixtureProcess::spawn_with_output(&mut command);
+        let stop_requested = poll_until(std::time::Duration::from_secs(10), || {
+            fixture.attempt().cancellation_requested()
+        });
+        fs::write(barrier, b"release").unwrap();
+        assert!(
+            stop_requested,
+            "cancellation must publish the stop before release"
+        );
+        assert!(
+            poll_until(std::time::Duration::from_secs(10), || {
+                runner.try_wait().unwrap().is_some() && cancel.try_wait().unwrap().is_some()
+            }),
+            "recheck and cancellation must settle without fixture cleanup"
+        );
+        let runner_output = runner.wait_with_output().unwrap();
+        assert!(!runner_output.status.success());
+        let cancel_output = cancel.wait_with_output().unwrap();
+        assert!(
+            cancel_output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cancel_output.stderr)
+        );
+        let stopped = fixture.attempt();
+        assert!(
+            !stopped
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.producer_id == canceled_id)
+        );
+        assert_eq!(fixture.defects(&stopped), ["b", "c"]);
+    }
+}
+
+#[test]
+#[cfg(feature = "test-support")]
+fn native_recheck_proof_retries_after_result_write_failure() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = NativeRecheckFixture::new(&tmp);
+    fs::write(&fixture.phase, "partial").unwrap();
+    let id = fixture.plan(&fixture.source);
+    let area = fixture.project.join(fluent::work_model::work_artifact_path(
+        NATIVE_RECHECK_WORK,
+        "attempt-1",
+        &id,
+    ));
+    let result = area.join("tester-results.json");
+    let launcher = tmp.path().join("snapshot-launcher");
+    write_recheck_profile_launcher(&launcher);
+    fluent_cmd()
+        .current_dir(&fixture.project)
+        .env("FLUENT_MAX_TASK_RETRIES", "1")
+        .env("FLUENT_TEST_HOST_SANDBOX_PREFLIGHT", "render-pass")
+        .env("FLUENT_TEST_FOCUSED_EVIDENCE_SANDBOX_EXEC", launcher)
+        .env("FIXTURE_RETRY_RESULT", &result)
+        .args(["task", "run", NATIVE_RECHECK_WORK, "attempt-1", &id])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("Retrying tester (attempt 2/2)"));
+    let snapshots = fs::read_to_string(result.with_extension("snapshots")).unwrap();
+    let snapshots: Vec<_> = snapshots.lines().collect();
+    let [first, second] = snapshots.as_slice() else {
+        panic!("expected two staged extractions: {snapshots:?}");
+    };
+    assert_ne!(first, second);
+    fixture.proof(&id);
+    assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+}
+
 #[test]
 fn native_recheck_proof_assesses_large_canonical_results() {
     use sha2::{Digest, Sha256};
