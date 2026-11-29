@@ -3292,23 +3292,36 @@ mod tests {
         let store = WorkModelStore::new(&project);
         let item = store.read_work_item("wi-1").unwrap();
         let expected = Some("fluent queue resume wi-1 --attempt attempt-1");
-        let assert_guidance = |expected| {
-            let status = crate::work_status::summarize_work_item(&item, Some(&project));
-            let show = crate::work_status::work_item_show_value(&item, &project).unwrap();
+        let assert_guidance = |item: &WorkItem, expected| {
+            let status = crate::work_status::summarize_work_item(item, Some(&project));
+            let show = crate::work_status::work_item_show_value(item, &project).unwrap();
             assert_eq!(status.next_action.as_deref(), expected);
             assert_eq!(show["next-action"].as_str(), expected);
+            assert_eq!(
+                crate::guidance::next_action_for_status_row(&status),
+                expected.map(|command| format!("\n→ Next: {command}")),
+            );
         };
-        assert_guidance(expected);
+        assert_guidance(&item, expected);
         let lease = crate::lease::acquire(&crate::lease::learner_lock_path(
             &project,
             "wi-1",
             "attempt-1",
         ))
         .unwrap();
-        assert_guidance(None);
+        assert_guidance(&item, None);
         drop(lease);
         fs::write(workspace.join("dirty.txt"), "changed").unwrap();
-        assert_guidance(None);
+        assert_guidance(&item, None);
+        let mut publication_failure = item.clone();
+        let attempt = &mut publication_failure.attempts[0];
+        attempt.tasks.last_mut().unwrap().status = TaskStatus::Complete;
+        attempt.learning = Some(AttemptLearning::failed_after_handoff_publication(
+            1,
+            "could not publish handoff",
+            LearningFailureKind::Generic,
+        ));
+        assert_guidance(&publication_failure, None);
         assert_eq!(store.read_work_item("wi-1").unwrap(), item);
     }
 

@@ -1156,6 +1156,35 @@ fn derive_attempt_recovery_guidance(
             blocker: None,
         };
     }
+    if let Some((root, item)) = project_root.zip(item)
+        && crate::lifecycle_recovery::is_learner_retry_recovery(item, &attempt.id)
+    {
+        let eligible = if item
+            .attempts
+            .last()
+            .is_some_and(|current| current.id == attempt.id)
+        {
+            crate::lifecycle_recovery::inspect_learner_retry_recovery(root, item, &attempt.id)
+        } else {
+            Err(anyhow::anyhow!(
+                "Attempt {:?} is no longer current",
+                attempt.id
+            ))
+        };
+        return match eligible {
+            Ok(()) => AttemptRecoveryGuidance {
+                next_action: Some(format!(
+                    "fluent queue resume {} --attempt {}",
+                    item.id, attempt.id
+                )),
+                blocker: None,
+            },
+            Err(error) => AttemptRecoveryGuidance {
+                next_action: None,
+                blocker: Some(format!("{error:#}")),
+            },
+        };
+    }
     let blocker =
         project_root.and_then(
             |root| match crate::recovery_contracts::required_check_recovery_status(root, attempt) {
@@ -1167,7 +1196,7 @@ fn derive_attempt_recovery_guidance(
             },
         );
     AttemptRecoveryGuidance {
-        next_action: derive_other_attempt_recovery_next_action(attempt, project_root, item),
+        next_action: derive_other_attempt_recovery_next_action(attempt, project_root),
         blocker,
     }
 }
@@ -1199,7 +1228,6 @@ fn landing_binding_guidance(
 fn derive_other_attempt_recovery_next_action(
     attempt: &Attempt,
     project_root: Option<&Path>,
-    item: Option<&WorkItem>,
 ) -> Option<String> {
     if let Some(root) = project_root {
         match crate::recovery_contracts::assignment_context_recovery_action(root, attempt) {
@@ -1387,20 +1415,12 @@ fn derive_other_attempt_recovery_next_action(
             .as_ref()
             .is_some_and(|learning| learning.is_failed() && learning.is_relaunchable())
     {
-        if let Some((root, item)) = project_root.zip(item) {
-            if item.attempts.last()?.id != attempt.id {
-                return None;
-            }
-            crate::lifecycle_recovery::inspect_learner_retry_recovery(root, item, &attempt.id)
-                .ok()?;
-        } else {
-            crate::lifecycle_recovery::inspect_learner_terminal_history(
-                project_root,
-                attempt,
-                &attempt.work_item_id,
-            )
-            .ok()?;
-        }
+        crate::lifecycle_recovery::inspect_learner_terminal_history(
+            project_root,
+            attempt,
+            &attempt.work_item_id,
+        )
+        .ok()?;
         return Some(format!(
             "fluent queue resume {} --attempt {}",
             attempt.work_item_id, attempt.id
