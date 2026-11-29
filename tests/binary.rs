@@ -65469,6 +65469,103 @@ fn native_recheck_proof_binds_executed_bytes() {
 }
 
 #[test]
+fn native_recheck_proof_credits_only_observed_passes() {
+    use fluent::work_model::{
+        WRITER_COMPLETION_CONTRACT_VERSION, WriterCompletionContract, WriterCompletionRequirement,
+        WriterCompletionRequirementKind,
+    };
+    for (mode, initial, phase) in [
+        (CanonicalEvidenceMode::Serial, "initial", "partial"),
+        (
+            CanonicalEvidenceMode::RustHistory,
+            "initial",
+            "pass-with-skipped-alias",
+        ),
+        (
+            CanonicalEvidenceMode::RustHistory,
+            "initial",
+            "pass-with-unrun-alias",
+        ),
+        (
+            CanonicalEvidenceMode::RustHistory,
+            "initial-skipped-alias",
+            "partial",
+        ),
+        (
+            CanonicalEvidenceMode::RustHistory,
+            "initial-unrun-alias",
+            "partial",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let fixture = NativeRecheckFixture::with_initial_phase(&tmp, None, mode, initial);
+        assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
+        fixture.run(&fixture.source, phase);
+        assert_eq!(
+            fixture.defects(&fixture.attempt()),
+            ["b", "c"],
+            "{initial} → {phase}"
+        );
+
+        let mut attempt = fixture.attempt();
+        attempt.writer_completion_contract = Some(WriterCompletionContract {
+            version: WRITER_COMPLETION_CONTRACT_VERSION,
+            requirements: ["a", "b", "c"]
+                .into_iter()
+                .map(|name| WriterCompletionRequirement {
+                    responsibility: None,
+                    id: format!("behavior:proof:{name}"),
+                    kind: WriterCompletionRequirementKind::Behavior,
+                    source: "behaviors.md".into(),
+                    requirement: format!("Credit only observed {name}"),
+                    verification_refs: vec![
+                        if mode == CanonicalEvidenceMode::RustHistory {
+                            serde_json::json!({
+                                "kind": "named-test", "path": "tests/suite.rs",
+                                "binary": "pkg::suite", "name": format!("module::{name}")
+                            })
+                        } else {
+                            serde_json::json!({
+                                "kind": "named-test", "path": "tests/proof.sh", "name": name
+                            })
+                        }
+                        .to_string(),
+                    ],
+                    command: None,
+                })
+                .collect(),
+        });
+        let view = fluent::verification_assessment::assess_current_verification(
+            &fixture.project,
+            &attempt,
+        )
+        .unwrap();
+        assert_eq!(
+            view.references
+                .iter()
+                .map(|row| row.satisfied)
+                .collect::<Vec<_>>(),
+            [true, false, false],
+            "{view:#?}"
+        );
+        assert!(
+            serde_json::to_string(&view.references[0].bindings)
+                .unwrap()
+                .contains("/native-recheck-proofs/")
+        );
+    }
+
+    for (explicit, expected) in [(true, &["b", "c"][..]), (false, &["a", "b", "c"][..])] {
+        let tmp = TempDir::new().unwrap();
+        let repeated = NativeRecheckFixture::with_repeated_harness(&tmp, Some(explicit));
+        let (id, _) = repeated.run(&repeated.source, "partial");
+        let proof = read_json_path(&repeated.proof(&id));
+        assert_eq!(proof["original_command_indexes"], serde_json::json!([1]));
+        assert_eq!(repeated.defects(&repeated.attempt()), expected);
+    }
+}
+
+#[test]
 fn native_recheck_proof_binds_parallel_supervisor_positions() {
     let tmp = TempDir::new().unwrap();
     let fixture =
@@ -65501,6 +65598,56 @@ fn native_recheck_proof_binds_parallel_supervisor_positions() {
                 .as_ref()
                 .is_some_and(|check| check.command == passing_command)
     }));
+}
+
+#[test]
+fn native_recheck_proof_assesses_large_canonical_results() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = NativeRecheckFixture::with_initial_phase(
+        &tmp,
+        None,
+        CanonicalEvidenceMode::Serial,
+        "initial-large",
+    );
+    let bytes = fs::read(&fixture.source).unwrap();
+    assert!(bytes.len() > 16 * 1024 * 1024);
+    let (id, area) = fixture.run(&fixture.source, "partial");
+    assert_eq!(
+        read_json_path(&fixture.proof(&id))["source_results"]["digest"],
+        format!("sha256:{:x}", Sha256::digest(&bytes))
+    );
+    assert_eq!(
+        read_json_path(&area.join("tester-results.json"))["summary"]["pass"],
+        1
+    );
+    assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+    let mut source = fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.source)
+        .unwrap();
+    std::io::Write::write_all(&mut source, b"\n").unwrap();
+    assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
+}
+
+#[test]
+fn native_recheck_proof_assesses_large_settled_results() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = NativeRecheckFixture::new(&tmp);
+    let previous_limit = 16 * 1024 * 1024;
+    assert!(fs::metadata(&fixture.source).unwrap().len() < previous_limit);
+    assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
+
+    let (id, area) = fixture.run(&fixture.source, "large-results");
+    fixture.proof(&id);
+    let output = area.join("tester-results.json");
+    assert!(fs::metadata(&output).unwrap().len() > previous_limit);
+    assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+
+    let mut file = fs::OpenOptions::new().append(true).open(output).unwrap();
+    std::io::Write::write_all(&mut file, b"\n").unwrap();
+    assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
 }
 
 #[test]
