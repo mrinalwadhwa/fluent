@@ -706,7 +706,15 @@ mod native_learner_landing {
         expect_expertise: bool,
         interrupt_first: bool,
     ) -> LandingFixture {
-        let mut fx = fixture_mode(LearnerMode::Capture);
+        failed_landing_after_learner_retry_with_tester(expect_expertise, interrupt_first, None)
+    }
+
+    fn failed_landing_after_learner_retry_with_tester(
+        expect_expertise: bool,
+        interrupt_first: bool,
+        candidate_tester: Option<(&str, &str)>,
+    ) -> LandingFixture {
+        let mut fx = fixture_mode_with_candidate_tester(LearnerMode::Capture, candidate_tester);
         fx.root = fx.root.canonicalize().unwrap();
         fx.store = WorkModelStore::new(&fx.root);
         let workspace = fx.root.parent().unwrap().join("work-6-work-1-attempt-1");
@@ -1073,6 +1081,85 @@ mod native_learner_landing {
         });
     }
 
+    #[test]
+    fn failed_landing_retry_carries_published_autofix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_native_launcher_for_test(launch_with_expertise, || {
+            for advance_target in [false, true] {
+                let fx = failed_landing_after_learner_retry_with_tester(
+                    true,
+                    false,
+                    Some((
+                        "commands:\n  - command: test ! -f fixed.txt || test -f ../allow-fixed\n    test_harness: shell-harness\n",
+                        "#!/bin/sh\nprintf '[]\\n'\n",
+                    )),
+                );
+                let history = failed_task_history(&fx);
+                let target = head(&fx.root);
+                let hooks = fx.root.join(".fluent/hooks");
+                fs::create_dir_all(&hooks).unwrap();
+                fs::write(fx.root.join(".git/info/exclude"), "/.fluent/hooks/\n").unwrap();
+                for (name, script) in [
+                    ("check-pre-merge", "#!/bin/sh\ntest -f fixed.txt\n"),
+                    (
+                        "fix-pre-merge",
+                        "#!/bin/sh\nprintf 'fixed\\n' > fixed.txt\n",
+                    ),
+                ] {
+                    let path = hooks.join(name);
+                    fs::write(&path, script).unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let error = retry_land(&fx).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("Exact post-rebase Tester verification failed"),
+                    "{error:#}"
+                );
+                let before = fx.store.read_work_item("work-1").unwrap();
+                let fixed = &before.merge_candidates[0].candidate_commit;
+                assert_ne!(fixed, &fx.candidate);
+                assert_eq!(head(&fx.root), target);
+                assert_eq!(
+                    before.merge_candidates[0].merge_state.status,
+                    MergeCandidateMergeStatus::Failed
+                );
+                let first_completed = before.attempts[0].tasks.last().unwrap();
+                assert_eq!(first_completed.status, TaskStatus::Complete);
+                assert_eq!(
+                    first_completed.output.as_ref().unwrap().commit,
+                    fx.candidate
+                );
+                assert_eq!(failed_task_history(&fx), history);
+
+                if advance_target {
+                    fs::write(fx.root.join("target.txt"), "target advance\n").unwrap();
+                    git_run(&fx.root, &["add", "target.txt"]);
+                    git_run(&fx.root, &["commit", "-qm", "Advance target"]);
+                    // Keep the old failed Tester context tied to its original
+                    // target. This retry stops before running a new Tester.
+                    fail_before_rebase_publication(&fx);
+                }
+                fs::write(fx.root.parent().unwrap().join("allow-fixed"), "").unwrap();
+                let landed = retry_land(&fx).unwrap();
+                assert_eq!(&landed != fixed, advance_target);
+                assert_eq!(head(&fx.root), landed);
+                assert_eq!(
+                    fs::read_to_string(fx.root.join("fixed.txt")).unwrap(),
+                    "fixed\n"
+                );
+                let after = fx.store.read_work_item("work-1").unwrap();
+                let retry = &after.attempts[0].tasks[before.attempts[0].tasks.len()];
+                assert_eq!(retry.status, TaskStatus::Complete);
+                let output = retry.output.as_ref().unwrap();
+                assert_eq!(output.base_commit.as_deref(), Some(fixed.as_str()));
+                assert_eq!(output.commit, landed);
+                assert_eq!(after.attempts[0].learning, before.attempts[0].learning);
+                assert_eq!(failed_task_history(&fx), history);
+            }
+        });
+    }
+
     pub(super) fn assert_retry_rejects_unresolved_work() {
         with_native_launcher_for_test(launch, || {
             let fx = failed_landing_after_learner_retry(false, false);
@@ -1118,6 +1205,10 @@ mod native_learner_landing {
                 native_execution_path(&fx, FAILED_LEARN).with_file_name("execution-receipt");
             let successful_receipt =
                 native_execution_path(&fx, &successful.id).with_file_name("execution-receipt");
+            let retained_receipt = fs::read(&failed_receipt).unwrap();
+            fs::remove_file(&failed_receipt).unwrap();
+            reject("child receipt");
+            fs::write(&failed_receipt, retained_receipt).unwrap();
             for (path, other) in [
                 (&failed_receipt, &successful_receipt),
                 (&successful_receipt, &failed_receipt),
@@ -2052,6 +2143,7 @@ fn failed_landing_retry_keeps_prior_run_proofs_historical() {
 fn failed_landing_retry_rejects_stale_provenance_after_noop_rebase() {
     let fx = failed_landing_fixture_with_carried_reviews();
     retain_later_failed_run(&fx);
+    let target = head(&fx.root);
     fx.store
         .mutate_work_item("work-1", |item| {
             let mut rebases = item.attempts[0]
@@ -2063,12 +2155,12 @@ fn failed_landing_retry_rejects_stale_provenance_after_noop_rebase() {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(rebases.len(), 2);
-            rebases[1].output.as_mut().unwrap().base_commit = Some("unproven-tip".into());
+            assert_ne!(rebases[0].output.as_ref().unwrap().commit, target);
+            rebases[1].output.as_mut().unwrap().base_commit = Some(target.clone());
             Ok(())
         })
         .unwrap();
     let before = fx.store.read_work_item("work-1").unwrap();
-    let target = head(&fx.root);
     let error = land(&fx).expect_err("a broken no-op rebase chain must refuse landing");
     assert!(
         error

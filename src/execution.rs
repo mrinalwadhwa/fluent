@@ -1115,9 +1115,10 @@ pub(crate) fn verify_learner_launch_proof(
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if descriptor_present {
-                return Ok(());
-            }
+            anyhow::ensure!(
+                record.leader_pid == 0 && record.process_group_id == 0,
+                "retained Learn Task child receipt is missing"
+            );
             verify_learner_proof_file(
                 &path.with_file_name("execution-unused"),
                 learner_unused_proof(path, record),

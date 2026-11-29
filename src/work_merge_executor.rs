@@ -636,22 +636,7 @@ fn merge_candidate_checked(
         config.work_item_id,
         &candidate.attempt_id,
     )?;
-    let live_tip = head_commit(&source_workspace)?;
-    // A failed capture landing can leave a completed rebase at a new source
-    // HEAD while provenance regeneration has not updated the candidate yet.
-    if live_tip != candidate.candidate_commit {
-        let attempt = item
-            .attempts
-            .iter()
-            .find(|attempt| attempt.id == candidate.attempt_id)
-            .context("landing Attempt is missing")?;
-        let history = authenticate_rebase_history(config.project_root, attempt, &candidate)?;
-        anyhow::ensure!(
-            history.is_some_and(|history| history.tip == live_tip),
-            "candidate HEAD {live_tip} differs from reviewed Merge Candidate {}; rerun the Attempt before landing",
-            candidate.candidate_commit
-        );
-    }
+    ensure_capture_landing_tip(config.project_root, &item, &candidate, &source_workspace)?;
     let target_workspace =
         resolve_workspace_path(config.project_root, &candidate.target_workspace.path);
     let artifact_dir = merge_artifact_dir(
@@ -1931,6 +1916,31 @@ fn execute_merge(
     }
 }
 
+fn ensure_capture_landing_tip(
+    project_root: &Path,
+    item: &WorkItem,
+    candidate: &MergeCandidate,
+    workspace: &Path,
+) -> Result<()> {
+    let live_tip = head_commit(workspace)?;
+    if live_tip == candidate.candidate_commit {
+        return Ok(());
+    }
+    // A completed Rebase can move HEAD before landing publishes the new tip.
+    let attempt = item
+        .attempts
+        .iter()
+        .find(|attempt| attempt.id == candidate.attempt_id)
+        .context("landing Attempt is missing")?;
+    let history = authenticate_rebase_history(project_root, attempt, candidate)?;
+    anyhow::ensure!(
+        history.is_some_and(|history| history.tip == live_tip),
+        "candidate HEAD {live_tip} differs from reviewed Merge Candidate {}; rerun the Attempt before landing",
+        candidate.candidate_commit
+    );
+    Ok(())
+}
+
 /// Execute a merge with a caller-supplied rebase-coder factory. Production builds
 /// the real coder for the resolved kind; tests inject a fake to drive the rebase
 /// failure route and prove the Task and Merge Candidate settle together. The
@@ -2007,6 +2017,7 @@ fn execute_merge_with_coder(
     }
 
     ensure_clean_worktree(source_workspace)?;
+    ensure_capture_landing_tip(config.project_root, item, candidate, source_workspace)?;
     let rebase_outcome = match rebase_candidate_with_coder(
         config,
         item,
@@ -3453,7 +3464,7 @@ fn run_reserved_rebase(
         .unwrap_or_default();
     // The checkout can already contain an unpublished Rebase result. Record
     // the input that this invocation actually received.
-    let input_tip = head_commit(source_workspace)?;
+    let input_tip = head_commit(source_workspace);
     let execution = if native {
         let profile = sandbox_profile
             .as_ref()
@@ -3597,7 +3608,7 @@ fn run_reserved_rebase(
                 workspace_id: candidate.source_workspace.id.clone(),
                 workspace_path: candidate.source_workspace.path.clone(),
                 source_branch: candidate.source_branch.clone(),
-                base_commit: Some(input_tip),
+                base_commit: Some(input_tip?),
                 commit: new_tip.clone(),
                 no_change: None,
                 learner_canonicalization: None,
@@ -6126,7 +6137,11 @@ mod tests {
         fs::create_dir_all(&artifact_dir).unwrap();
 
         let store = WorkModelStore::new(project_root.as_path());
-        let (item, candidate) = executing_candidate_item("work-1", &source_workspace);
+        let (mut item, mut candidate) = executing_candidate_item("work-1", &source_workspace);
+        let input_tip = head_commit(&source_workspace).unwrap();
+        item.attempts[0].tasks[0].output.as_mut().unwrap().commit = input_tip.clone();
+        candidate.candidate_commit = input_tip;
+        item.merge_candidates[0] = candidate.clone();
         store.create_work_item(&item).unwrap();
         let item = store.read_work_item("work-1").unwrap();
 

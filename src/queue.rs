@@ -4233,7 +4233,7 @@ mod tests {
         assert_rejected("no Task-bound child launch proof");
 
         fs::remove_file(&receipt).unwrap();
-        assert_rejected("no Task-bound unused launch proof");
+        assert_rejected("child receipt is missing");
         fs::write(&child_proof, &original_proof).unwrap();
 
         fs::write(&path, &original).unwrap();

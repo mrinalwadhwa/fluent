@@ -62,6 +62,7 @@ pub(crate) fn authenticate_rebase_history<'a>(
     let mut prior_tip = None;
     let mut has_candidate_input = false;
     let mut commits = Vec::new();
+    let mut published_transitions = Vec::new();
     for task in attempt
         .tasks
         .iter()
@@ -87,11 +88,9 @@ pub(crate) fn authenticate_rebase_history<'a>(
         if let Some(prior_tip) = prior_tip {
             let repeats_unpublished_transition =
                 prior_base == Some(base) && output.commit == prior_tip;
-            anyhow::ensure!(
-                base == prior_tip || repeats_unpublished_transition,
-                "completed Rebase Task {} does not continue the proven rebase history",
-                task.id
-            );
+            if base != prior_tip && !repeats_unpublished_transition {
+                published_transitions.push((prior_tip, base, &task.id));
+            }
         } else {
             origin = Some(base);
         }
@@ -104,12 +103,38 @@ pub(crate) fn authenticate_rebase_history<'a>(
         return Ok(None);
     };
     commits.push(&candidate.candidate_commit);
-    crate::verification_assessment::committed_object_repository(
+    let repository = crate::verification_assessment::committed_object_repository(
         project_root,
         &candidate.source_workspace.path,
         &commits,
     )
     .context("authenticate completed Rebase history")?;
+    if tip != candidate.candidate_commit || !published_transitions.is_empty() {
+        anyhow::ensure!(
+            attempt
+                .tasks
+                .iter()
+                .rev()
+                .find(|task| task.kind == TaskKind::Write && task.status == TaskStatus::Complete)
+                .and_then(|task| task.output.as_ref())
+                .is_some_and(|output| {
+                    output.commit == candidate.candidate_commit
+                        && output.workspace_id == candidate.source_workspace.id
+                        && output.workspace_path == candidate.source_workspace.path
+                        && output.source_branch == candidate.source_branch
+                }),
+            "completed Rebase history does not match the landing candidate"
+        );
+    }
+    // The host launches only from the published candidate or the exact tip
+    // of a completed Rebase. An input beyond that tip can carry a published
+    // landing fix forward even if the following Rebase rewrites the fix.
+    for (previous_tip, input, task_id) in published_transitions {
+        anyhow::ensure!(
+            rebase_tip_is_ancestor(&repository, previous_tip, input)?,
+            "completed Rebase Task {task_id} does not continue the proven rebase history"
+        );
+    }
     if tip != candidate.candidate_commit {
         let source_workspace = resolve_managed_sibling_workspace_path(
             project_root,
@@ -121,45 +146,26 @@ pub(crate) fn authenticate_rebase_history<'a>(
             &["rev-parse", "HEAD"],
             "read landing candidate HEAD",
         )?;
-        let writer_matches = attempt
-            .tasks
-            .iter()
-            .rev()
-            .find(|task| task.kind == TaskKind::Write && task.status == TaskStatus::Complete)
-            .and_then(|task| task.output.as_ref())
-            .is_some_and(|output| {
-                output.commit == candidate.candidate_commit
-                    && output.workspace_id == candidate.source_workspace.id
-                    && output.workspace_path == candidate.source_workspace.path
-                    && output.source_branch == candidate.source_branch
-            });
         anyhow::ensure!(
             source_head == tip || source_head == candidate.candidate_commit,
             "candidate HEAD changed after the completed Rebase history"
         );
-        let published_post_rebase_transition = if source_head == candidate.candidate_commit {
-            crate::git::run_raw(
-                &source_workspace,
-                &[
-                    "merge-base",
-                    "--is-ancestor",
-                    tip,
-                    &candidate.candidate_commit,
-                ],
-            )?
-            .status
-            .success()
-        } else {
-            false
-        };
+        let published_post_rebase_transition = source_head == candidate.candidate_commit
+            && rebase_tip_is_ancestor(&repository, tip, &candidate.candidate_commit)?;
         anyhow::ensure!(
-            writer_matches
-                && ((has_candidate_input && source_head == tip)
-                    || published_post_rebase_transition),
+            (has_candidate_input && source_head == tip) || published_post_rebase_transition,
             "completed Rebase history does not match the landing candidate"
         );
     }
     Ok(Some(AuthenticatedRebaseHistory { origin, tip }))
+}
+
+fn rebase_tip_is_ancestor(repository: &Path, tip: &str, candidate: &str) -> Result<bool> {
+    Ok(
+        crate::git::run_raw(repository, &["merge-base", "--is-ancestor", tip, candidate])?
+            .status
+            .success(),
+    )
 }
 
 /// Retain ordinary results only while every intervening Writer delta leaves
