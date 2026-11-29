@@ -1046,6 +1046,48 @@ fn settlement_time(record: &crate::execution::ExecutionRecord) -> Result<Executi
     )?)
 }
 
+fn verify_headless_learner_allocations(
+    project_root: &Path,
+    attempt: &Attempt,
+    referenced: impl IntoIterator<Item = u64>,
+) -> Result<()> {
+    let referenced: std::collections::BTreeSet<_> = referenced.into_iter().collect();
+    let last = *referenced
+        .last()
+        .context("Learner has no execution history")?;
+    // Each settled execution reference has already validated its managed path.
+    let root = project_root
+        .join(crate::learner::handoff_dir_rel(
+            &attempt.work_item_id,
+            &attempt.id,
+        ))
+        .join("runs");
+    let mut slots = 0u64;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(learner_invocation_number) else {
+            continue;
+        };
+        // The allocator creates an empty directory before reserving execution.
+        // A populated slot without a Work reference cannot establish history.
+        if !referenced.contains(&number) {
+            anyhow::ensure!(
+                entry.file_type()?.is_dir() && fs::read_dir(entry.path())?.next().is_none(),
+                "unreferenced Learner execution at {name:?}"
+            );
+        }
+        if number <= last {
+            slots += 1;
+        }
+    }
+    anyhow::ensure!(
+        slots == last,
+        "Learner invocation allocation history is incomplete"
+    );
+    Ok(())
+}
+
 fn inspect_legacy_headless_capture(
     project_root: &Path,
     attempt: &Attempt,
@@ -1094,15 +1136,15 @@ fn inspect_legacy_headless_capture(
         .context(
             "legacy headless Learner has no settled repair reservation to bound publication",
         )?;
+    verify_headless_learner_allocations(project_root, attempt, records.keys().copied())?;
     anyhow::ensure!(
-        records.keys().copied().eq(1..=records.len() as u64)
-            && records.iter().all(|(number, (_, record, start, end))| {
-                if record.leader_pid == 0 {
-                    start <= launched && end > lower
-                } else {
-                    *number == run || (*number < run && end <= launched)
-                }
-            }),
+        records.iter().all(|(number, (_, record, start, end))| {
+            if record.leader_pid == 0 {
+                start <= launched && end > lower
+            } else {
+                *number == run || (*number < run && end <= launched)
+            }
+        }),
         "legacy headless Learner execution falls outside its single retained run"
     );
     verify_headless_learner_child(project_root, reference, record, owner)?;
@@ -1269,14 +1311,18 @@ fn inspect_retained_headless_invocation(
     // Admit a single settled predecessor run as history only when its complete
     // prefix is disjoint from the newer reservation windows.
     let reserved_runs = if let Some((_, (_, first_execution, ..))) = predecessor.first_key_value() {
+        verify_headless_learner_allocations(
+            project_root,
+            attempt,
+            predecessor.keys().chain(runs.keys()).copied(),
+        )?;
         let mut first_child = None;
         let mut last_child = None;
         let mut last_unused_start = None;
         let mut first_unused_settlement = None;
-        for (expected, (run, (reference, record, started, settled))) in (1..).zip(&predecessor) {
+        for (run, (reference, record, started, settled)) in &predecessor {
             anyhow::ensure!(
-                expected == *run
-                    && run < first
+                run < first
                     && settled < first_reserved
                     && record.owner_pid == first_execution.owner_pid
                     && record.state == crate::execution::ExecutionState::Settled,

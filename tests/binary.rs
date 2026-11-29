@@ -67669,7 +67669,13 @@ fn check_later_headless_capture(predecessor: bool) {
   if [ -n "$DRAFT" ]; then"#,
         ),
     );
+    let unused = fixture.project.join(fluent::work_model::work_artifact_path(
+        VerificationRetirementFixture::WORK,
+        "attempt-1",
+        "learner/runs/run-1",
+    ));
     let historical_executions = if predecessor {
+        fs::create_dir_all(&unused).unwrap();
         if let Some(binary) = std::env::var_os("FLUENT_CAPTURE_PREDECESSOR") {
             assert!(
                 String::from_utf8(
@@ -67768,6 +67774,13 @@ echo learned > .fluent/expertise/history.md
     let interrupted = fixture.item();
     assert_eq!(interrupted.attempts[0].learning.as_ref().unwrap().runs, 2);
     let retired = fixture.writer();
+    let retirement = interrupted.attempts[0]
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.producer_id == "verification-writer-retirement")
+        .unwrap();
+    let retirement_path = fixture.project.join(&retirement.path);
+    let retirement_bytes = fs::read(&retirement_path).unwrap();
     let successor = git_head(&fixture._workspace.workspace);
     write_mock_claude(&fixture.bin, "#!/bin/sh\nexit 93\n");
     if let Some((receipt, bytes)) = historical_executions
@@ -67811,6 +67824,8 @@ echo learned > .fluent/expertise/history.md
     assert_eq!(ready.attempts[0].learning.as_ref().unwrap().runs, 2);
     assert_eq!(ready.merge_candidates[0].candidate_commit, successor);
     assert_eq!(fixture.writer(), retired);
+    assert!(ready.attempts[0].artifacts.contains(retirement));
+    assert_eq!(fs::read(retirement_path).unwrap(), retirement_bytes);
     let handoff = ready.attempts[0]
         .learning
         .as_ref()
@@ -67989,6 +68004,12 @@ fn learner_retired_correction_retry_recovers_predecessor_capture() {
     fs::write(&hook, "#!/bin/sh\nset -eu\ntest \"$(git rev-parse HEAD)\" = \"$FLUENT_CANDIDATE_COMMIT\"\nprintf '%s\\n' \"$FLUENT_CANDIDATE_COMMIT\"\n").unwrap();
     fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
     fixture.prepare_expertise_capture(&reviewed);
+    let unused = fixture.project.join(fluent::work_model::work_artifact_path(
+        work,
+        "attempt-1",
+        "learner/runs/run-1",
+    ));
+    fs::create_dir_all(&unused).unwrap();
     if let Some(binary) = std::env::var_os("FLUENT_CAPTURE_PREDECESSOR") {
         assert!(
             String::from_utf8(
@@ -68037,11 +68058,21 @@ fn learner_retired_correction_retry_recovers_predecessor_capture() {
     let gate = fixture.project.join(fluent::work_model::work_artifact_path(
         work,
         "attempt-1",
-        "learner/runs/run-1/candidate-gate.json",
+        "learner/runs/run-2/candidate-gate.json",
     ));
+    let execution = gate.with_file_name("execution.json");
+    let unreported_execution = unused.join("execution.json");
+    fs::copy(&execution, &unreported_execution).unwrap();
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unreferenced Learner execution"));
+    assert_eq!(fixture.item(), before);
+    fs::remove_file(unreported_execution).unwrap();
     let proof = fs::read(&gate).unwrap();
     let original_results = fs::read(&fixture.results).unwrap();
-    let execution = gate.with_file_name("execution.json");
     let original_execution = fs::read(&execution).unwrap();
     let receipt = execution.with_file_name("execution-receipt");
     let original_receipt = fs::read(&receipt).unwrap();
