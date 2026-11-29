@@ -11731,6 +11731,36 @@ impl WorkModelStore {
         self.write_work_item_file_unchecked_with_options(work_item, false, true, &[])
     }
 
+    fn preserve_historical_learner_proof(
+        current: &WorkItem,
+        target: &WorkItem,
+    ) -> anyhow::Result<()> {
+        for attempt in &current.attempts {
+            let Some(writer) = attempt.latest_materialized_write_index().map(|index| &attempt.tasks[index]) else {
+                continue;
+            };
+            let Some(transition) = writer.output.as_ref()
+                .and_then(|output| output.learner_canonicalization.as_ref())
+                .filter(|_| attempt.corrections_bound_to(writer).next().is_some())
+            else {
+                continue;
+            };
+            let next = target.attempts.iter().find(|next| next.id == attempt.id)
+                .ok_or_else(|| anyhow::anyhow!("Learner historical Attempt was removed"))?;
+            anyhow::ensure!(
+                next.tasks.iter().find(|task| task.id == writer.id)
+                    .and_then(|task| task.output.as_ref())
+                    .and_then(|output| output.learner_canonicalization.as_ref())
+                    .is_some_and(|next| next.from_commit == transition.from_commit)
+                    && attempt.artifacts.iter()
+                        .filter(|artifact| crate::candidate_gate::is_learner_proof_binding(artifact))
+                        .all(|artifact| next.artifacts.contains(artifact)),
+                "retained Learner historical proof changed"
+            );
+        }
+        Ok(())
+    }
+
     fn validate_historical_learner_publication(
         &self,
         item: &WorkItem,
@@ -11813,6 +11843,14 @@ impl WorkModelStore {
                 });
             }
             if let Ok(current_item) = self.read_work_item_file_unlocked(&path, false) {
+                Self::preserve_historical_learner_proof(&current_item, work_item)
+                    .map_err(|error| WorkModelStorageError::InvalidModel {
+                        path: path.clone(),
+                        source: WorkModelError::InvalidRecoveryOperation {
+                            attempt_id: work_item.id.clone(),
+                            reason: error.to_string(),
+                        },
+                    })?;
                 context_retry_publications =
                     crate::recovery_contracts::context_retry::pending_publications(
                         work_item,
@@ -12629,6 +12667,7 @@ impl WorkModelStore {
         let target = &transaction.work_item;
         let current_root = current.map(|(root, _)| root);
         if let Some((_, current)) = current {
+            Self::preserve_historical_learner_proof(current, target)?;
             retirement::validate_known_writer_supersessions(current, target)?;
         }
         let fenced = transaction.schema_version
@@ -18868,6 +18907,59 @@ random banner prose that must be ignored
         store.create_work_item(&item).unwrap();
         let stored = store.read_work_item("work-1").unwrap();
         (store, stored)
+    }
+
+    #[test]
+    fn learner_successor_rejects_unproven_historical_assignment() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (store, before) = persisted_writer_assignment_fixture(tmp.path());
+        let mut successor = before.clone();
+        let attempt = &mut successor.attempts[0];
+        set_task_terminal(&mut attempt.tasks[1], TaskStatus::Superseded);
+        attempt.status = AttemptStatus::Complete;
+        attempt.review_state = Some(AttemptReviewState::Passed);
+        attempt.learning = Some(AttemptLearning::handoff_pending(1));
+        attempt.artifacts.extend([
+            ArtifactRef {
+                producer_id: crate::lifecycle_recovery::verification_retirement::PRODUCER.into(),
+                path: work_artifact_path("work-1", "attempt-1",
+                    "verification-writer-retirements/attempt-1-write-2/retirement.json"),
+            },
+            ArtifactRef {
+                producer_id: format!("learner-candidate-gate:sha256:{}", "0".repeat(64)),
+                path: work_artifact_path("work-1", "attempt-1",
+                    "learner/runs/run-1/candidate-gate.json"),
+            },
+        ]);
+        let output = attempt.tasks[0].output.as_mut().unwrap();
+        output.learner_canonicalization = Some(LearnerCommitCanonicalization {
+            from_commit: output.commit.clone(),
+            to_commit: "expertise-successor".into(),
+        });
+        output.commit = "expertise-successor".into();
+        successor.create_or_get_merge_candidate("attempt-1").unwrap();
+        // These references describe a plausible transition but do not prove
+        // that either the Writer retirement or the Learner gate happened.
+        let bytes = snapshot_dir(tmp.path());
+        assert!(store.write_work_item(&successor).is_err());
+        assert_eq!(snapshot_dir(tmp.path()), bytes);
+
+        let mutations: [fn(&mut WorkItem); 5] = [
+            |item| item.merge_candidates[0].candidate_commit = "unrelated".into(),
+            |item| item.attempts[0].tasks[1].writer_correction_assignment.as_mut().unwrap()
+                .source_candidate_commit = "unrelated".into(),
+            |item| { item.attempts[0].artifacts.pop(); },
+            |item| item.attempts[0].tasks[1].status = TaskStatus::Planned,
+            |item| { item.attempts[0].artifacts.remove(0); },
+        ];
+        for mutate in mutations {
+            let mut invalid = successor.clone();
+            mutate(&mut invalid);
+            assert!(invalid.validate().is_err());
+            assert!(store.write_work_item(&invalid).is_err());
+            assert_eq!(snapshot_dir(tmp.path()), bytes);
+        }
+        assert_eq!(store.read_work_item("work-1").unwrap(), before);
     }
 
     #[test]
