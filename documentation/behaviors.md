@@ -6132,6 +6132,7 @@ match a failed Learn Task, or a completed Learn Task when the recorded failure
 occurred during handoff publication.
 Test: tests/binary.rs (learner_terminal_history_queue_resume_accepts_superseded)
 Test: src/queue.rs (resume_queues_and_claims_only_the_retryable_failed_learner)
+Test: src/queue.rs (learner_retry_preserves_verified_expertise_after_handoff_failure)
 
 ### B2m
 
@@ -6141,6 +6142,7 @@ along with the Writer, Tester, reviewer, and Merge Candidate records.
 Test: tests/binary.rs (learner_terminal_history_scheduler_retries_only_learner)
 Test: tests/binary.rs (scheduler_resume_retries_only_a_failed_learner)
 Test: src/queue.rs (learner_retry_scheduler_preserves_native_failure_evidence)
+Test: src/queue.rs (learner_retry_recovers_a_native_handoff_publication_failure)
 
 ### B2n
 
@@ -9946,13 +9948,12 @@ It shall preserve the failed Learn Tasks and reject unrelated incomplete work.
 When the recorded failure occurred during handoff publication, the latest
 settled Learn Task shall match the completed invocation that produced the
 accepted handoff.
-For an interrupted native retry, it shall require proof that the previous
-execution and terminal resources have settled before reserving a replacement.
+If the pending candidate is an already verified expertise-only successor,
+Fluent shall validate the matching Learner candidate gate and the original
+review and canonical Tester evidence before retrying from that successor.
 Test: tests/binary.rs (learner_terminal_history_foreground_retries_only_learner)
 Test: tests/binary.rs (attempt_run_retries_only_failed_learner)
-Test: src/queue.rs (learner_retry_foreground_rechecks_and_runs_only_the_learner,
-learner_retry_foreground_checks_interrupted_native_execution,
-learner_retry_recovers_a_native_handoff_publication_failure)
+Test: src/queue.rs (learner_retry_foreground_rechecks_and_runs_only_the_learner)
 
 ### B11b
 
@@ -9962,6 +9963,15 @@ THE SYSTEM SHALL preserve that failure and its run count on a later Attempt run,
 SHALL NOT relaunch the Learner coder, and SHALL continue withholding Merge
 Candidate readiness for human recovery.
 Test: src/work_attempt_loop.rs (learner_sidecar_failure_recovery_calls_coder_once)
+
+### B11c
+
+WHEN `fluent attempt run <work-item-id> <attempt-id>` targets an otherwise
+complete code-producing Attempt whose native Learner run was interrupted
+with Learning still in progress, THE SYSTEM SHALL require proof that the
+previous execution and terminal resources have settled before reserving a
+replacement Learner run.
+Test: src/queue.rs (learner_retry_foreground_checks_interrupted_native_execution)
 
 ### B12
 

@@ -3284,6 +3284,233 @@ mod tests {
     }
 
     #[test]
+    fn learner_retry_preserves_verified_expertise_after_handoff_failure() {
+        use crate::work_attempt_loop::{WorkAttemptRunConfig, WorkAttemptRunOutcome, run_attempt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap().join("main");
+        setup_project(&project);
+        let workspace = write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        let store = WorkModelStore::new(&project);
+        let initial = store.read_work_item("wi-1").unwrap();
+        let original = &initial.merge_candidates[0].candidate_commit;
+        let tester = initial.attempts[0]
+            .tasks
+            .iter()
+            .find(|task| task.kind == TaskKind::Tester)
+            .unwrap();
+        let results_path = project
+            .join(&tester.artifact_area.as_ref().unwrap().path)
+            .join("tester-results.json");
+        let result_bytes = fs::read(&results_path).unwrap();
+        let handoff = project.join(crate::learner::handoff_path_rel("wi-1", "attempt-1"));
+        fs::create_dir_all(&handoff).unwrap();
+        let calls = AtomicUsize::new(0);
+        let coder = |_: &crate::work_attempt_loop::LearnerCoderRequest<'_>| -> anyhow::Result<()> {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let item = store.read_work_item("wi-1")?;
+                let area = &item.attempts[0]
+                    .tasks
+                    .last()
+                    .unwrap()
+                    .artifact_area
+                    .as_ref()
+                    .unwrap()
+                    .path;
+                let execution = crate::execution::record_path_for_artifact(&project, area);
+                crate::execution::prepare_launch(
+                    &execution,
+                    Some(crate::execution::AttemptExecutionOwner {
+                        project_root: project.clone(),
+                        work_item_id: "wi-1".into(),
+                        attempt_id: "attempt-1".into(),
+                    }),
+                )?
+                .settle_unused()?;
+                let expertise = workspace.join(".fluent/expertise");
+                fs::create_dir_all(&expertise)?;
+                fs::write(expertise.join("accepted.md"), "# Accepted expertise\n")?;
+            }
+            Ok(())
+        };
+        let resolver = crate::content::ContentResolver::new(Some(&project));
+        let run = || {
+            run_attempt(WorkAttemptRunConfig {
+                project_root: &project,
+                store: &store,
+                work_item_id: "wi-1",
+                attempt_id: "attempt-1",
+                resolver: &resolver,
+                extra_args: &[],
+                no_sandbox: false,
+                tester_no_sandbox: false,
+                resume_cancellation_requested_at: None,
+                coder_mapping_inputs: None,
+                learner_run_coder: Some(&coder),
+            })
+        };
+        let result = run().unwrap();
+        assert!(matches!(
+            result.outcomes.as_slice(),
+            [WorkAttemptRunOutcome::LearnerNotReady {
+                relaunchable: true,
+                ..
+            }]
+        ));
+        let failed = store.read_work_item("wi-1").unwrap();
+        let attempt = &failed.attempts[0];
+        let successor = &failed.merge_candidates[0].candidate_commit;
+        assert_ne!(successor, original);
+        assert_eq!(
+            attempt.learning.as_ref().unwrap().failure_stage,
+            Some(crate::work_model::LearningFailureStage::HandoffPublication)
+        );
+        let task = attempt.tasks.last().unwrap();
+        assert_eq!(task.kind, TaskKind::Learn);
+        assert_eq!(task.status, TaskStatus::Complete);
+        let execution = crate::execution::record_path_for_artifact(
+            &project,
+            &task.artifact_area.as_ref().unwrap().path,
+        );
+        let execution_bytes = fs::read(&execution).unwrap();
+        let run_dir = task.id.strip_prefix("attempt-1-learn-").unwrap();
+        let gate_path = project
+            .join(crate::learner::handoff_dir_rel("wi-1", "attempt-1"))
+            .join("runs")
+            .join(run_dir)
+            .join(crate::candidate_gate::CANDIDATE_GATE_FILE);
+        let gate_bytes = fs::read(&gate_path).unwrap();
+        let gate: crate::candidate_gate::CandidateGateEvidence =
+            serde_json::from_slice(&gate_bytes).unwrap();
+        assert_eq!(&gate.base_commit, original);
+        assert_eq!(&gate.candidate_commit, successor);
+        assert_eq!(fs::read(&results_path).unwrap(), result_bytes);
+        fs::remove_dir(handoff).unwrap();
+
+        assert_eq!(
+            resume(&project, "wi-1", "attempt-1", None).unwrap(),
+            ResumeDispatchOutcome::Created
+        );
+        let queued = fs::read(queue_file(&project, "wi-1")).unwrap();
+        let reject_unchanged = |message: &str| {
+            let before = store.read_work_item("wi-1").unwrap();
+            for error in [
+                resume(&project, "wi-1", "attempt-1", Some(10)).unwrap_err(),
+                claim(&project, "wi-1", "attempt-1").unwrap_err(),
+                run().unwrap_err(),
+            ] {
+                assert!(format!("{error:#}").contains(message), "{error:#}");
+            }
+            assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), queued);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+        };
+
+        let status = crate::work_status::summarize_work_item(&failed, Some(&project));
+        assert_eq!(
+            status.next_action.as_deref(),
+            Some("fluent queue resume wi-1 --attempt attempt-1")
+        );
+
+        fs::remove_file(&gate_path).unwrap();
+        reject_unchanged("read retained Learner candidate gate");
+        fs::write(&gate_path, &gate_bytes).unwrap();
+
+        let mut changed_gate = gate.clone();
+        changed_gate.tester_results_path = Some("wrong-results.json".into());
+        fs::write(&gate_path, serde_json::to_vec(&changed_gate).unwrap()).unwrap();
+        reject_unchanged("different Tester evidence");
+        assert_eq!(store.read_work_item("wi-1").unwrap(), failed);
+        fs::write(&gate_path, &gate_bytes).unwrap();
+
+        fs::remove_file(&results_path).unwrap();
+        reject_unchanged("canonical Tester evidence");
+        fs::write(&results_path, &result_bytes).unwrap();
+        assert_eq!(store.read_work_item("wi-1").unwrap(), failed);
+
+        store
+            .mutate_work_item("wi-1", |item| {
+                item.attempts[0].learning.as_mut().unwrap().failure_stage = None;
+                Ok(())
+            })
+            .unwrap();
+        reject_unchanged("no completed canonical Tester");
+        store
+            .mutate_work_item("wi-1", |item| {
+                item.attempts[0].learning = attempt.learning.clone();
+                Ok(())
+            })
+            .unwrap();
+
+        crate::git::run(
+            &workspace,
+            &["reset", "--hard", original],
+            "restore fixture base",
+        )
+        .unwrap();
+        fs::write(workspace.join("README.md"), "unreviewed change\n").unwrap();
+        crate::git::run(&workspace, &["add", "README.md"], "stage outside expertise").unwrap();
+        crate::git::run(
+            &workspace,
+            &["commit", "-qm", "Update expertise"],
+            "forge expertise successor",
+        )
+        .unwrap();
+        let unrelated =
+            crate::git::run_stdout(&workspace, &["rev-parse", "HEAD"], "unrelated HEAD").unwrap();
+        let set_pointer = |commit: &str| {
+            store
+                .mutate_work_item("wi-1", |item| {
+                    item.attempts[0]
+                        .tasks
+                        .iter_mut()
+                        .find(|task| task.kind == TaskKind::Write)
+                        .unwrap()
+                        .output
+                        .as_mut()
+                        .unwrap()
+                        .commit = commit.into();
+                    item.merge_candidates[0].candidate_commit = commit.into();
+                    Ok(())
+                })
+                .unwrap()
+        };
+        reject_unchanged("HEAD no longer matches");
+        set_pointer(&unrelated);
+        let mut forged = gate.clone();
+        forged.candidate_commit = unrelated;
+        fs::write(&gate_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+        reject_unchanged("outside expertise");
+        crate::git::run(
+            &workspace,
+            &["reset", "--hard", successor],
+            "restore verified successor",
+        )
+        .unwrap();
+        set_pointer(successor);
+        fs::write(&gate_path, &gate_bytes).unwrap();
+
+        assert!(claim(&project, "wi-1", "attempt-1").unwrap().is_some());
+        let result = run().unwrap();
+        assert!(matches!(
+            result.outcomes.as_slice(),
+            [WorkAttemptRunOutcome::MergeCandidateReady { .. }]
+        ));
+        let ready = store.read_work_item("wi-1").unwrap();
+        assert_eq!(&ready.merge_candidates[0].candidate_commit, successor);
+        assert_eq!(
+            &ready.attempts[0].tasks[..attempt.tasks.len()],
+            &attempt.tasks
+        );
+        assert!(ready.attempts[0].learning.as_ref().unwrap().is_succeeded());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read(gate_path).unwrap(), gate_bytes);
+        assert_eq!(fs::read(execution).unwrap(), execution_bytes);
+        assert_eq!(fs::read(results_path).unwrap(), result_bytes);
+    }
+
+    #[test]
     fn learner_retry_status_uses_current_candidate_eligibility() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("main");

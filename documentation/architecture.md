@@ -5060,7 +5060,7 @@ fall back to the superseded later Attempt merely because the frontier changed.
 A dirty, advanced, live, multi-task, or output-bearing later Attempt fails
 closed. Queue history and superseded Attempts remain available for audit.
 
-An explicit queue resume can retry a failed pre-land Learner after the
+An explicit queue resume can retry a relaunchable pre-land Learner failure after the
 Attempt completes with passing reviews and its previous dispatch is blocked.
 Queue admission and claim share a read-only check. They require exactly one
 pending, unreviewed Merge Candidate, a clean workspace at the recorded commit,
@@ -5073,10 +5073,15 @@ The latest Learning run must match a failed Learn Task, or a completed Learn
 Task when Fluent recorded a handoff publication failure. Unrelated failed or
 incomplete work blocks retry. The resume preserves the previous
 dispatch and all Task and execution records. The Attempt repeats admission
-before reserving a new run and executes only the Learner. When an interrupted
-invocation has settled, Fluent records its verified execution with the next
-reservation so later retries can recognize the interruption and preserve the
-original Task.
+before reserving a new run and executes only the Learner. For a typed handoff
+publication failure that retains a verified expertise-only successor, the
+Learner candidate gates and Git history must lead back to the original passing
+review and canonical Tester evidence.
+
+Use foreground `fluent attempt run <work-item-id> <attempt-id>` when a native
+Learner was interrupted with Learning still in progress. After proving that
+the invocation has settled, Fluent records its execution with the next
+reservation and preserves the original Task.
 
 Fluent holds the Learner lease across a logical run, including schema repairs.
 It reserves the initial invocation and every possible repair slot before

@@ -1325,30 +1325,7 @@ fn validate_completed_downstream_evidence_with_gate(
         "{gate_name} candidate gate names different Tester evidence"
     );
     if use_learner_gate {
-        let expected_checks = [
-            "candidate-identity",
-            "whitespace",
-            "commit-metadata",
-            "behavior-references",
-            "tester-reference-evidence",
-            "project-check",
-        ];
-        anyhow::ensure!(
-            gate.metadata_rewrite.is_none()
-                && gate.checks.len() == expected_checks.len()
-                && expected_checks.iter().all(|name| {
-                    gate.checks
-                        .iter()
-                        .filter(|check| check.name == *name)
-                        .count()
-                        == 1
-                })
-                && gate.checks.iter().any(|check| {
-                    check.name == "candidate-identity"
-                        && check.status == crate::candidate_gate::CandidateCheckStatus::Passed
-                }),
-            "Learner candidate gate has incomplete or malformed checks"
-        );
+        crate::candidate_gate::validate_retained_learner_gate(&gate)?;
     }
     anyhow::ensure!(
         gate.checks.iter().all(|check| {

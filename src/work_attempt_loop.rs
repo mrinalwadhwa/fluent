@@ -4453,7 +4453,7 @@ fn run_prepared_learner_step(
         let reservation = mutate_attempt_work_item(store, &work_item_id, |item| {
             let index = attempt_index_by_id(item, &attempt_id)?;
             item.attempts[index].ensure_not_canceled()?;
-            let settled_interruption = if !mode.is_post_land()
+            let admission = if !mode.is_post_land()
                 && (retrying_native_learner
                     || has_native_learner_retry_history(&item.attempts[index]))
             {
@@ -4473,14 +4473,15 @@ fn run_prepared_learner_step(
                     reason: format!("{error:#}"),
                 })?
             } else {
-                None
+                crate::lifecycle_recovery::LearnerRetryAdmission::default()
             };
             let attempt = &mut item.attempts[index];
             let reservation = reserve_learner_run(attempt, learner_coder);
             if matches!(reservation, LearnerReservation::Skip) {
                 return Ok(reservation);
             }
-            if let Some(interruption) = settled_interruption {
+            prepared_run.verified_tester_commit = admission.verified_tester_commit;
+            if let Some(interruption) = admission.settled_interruption {
                 attempt.artifacts.push(interruption);
             }
 
@@ -4669,6 +4670,7 @@ struct PreparedLearnerRun {
     denied_write_roots: Vec<PathBuf>,
     run_dir: PathBuf,
     repairs: Vec<PreparedLearnerRepairRun>,
+    verified_tester_commit: Option<String>,
     launch_reservations: Vec<crate::execution::LaunchReservation>,
     isolated_workspace: Option<HandoffOnlyWorkspace>,
 }
@@ -4884,6 +4886,7 @@ fn prepare_learner_run(
         denied_write_roots,
         run_dir,
         repairs,
+        verified_tester_commit: None,
         launch_reservations: Vec::new(),
         isolated_workspace,
     })
@@ -4995,6 +4998,7 @@ fn settle_no_expertise_learner(
         &write_output.commit,
         &write_output.commit,
         &prepared_run.run_dir,
+        None,
     ) {
         settle_native_learner_invocations(
             store,
@@ -5638,6 +5642,7 @@ fn try_learn(
                 model: model.as_deref(),
                 effort: effort.as_deref(),
                 prepared_sandbox: prepared_run.sandbox.as_ref(),
+                verified_tester_commit: prepared_run.verified_tester_commit.as_deref(),
                 repair_runs: &prepared_run.repairs,
             },
         );
@@ -5857,6 +5862,7 @@ struct PreLandLearnerContext<'a> {
     model: Option<&'a str>,
     effort: Option<&'a str>,
     prepared_sandbox: Option<&'a work_task_executor::PreparedLearnerSandbox>,
+    verified_tester_commit: Option<&'a str>,
     repair_runs: &'a [PreparedLearnerRepairRun],
 }
 
@@ -5999,6 +6005,7 @@ fn run_pre_land_learner(
         &write_output.commit,
         candidate_commit,
         &current_run_dir,
+        ctx.verified_tester_commit,
     )?;
 
     // Stamp the final handoff — a last validation of the accepted draft — with the
@@ -6051,6 +6058,7 @@ fn run_learner_candidate_gate(
     base_commit: &str,
     candidate_commit: &str,
     run_dir: &Path,
+    verified_tester_commit: Option<&str>,
 ) -> Result<()> {
     let attempt = &item.attempts[attempt_index];
     let task_id = attempt
@@ -6062,8 +6070,8 @@ fn run_learner_candidate_gate(
     let artifact_path = run_dir.join(crate::candidate_gate::CANDIDATE_GATE_FILE);
     let tester_results = latest_tester_results_path(project_root, attempt);
     let accepted_tester_commands = accepted_external_tester_commands(project_root, attempt);
-    let evidence =
-        crate::candidate_gate::run_candidate_gate(crate::candidate_gate::CandidateGateRequest {
+    let evidence = crate::candidate_gate::run_learner_gate_with_verified_tester(
+        crate::candidate_gate::CandidateGateRequest {
             project_root,
             workspace,
             work_item_id: &item.id,
@@ -6078,7 +6086,9 @@ fn run_learner_candidate_gate(
             tester_results_path: tester_results.as_deref(),
             accepted_tester_commands: &accepted_tester_commands,
             artifact_path: &artifact_path,
-        })?;
+        },
+        verified_tester_commit,
+    )?;
     match evidence.disposition {
         crate::candidate_gate::CandidateGateDisposition::Passed => Ok(()),
         crate::candidate_gate::CandidateGateDisposition::Rejected => bail!(
@@ -7423,23 +7433,7 @@ impl LearnerGitTransaction {
             "author canonical expertise commit",
         )?;
         let head = git::run_stdout(workspace, &["rev-parse", "HEAD"], "resolve canonical HEAD")?;
-        let parents = git::run_stdout(
-            workspace,
-            &["show", "--no-patch", "--format=%P", &head],
-            "resolve canonical commit parents",
-        )?;
-        let mut parents = parents.split_whitespace();
-        if parents.next() != Some(self.baseline.as_str()) || parents.next().is_some() {
-            bail!("canonical expertise commit must have the Learner baseline as its sole parent");
-        }
-        let subject = git::run_stdout(
-            workspace,
-            &["show", "--no-patch", "--format=%s", &head],
-            "resolve canonical commit subject",
-        )?;
-        if subject != "Update expertise" {
-            bail!("canonical expertise commit has an unexpected subject {subject:?}");
-        }
+        verify_canonical_expertise_commit(workspace, &self.baseline, &head)?;
         let status = git::run_stdout(
             workspace,
             &["status", "--porcelain", "--untracked-files=all"],
@@ -7738,12 +7732,50 @@ fn apply_learner_confinement(
     })
 }
 
+/// Verify the identity of the host-normalized expertise successor.
+pub(crate) fn verify_canonical_expertise_commit(
+    workspace: &Path,
+    base: &str,
+    head: &str,
+) -> Result<()> {
+    let parents = git::run_stdout(
+        workspace,
+        &[
+            "show",
+            "--no-patch",
+            "--format=%P",
+            "--end-of-options",
+            head,
+        ],
+        "resolve canonical commit parents",
+    )?;
+    let mut parents = parents.split_whitespace();
+    if parents.next() != Some(base) || parents.next().is_some() {
+        bail!("canonical expertise commit must have the Learner baseline as its sole parent");
+    }
+    let subject = git::run_stdout(
+        workspace,
+        &[
+            "show",
+            "--no-patch",
+            "--format=%s",
+            "--end-of-options",
+            head,
+        ],
+        "resolve canonical commit subject",
+    )?;
+    if subject != "Update expertise" {
+        bail!("canonical expertise commit has an unexpected subject {subject:?}");
+    }
+    Ok(())
+}
+
 /// Whether an accounted Learner path is a file strictly beneath
 /// `.fluent/expertise/`. The check is component-aware, not a textual prefix: it
 /// rejects the directory itself, sibling prefixes such as
 /// `.fluent/expertise-notes`, absolute paths, and any `.`/`..`/empty component,
 /// so a lexical near-miss can never be accepted as expertise.
-fn is_learner_path_in_bounds(path: &str) -> bool {
+pub(crate) fn is_learner_path_in_bounds(path: &str) -> bool {
     let mut components = path.split('/');
     if components.next() != Some(".fluent") {
         return false;
@@ -12764,6 +12796,7 @@ mod tests {
                 denied_write_roots: Vec::new(),
                 run_dir: run_dir.clone(),
                 repairs: Vec::new(),
+                verified_tester_commit: None,
                 launch_reservations: Vec::new(),
                 isolated_workspace: None,
             };
@@ -12860,6 +12893,7 @@ mod tests {
             denied_write_roots: Vec::new(),
             run_dir: run_dir.clone(),
             repairs: Vec::new(),
+            verified_tester_commit: None,
             launch_reservations: Vec::new(),
             isolated_workspace: None,
         };

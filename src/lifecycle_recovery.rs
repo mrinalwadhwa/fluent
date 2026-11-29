@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -610,13 +611,19 @@ pub(crate) fn inspect_learner_retry_recovery(
     inspect_learner_retry_launch(project_root, item, attempt_id).map(|_| ())
 }
 
+#[derive(Default)]
+pub(crate) struct LearnerRetryAdmission {
+    pub(crate) settled_interruption: Option<ArtifactRef>,
+    pub(crate) verified_tester_commit: Option<String>,
+}
+
 /// Recheck the same admission conditions when the caller already owns the
 /// Learner lease and is about to reserve the next run.
 pub(crate) fn inspect_learner_retry_launch(
     project_root: &Path,
     item: &WorkItem,
     attempt_id: &str,
-) -> Result<Option<ArtifactRef>> {
+) -> Result<LearnerRetryAdmission> {
     let attempt = item
         .attempts
         .iter()
@@ -684,27 +691,174 @@ pub(crate) fn inspect_learner_retry_launch(
     }
 
     if has_learn_history {
-        let settled_interruption = inspect_native_learner_history(project_root, attempt, learning)?;
+        let proof = learner_retry_proof_attempt(project_root, item, attempt)?;
+        let settled_interruption =
+            inspect_native_learner_history(project_root, attempt, &proof, learning)?;
         crate::recovery_contracts::review_coverage::ensure_landing_review_bindings(
             project_root,
             item,
             candidate,
         )?;
         anyhow::ensure!(
-            crate::recovery_contracts::assess_canonical_checks(project_root, attempt)?
+            crate::recovery_contracts::assess_canonical_checks(project_root, &proof)
+                .context("validate retained canonical Tester evidence")?
                 .is_satisfied(),
             "Learner retry candidate has unresolved canonical Tester checks"
         );
-        return Ok(settled_interruption);
+        let verified_tester_commit = match proof {
+            Cow::Owned(proof) => proof
+                .latest_materialized_write_index()
+                .and_then(|index| proof.tasks[index].output.as_ref())
+                .map(|output| output.commit.clone()),
+            Cow::Borrowed(_) => None,
+        };
+        return Ok(LearnerRetryAdmission {
+            settled_interruption,
+            verified_tester_commit,
+        });
     }
     inspect_learner_terminal_history(Some(project_root), attempt, &item.id)?;
-    Ok(None)
+    Ok(LearnerRetryAdmission::default())
+}
+
+/// Recover the original tested identity for a typed capture publication failure.
+pub(crate) fn learner_retry_proof_attempt<'a>(
+    project_root: &Path,
+    item: &WorkItem,
+    attempt: &'a Attempt,
+) -> Result<Cow<'a, Attempt>> {
+    if !item.learner_mode.is_capture()
+        || attempt.terminal_mode != crate::work_model::TerminalMode::Native
+        || !attempt.learning.as_ref().is_some_and(|learning| {
+            learning.is_failed()
+                && learning.is_relaunchable()
+                && learning.failure_stage == Some(LearningFailureStage::HandoffPublication)
+        })
+        || !attempt
+            .tasks
+            .iter()
+            .any(|task| task.kind == TaskKind::Learn)
+    {
+        return Ok(Cow::Borrowed(attempt));
+    }
+    let writer_index = attempt
+        .latest_materialized_write_index()
+        .context("Learner retry has no materialized Writer")?;
+    let output = attempt.tasks[writer_index]
+        .output
+        .as_ref()
+        .context("Learner retry Writer has no candidate output")?;
+    let (tester_index, tester) = attempt
+        .tasks
+        .iter()
+        .enumerate()
+        .skip(writer_index + 1)
+        .rfind(|(_, task)| {
+            task.kind == TaskKind::Tester
+                && task.status == TaskStatus::Complete
+                && !task.is_failed_command_recheck()
+        })
+        .context("Learner retry has no completed canonical Tester after the Writer")?;
+    let tested = &tester
+        .review_context
+        .as_ref()
+        .context("Learner retry Tester has no candidate context")?
+        .candidate_commit;
+    if *tested == output.commit {
+        return Ok(Cow::Borrowed(attempt));
+    }
+
+    let workspace = resolve_managed_sibling_workspace_path(
+        project_root,
+        &output.workspace_path,
+        "Learner publication recovery workspace",
+    )?;
+    let tester_results = format!(
+        "{}/tester-results.json",
+        work_artifact_path(&item.id, &attempt.id, &tester.id)
+    );
+    let run_root = crate::learner::handoff_dir_rel(&item.id, &attempt.id);
+    let task_prefix = format!("{}-learn-", attempt.id);
+    let mut successor = output.commit.clone();
+    // Every accepted transition comes from the matching completed invocation.
+    // A later publication retry can leave the same commit or add another
+    // expertise-only successor, so follow the recorded gates back to the Tester.
+    for task in attempt.tasks[tester_index + 1..]
+        .iter()
+        .rev()
+        .filter(|task| task.kind == TaskKind::Learn && task.status == TaskStatus::Complete)
+    {
+        let run = task
+            .id
+            .strip_prefix(&task_prefix)
+            .filter(|name| learner_invocation_number(name).is_some())
+            .context("Learner candidate gate has no matching invocation")?;
+        let relative_gate = format!(
+            "{run_root}/runs/{run}/{}",
+            crate::candidate_gate::CANDIDATE_GATE_FILE
+        );
+        let path =
+            crate::managed_artifact::validate_managed_file_path(project_root, &relative_gate)
+                .context("read retained Learner candidate gate")?;
+        let gate =
+            crate::candidate_gate::read_prior_writer_gate(&path).map_err(anyhow::Error::msg)?;
+        crate::candidate_gate::validate_retained_learner_gate(&gate)?;
+        anyhow::ensure!(
+            gate.candidate_commit == successor,
+            "Learner candidate gate names a different successor"
+        );
+        anyhow::ensure!(
+            gate.tester_results_path.as_deref() == Some(tester_results.as_str()),
+            "Learner candidate gate names different Tester evidence"
+        );
+        if gate.base_commit != successor {
+            crate::work_attempt_loop::verify_canonical_expertise_commit(
+                &workspace,
+                &gate.base_commit,
+                &successor,
+            )?;
+            let paths = crate::review_invalidation::changed_paths_between(
+                &workspace,
+                &gate.base_commit,
+                &successor,
+            )?;
+            anyhow::ensure!(
+                !paths.is_empty()
+                    && paths
+                        .iter()
+                        .all(|path| crate::work_attempt_loop::is_learner_path_in_bounds(path)),
+                "Learner candidate gate successor changes paths outside expertise or has no expertise change"
+            );
+        }
+        successor = gate.base_commit;
+        if successor == *tested {
+            break;
+        }
+    }
+    anyhow::ensure!(
+        successor == *tested,
+        "Learner candidate gates do not lead back to the tested Writer"
+    );
+    if let Some(transition) = &output.learner_canonicalization {
+        anyhow::ensure!(
+            transition.from_commit == *tested && transition.to_commit == output.commit,
+            "Learner canonicalization disagrees with the retained candidate gates"
+        );
+    }
+    // Assess only the original proof against its original Git identity.
+    // The caller retains the real Writer, Tasks and pending candidate.
+    let mut proof = attempt.clone();
+    let output = proof.tasks[writer_index].output.as_mut().unwrap();
+    output.commit = successor;
+    output.learner_canonicalization = None;
+    Ok(Cow::Owned(proof))
 }
 
 /// Associate native Learn Tasks with the logical runs that reserved them.
 fn inspect_native_learner_history(
     project_root: &Path,
     attempt: &Attempt,
+    proof: &Attempt,
     learning: &AttemptLearning,
 ) -> Result<Option<ArtifactRef>> {
     let runs = learning.runs;
@@ -722,7 +876,7 @@ fn inspect_native_learner_history(
     let writer_index = attempt
         .latest_materialized_write_index()
         .context("Learner retry has no materialized Writer")?;
-    let candidate_commit = &attempt.tasks[writer_index]
+    let candidate_commit = &proof.tasks[writer_index]
         .output
         .as_ref()
         .context("Learner retry Writer has no candidate output")?

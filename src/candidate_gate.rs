@@ -168,10 +168,32 @@ pub(crate) fn run_candidate_gate_with_prior_and_role(
     prior_candidate_gate_path: Option<&Path>,
     writer_role: Option<&str>,
 ) -> Result<CandidateGateEvidence> {
-    let evidence = assess_candidate_gate_with_prior_and_role(
+    run_candidate_gate_with_proof(request, prior_candidate_gate_path, writer_role, None)
+}
+
+/// Revalidate original Tester proof carried by a verified capture publication retry.
+pub(crate) fn run_learner_gate_with_verified_tester(
+    request: CandidateGateRequest<'_>,
+    tested_commit: Option<&str>,
+) -> Result<CandidateGateEvidence> {
+    anyhow::ensure!(
+        request.phase == CandidateGatePhase::Learner,
+        "retry proof belongs to a Learner gate"
+    );
+    run_candidate_gate_with_proof(request, None, None, tested_commit)
+}
+
+fn run_candidate_gate_with_proof(
+    request: CandidateGateRequest<'_>,
+    prior_candidate_gate_path: Option<&Path>,
+    writer_role: Option<&str>,
+    tested_commit: Option<&str>,
+) -> Result<CandidateGateEvidence> {
+    let evidence = assess_candidate_gate(
         CandidateGateRequest { ..request },
         prior_candidate_gate_path,
         writer_role,
+        tested_commit,
     )?;
     let parent = request
         .artifact_path
@@ -200,13 +222,22 @@ pub(crate) fn assess_candidate_gate_with_prior_and_role(
     prior_candidate_gate_path: Option<&Path>,
     writer_role: Option<&str>,
 ) -> Result<CandidateGateEvidence> {
+    assess_candidate_gate(request, prior_candidate_gate_path, writer_role, None)
+}
+
+fn assess_candidate_gate(
+    request: CandidateGateRequest<'_>,
+    prior_candidate_gate_path: Option<&Path>,
+    writer_role: Option<&str>,
+    tested_commit: Option<&str>,
+) -> Result<CandidateGateEvidence> {
     let identity = check_candidate_identity(&request, prior_candidate_gate_path, writer_role)?;
     let mut checks = vec![
         identity.check,
         check_whitespace(&request, &identity.effective_base_commit)?,
         check_commit_metadata(&request, &identity.effective_base_commit)?,
     ];
-    checks.extend(check_behavior_references(&request)?);
+    checks.extend(check_behavior_references(&request, tested_commit)?);
     checks.push(run_project_check(
         &request,
         &identity.effective_base_commit,
@@ -548,6 +579,43 @@ fn is_ancestor(workspace: &Path, base: &str, candidate: &str) -> Result<bool> {
             .status
             .success(),
     )
+}
+
+/// Check the recorded shape of a passing Learner gate before reusing its evidence.
+pub(crate) fn validate_retained_learner_gate(gate: &CandidateGateEvidence) -> Result<()> {
+    let expected_checks = [
+        "candidate-identity",
+        "whitespace",
+        "commit-metadata",
+        "behavior-references",
+        "tester-reference-evidence",
+        "project-check",
+    ];
+    anyhow::ensure!(
+        gate.schema_version == CANDIDATE_GATE_SCHEMA_VERSION
+            && gate.phase == CandidateGatePhase::Learner
+            && gate.disposition == CandidateGateDisposition::Passed
+            && gate.metadata_rewrite.is_none()
+            && gate.checks.len() == expected_checks.len()
+            && expected_checks.iter().all(|name| {
+                gate.checks
+                    .iter()
+                    .filter(|check| check.name == *name)
+                    .count()
+                    == 1
+            })
+            && gate.checks.iter().any(|check| {
+                check.name == "candidate-identity" && check.status == CandidateCheckStatus::Passed
+            })
+            && gate.checks.iter().all(|check| {
+                matches!(
+                    check.status,
+                    CandidateCheckStatus::Passed | CandidateCheckStatus::Skipped
+                )
+            }),
+        "Learner candidate gate has incomplete or malformed checks"
+    );
+    Ok(())
 }
 
 pub(crate) fn read_prior_writer_gate(
@@ -1624,6 +1692,7 @@ fn check_commit_metadata(
 
 fn check_behavior_references(
     request: &CandidateGateRequest<'_>,
+    tested_commit: Option<&str>,
 ) -> Result<Vec<CandidateCheckEvidence>> {
     let contract = request.completion_contract;
     let results = request
@@ -1647,7 +1716,7 @@ fn check_behavior_references(
             )]);
         }
     };
-    let saved = match crate::work_model::WorkModelStore::new(request.project_root)
+    let mut saved = match crate::work_model::WorkModelStore::new(request.project_root)
         .read_work_item_snapshot(request.work_item_id)
     {
         Ok(item) => Some(item),
@@ -1669,6 +1738,30 @@ fn check_behavior_references(
             )]);
         }
     };
+    if let Some(tested_commit) = tested_commit {
+        let writer_output = saved
+            .as_mut()
+            .and_then(|item| {
+                item.attempts
+                    .iter_mut()
+                    .find(|attempt| attempt.id == request.attempt_id)
+            })
+            .and_then(|attempt| {
+                attempt
+                    .latest_materialized_write_index()
+                    .and_then(|index| attempt.tasks[index].output.as_mut())
+            });
+        let Some(output) = writer_output.filter(|output| output.commit == request.base_commit)
+        else {
+            return Ok(vec![check(
+                "tester-reference-evidence",
+                CandidateCheckStatus::Error,
+                vec!["Learner retry baseline changed before candidate verification".into()],
+            )]);
+        };
+        output.commit = tested_commit.to_string();
+        output.learner_canonicalization = None;
+    }
     let saved_attempt = saved.as_ref().and_then(|item| {
         item.attempts
             .iter()
@@ -4993,7 +5086,7 @@ mod tests {
         let store = crate::work_model::WorkModelStore::new(root.path());
         store.create_work_item(&item).unwrap();
         assert!(
-            check_behavior_references(&request)
+            check_behavior_references(&request, None)
                 .unwrap()
                 .iter()
                 .all(|check| check.status == CandidateCheckStatus::Passed)
@@ -5002,7 +5095,7 @@ mod tests {
         fs::write(&copy, fs::read(&result).unwrap()).unwrap();
         request.tester_results_path = Some(&copy);
         assert!(
-            check_behavior_references(&request)
+            check_behavior_references(&request, None)
                 .unwrap()
                 .iter()
                 .any(|check| check.status != CandidateCheckStatus::Passed)
@@ -5012,7 +5105,7 @@ mod tests {
         let child_bytes = fs::read(&child).unwrap();
         fs::remove_file(&child).unwrap();
         assert!(
-            check_behavior_references(&request)
+            check_behavior_references(&request, None)
                 .unwrap()
                 .iter()
                 .any(|check| check.status != CandidateCheckStatus::Passed)
@@ -5022,14 +5115,14 @@ mod tests {
         let bytes = fs::read(&saved).unwrap();
         fs::write(&saved, b"{broken snapshot").unwrap();
         assert!(
-            check_behavior_references(&request)
+            check_behavior_references(&request, None)
                 .unwrap()
                 .iter()
                 .any(|check| check.status != CandidateCheckStatus::Passed)
         );
         fs::remove_file(&saved).unwrap();
         assert!(
-            check_behavior_references(&request)
+            check_behavior_references(&request, None)
                 .unwrap()
                 .iter()
                 .any(|check| check.status != CandidateCheckStatus::Passed)

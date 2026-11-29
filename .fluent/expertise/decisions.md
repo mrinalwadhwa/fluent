@@ -320,6 +320,14 @@ Release binaries carry only an ad-hoc signature (`codesign --sign -`), applied i
 
 Host-owned Learner run evidence (transcript, submitted-draft snapshot, error, normalizations) lives under `.fluent/work/artifacts/<work>/<attempt>/learner/runs/run-<N>/`, while the coder writes only to a separate `staging` sibling inside that same run directory. It is deliberately *not* implemented by granting the whole `learner/` directory writable and then denying `learner/runs`. Seatbelt SBPL is last-match-wins, and the rendered profile places `(deny …)` rules ahead of the per-root `(allow file-write* (subpath …))` rules, so an allow on an ancestor subtree overrides a deny on a descendant. Host evidence must therefore live *outside* every granted writable subtree — a sibling of `staging`, not a denied child of a granted root. The run index is allocated from on-disk state (scan existing `run-<N>`, exclusive-create the next), never from the in-memory Learning record, so a lost or omitted record cannot reuse a run identity. Do not "simplify" this into a granted-parent-with-denied-child layout; it would silently let the sandboxed coder write its own run evidence. Related: [[sandbox-denials-track-template-grants]].
 
+Allocate each invocation directory independently. Under the held Learner
+lease, reserve the initial invocation and every repair slot together for one
+logical Learning run. All slots must settle before a later logical run begins.
+Recovery uses overlapping reservations to identify one run, ordered disjoint
+groups to identify successive runs, and the persisted Learning run count to
+check that the history is complete. Reserve repair slots before launch so
+recovery can continue to distinguish these groups.
+
 ---
 
 ## The transcript pump's console sink is synchronous and terminal-only; config is per-capture and status has one coordinator

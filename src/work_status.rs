@@ -206,7 +206,10 @@ pub fn summarize_work_item(item: &WorkItem, project_root: Option<&Path>) -> Work
         .filter(|_| evidence_history.is_none())
         .and_then(|attempt| {
             project_root.and_then(|root| {
-                crate::verification_assessment::assess_current_verification(root, attempt).ok()
+                let proof =
+                    crate::lifecycle_recovery::learner_retry_proof_attempt(root, item, attempt)
+                        .ok()?;
+                crate::verification_assessment::assess_current_verification(root, &proof).ok()
             })
         });
     WorkItemStatus {
@@ -509,7 +512,14 @@ pub fn work_item_show_value(
         output["recovery-blocker"] = serde_json::to_value(blocker)?;
     }
     if let Some(attempt) = attempt {
-        match crate::recovery_contracts::required_check_recovery_status(project_root, attempt) {
+        let proof =
+            crate::lifecycle_recovery::learner_retry_proof_attempt(project_root, item, attempt);
+        match proof
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))
+            .and_then(|proof| {
+                crate::recovery_contracts::required_check_recovery_status(project_root, proof)
+            }) {
             Ok(Some(status)) => {
                 output["evidence-recovery"] = serde_json::to_value(status)?;
             }
@@ -525,8 +535,9 @@ pub fn work_item_show_value(
                     && task.output.is_some()
             })
         {
-            match crate::verification_assessment::assess_current_verification(project_root, attempt)
-            {
+            match proof.and_then(|proof| {
+                crate::verification_assessment::assess_current_verification(project_root, &proof)
+            }) {
                 Ok(verification) => {
                     output["verification"] = serde_json::to_value(verification)?;
                 }
@@ -1156,22 +1167,29 @@ fn derive_attempt_recovery_guidance(
             blocker: None,
         };
     }
-    let required_check =
-        project_root.and_then(
-            |root| match crate::recovery_contracts::required_check_recovery_status(root, attempt) {
-                Ok(Some(status)) => Some(AttemptRecoveryGuidance {
-                    next_action: status.next_action,
-                    blocker: Some(status.reason),
-                }),
-                Err(error) => Some(AttemptRecoveryGuidance {
-                    next_action: None,
-                    blocker: Some(format!(
-                        "Required check proof is missing or changed: {error:#}"
-                    )),
-                }),
-                Ok(None) => None,
-            },
-        );
+    let required_check = project_root.and_then(|root| {
+        let proof = match item {
+            Some(item) => {
+                crate::lifecycle_recovery::learner_retry_proof_attempt(root, item, attempt)
+            }
+            None => Ok(std::borrow::Cow::Borrowed(attempt)),
+        };
+        match proof.and_then(|proof| {
+            crate::recovery_contracts::required_check_recovery_status(root, &proof)
+        }) {
+            Ok(Some(status)) => Some(AttemptRecoveryGuidance {
+                next_action: status.next_action,
+                blocker: Some(status.reason),
+            }),
+            Err(error) => Some(AttemptRecoveryGuidance {
+                next_action: None,
+                blocker: Some(format!(
+                    "Required check proof is missing or changed: {error:#}"
+                )),
+            }),
+            Ok(None) => None,
+        }
+    });
     if let Some((root, item)) = project_root.zip(item)
         && crate::lifecycle_recovery::is_learner_retry_recovery(item, &attempt.id)
     {
