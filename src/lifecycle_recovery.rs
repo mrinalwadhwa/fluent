@@ -775,14 +775,14 @@ pub(crate) fn learner_retry_proof_attempt<'a>(
     }) {
         return Ok(Cow::Borrowed(attempt));
     }
-    learner_candidate_proof_attempt(project_root, item, attempt, false)
+    learner_candidate_proof_attempt(project_root, item, attempt, None)
 }
 
 fn learner_candidate_proof_attempt<'a>(
     project_root: &Path,
     item: &WorkItem,
     attempt: &'a Attempt,
-    succeeded: bool,
+    landing_origin: Option<&str>,
 ) -> Result<Cow<'a, Attempt>> {
     if !item.learner_mode.is_capture()
         || attempt.terminal_mode != crate::work_model::TerminalMode::Native
@@ -816,7 +816,8 @@ fn learner_candidate_proof_attempt<'a>(
         .as_ref()
         .context("Learner retry Tester has no candidate context")?
         .candidate_commit;
-    if *tested == output.commit && !succeeded {
+    let learned = landing_origin.unwrap_or(&output.commit);
+    if tested == learned && landing_origin.is_none() {
         return Ok(Cow::Borrowed(attempt));
     }
 
@@ -831,7 +832,7 @@ fn learner_candidate_proof_attempt<'a>(
     );
     let run_root = crate::learner::handoff_dir_rel(&item.id, &attempt.id);
     let task_prefix = format!("{}-learn-", attempt.id);
-    let mut successor = output.commit.clone();
+    let mut successor = learned.to_owned();
     // Every accepted transition comes from the matching completed invocation.
     // A later publication retry can leave the same commit or add another
     // expertise-only successor, so follow the recorded gates back to the Tester.
@@ -884,7 +885,7 @@ fn learner_candidate_proof_attempt<'a>(
         }
         // A capture that neither changed the candidate nor reused an earlier
         // Tester identity does not record a gate digest.
-        if *tested != output.commit
+        if tested != learned
             || attempt.artifacts.iter().any(|artifact| {
                 artifact.path == binding.path
                     && crate::candidate_gate::is_learner_gate_binding(artifact)
@@ -904,10 +905,14 @@ fn learner_candidate_proof_attempt<'a>(
         successor == *tested,
         "Learner candidate gates do not lead back to the tested Writer"
     );
-    if *tested == output.commit {
+    if tested == learned && *tested == output.commit {
         return Ok(Cow::Borrowed(attempt));
     }
-    if let Some(transition) = &output.learner_canonicalization {
+    // A published landing rebase can also move the saved canonicalization
+    // pointers. The retained gates already proved the original transition.
+    if learned == output.commit
+        && let Some(transition) = &output.learner_canonicalization
+    {
         anyhow::ensure!(
             transition.from_commit == *tested && transition.to_commit == output.commit,
             "Learner canonicalization disagrees with the retained candidate gates"
@@ -929,6 +934,7 @@ pub(crate) fn inspect_succeeded_learner_history(
     item: &WorkItem,
     attempt: &Attempt,
     candidate: &MergeCandidate,
+    learned_commit: &str,
 ) -> Result<()> {
     let learning = attempt
         .learning
@@ -952,23 +958,14 @@ pub(crate) fn inspect_succeeded_learner_history(
             && handoff.source_merge_candidate_id.as_deref() == Some(candidate.id.as_str()),
         "Learner handoff does not match the landing candidate"
     );
-    let output = attempt
-        .latest_materialized_write_index()
-        .and_then(|index| attempt.tasks[index].output.as_ref())
-        .context("succeeded Learning has no materialized Writer")?;
-    anyhow::ensure!(
-        output.commit == candidate.candidate_commit
-            && output.workspace_path == candidate.source_workspace.path
-            && crate::recovery_contracts::candidate_workspace_is_clean_at_managed(
-                project_root,
-                output,
-                &candidate.candidate_commit,
-            ),
-        "Learner history requires the exact clean landing candidate"
-    );
-    let proof = learner_candidate_proof_attempt(project_root, item, attempt, true)?;
+    let proof = learner_candidate_proof_attempt(project_root, item, attempt, Some(learned_commit))?;
     inspect_native_learner_history(project_root, attempt, &proof, learning)?;
-    if let Cow::Owned(proof) = proof {
+    if let Cow::Owned(proof) = proof
+        && proof
+            .latest_materialized_write_index()
+            .and_then(|index| proof.tasks[index].output.as_ref())
+            .is_some_and(|output| output.commit != learned_commit)
+    {
         let canonical = crate::recovery_contracts::assess_canonical_checks(project_root, &proof)
             .context("validate retained canonical Tester evidence")?;
         anyhow::ensure!(
@@ -1139,8 +1136,7 @@ fn inspect_native_learner_history(
         let interrupted_task = interrupted && latest && task.status == TaskStatus::Executing;
         // A replacement reservation records its predecessor's proven
         // settlement. Revalidate that execution on every subsequent retry.
-        let retained_interruption = !succeeded
-            && task.status == TaskStatus::Executing
+        let retained_interruption = task.status == TaskStatus::Executing
             && batch < runs as usize
             && attempt.artifacts.contains(&native_record);
         anyhow::ensure!(

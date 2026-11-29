@@ -660,6 +660,10 @@ mod native_learner_landing {
 
     fn launch(task: ClaudeNativeTask<'_>) -> anyhow::Result<()> {
         let failed = matches!(task.identity.task_id.as_str(), FAILED_LEARN | FAILED_REBASE);
+        launch_and_settle(task, failed)
+    }
+
+    fn launch_and_settle(task: ClaudeNativeTask<'_>, failed: bool) -> anyhow::Result<()> {
         let mut child = Command::new("/bin/sleep");
         child.arg("30");
         let mut session = TerminalSession::start_owned_fixture(task.identity, child, || Ok(()))?;
@@ -671,6 +675,9 @@ mod native_learner_landing {
     }
 
     fn launch_with_expertise(task: ClaudeNativeTask<'_>) -> anyhow::Result<()> {
+        if task.identity.role == "rebase" && task.identity.task_id != FAILED_REBASE {
+            git::run(task.workspace, &["rebase", "main"], "rebase native fixture")?;
+        }
         if task.identity.role == "learner" && task.identity.task_id != FAILED_LEARN {
             let expertise = task.workspace.join(".fluent/expertise");
             fs::create_dir_all(&expertise)?;
@@ -679,7 +686,26 @@ mod native_learner_landing {
         launch(task)
     }
 
-    fn failed_landing_after_learner_retry(expect_expertise: bool) -> LandingFixture {
+    fn launch_with_interruption(task: ClaudeNativeTask<'_>) -> anyhow::Result<()> {
+        let failed = if task.identity.role == "learner" {
+            WorkModelStore::new(&task.identity.source_root)
+                .read_work_item("work-1")?
+                .attempts[0]
+                .learning
+                .as_ref()
+                .unwrap()
+                .runs
+                <= 2
+        } else {
+            task.identity.task_id == FAILED_REBASE
+        };
+        launch_and_settle(task, failed)
+    }
+
+    fn failed_landing_after_learner_retry(
+        expect_expertise: bool,
+        interrupt_first: bool,
+    ) -> LandingFixture {
         let mut fx = fixture_mode(LearnerMode::Capture);
         fx.root = fx.root.canonicalize().unwrap();
         fx.store = WorkModelStore::new(&fx.root);
@@ -713,7 +739,8 @@ mod native_learner_landing {
             .unwrap();
 
         with_fixture_provider(&fx, || {
-            for succeeded in [false, true] {
+            let runs = if interrupt_first { 3 } else { 2 };
+            for run in 1..=runs {
                 run_attempt(WorkAttemptRunConfig {
                     project_root: &fx.root,
                     store: &fx.store,
@@ -729,8 +756,25 @@ mod native_learner_landing {
                 .unwrap();
                 let item = fx.store.read_work_item("work-1").unwrap();
                 let learning = item.attempts[0].learning.as_ref().unwrap();
-                assert_eq!(learning.is_succeeded(), succeeded, "{learning:?}");
-                assert_eq!(learning.runs, if succeeded { 2 } else { 1 });
+                assert_eq!(learning.is_succeeded(), run == runs, "{learning:?}");
+                assert_eq!(learning.runs, run);
+                if run == 1 && interrupt_first {
+                    // Model the crash window after child and run settlement
+                    // but before publishing the Task and Learning outcome.
+                    // The next public run must produce the interruption proof.
+                    fx.store
+                        .mutate_work_item("work-1", |item| {
+                            let attempt = &mut item.attempts[0];
+                            let task = attempt.tasks.last_mut().unwrap();
+                            assert_eq!(task.id, FAILED_LEARN);
+                            assert_eq!(task.status, TaskStatus::Failed);
+                            task.status = TaskStatus::Executing;
+                            task.completed_at = None;
+                            attempt.learning = Some(AttemptLearning::in_progress(run));
+                            Ok(())
+                        })
+                        .unwrap();
+                }
             }
             let error = land_with_effort(&fx, Some("low")).unwrap_err();
             assert!(
@@ -752,8 +796,13 @@ mod native_learner_landing {
                 .iter()
                 .find(|task| task.id == id)
                 .unwrap();
-            assert_eq!(task.status, TaskStatus::Failed);
-            assert!(task.completed_at.is_some());
+            if id == FAILED_LEARN && interrupt_first {
+                assert_eq!(task.status, TaskStatus::Executing);
+                assert!(task.completed_at.is_none());
+            } else {
+                assert_eq!(task.status, TaskStatus::Failed);
+                assert!(task.completed_at.is_some());
+            }
         }
         fx
     }
@@ -769,9 +818,13 @@ mod native_learner_landing {
     }
 
     fn failed_task_history(fx: &LandingFixture) -> Vec<(PathBuf, Vec<u8>)> {
-        [FAILED_LEARN, FAILED_REBASE]
+        task_history(fx, &[FAILED_LEARN, FAILED_REBASE])
+    }
+
+    fn task_history(fx: &LandingFixture, task_ids: &[&str]) -> Vec<(PathBuf, Vec<u8>)> {
+        task_ids
             .into_iter()
-            .flat_map(|task| {
+            .flat_map(|&task| {
                 let execution = native_execution_path(fx, task);
                 let record: ExecutionRecord =
                     serde_json::from_slice(&fs::read(&execution).unwrap()).unwrap();
@@ -791,7 +844,10 @@ mod native_learner_landing {
                     .join("terminal-session.json");
                 [task_record, execution, receipt, descriptor]
                     .into_iter()
-                    .chain((task == FAILED_LEARN).then_some(child_binding))
+                    .chain(
+                        task.starts_with("attempt-1-learn-")
+                            .then_some(child_binding),
+                    )
                     .map(|path| {
                         let bytes = fs::read(&path)
                             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
@@ -810,7 +866,7 @@ mod native_learner_landing {
             (launch_with_expertise, true),
         ] {
             with_native_launcher_for_test(launcher, || {
-                let fx = failed_landing_after_learner_retry(expect_expertise);
+                let fx = failed_landing_after_learner_retry(expect_expertise, false);
                 let failed_history = failed_task_history(&fx);
                 assert_eq!(
                     with_fixture_provider(&fx, || land_with_effort(&fx, Some("low"))).unwrap(),
@@ -834,11 +890,164 @@ mod native_learner_landing {
                 );
             });
         }
+        with_native_launcher_for_test(launch_with_interruption, || {
+            let fx = failed_landing_after_learner_retry(false, true);
+            let item = fx.store.read_work_item("work-1").unwrap();
+            let attempt = &item.attempts[0];
+            let failed = attempt
+                .tasks
+                .iter()
+                .find(|task| task.kind == TaskKind::Learn && task.status == TaskStatus::Failed)
+                .unwrap();
+            let history = task_history(&fx, &[FAILED_LEARN, &failed.id, FAILED_REBASE]);
+            let proof = attempt
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.producer_id == "learner-settled-interruption")
+                .unwrap();
+            assert_eq!(
+                fx.root.join(&proof.path),
+                native_execution_path(&fx, FAILED_LEARN)
+            );
+            fx.store
+                .mutate_work_item("work-1", |item| {
+                    item.attempts[0]
+                        .artifacts
+                        .retain(|artifact| artifact != proof);
+                    Ok(())
+                })
+                .unwrap();
+            let unproven = fx.store.read_work_item("work-1").unwrap();
+            unproven.validate().unwrap();
+            let target = head(&fx.root);
+            let error = retry_land(&fx).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("does not match a settled Learning invocation"),
+                "{error:#}"
+            );
+            assert_eq!(fx.store.read_work_item("work-1").unwrap(), unproven);
+            assert_eq!(head(&fx.root), target);
+            assert!(!native_execution_path(&fx, "attempt-1-rebase-2").exists());
+            fx.store
+                .mutate_work_item("work-1", |item| {
+                    item.attempts[0].artifacts.push(proof.clone());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(retry_land(&fx).unwrap(), fx.candidate);
+            assert_eq!(
+                task_history(&fx, &[FAILED_LEARN, &failed.id, FAILED_REBASE]),
+                history
+            );
+            assert!(
+                fx.store.read_work_item("work-1").unwrap().attempts[0]
+                    .artifacts
+                    .contains(proof)
+            );
+        });
+    }
+
+    fn retry_land(fx: &LandingFixture) -> anyhow::Result<String> {
+        with_fixture_provider(fx, || land_with_effort(fx, Some("low")))
+    }
+
+    fn fail_before_rebase_publication(fx: &LandingFixture) {
+        unsafe { std::env::set_var("FLUENT_TEST_FAIL_CAPTURE_PROVENANCE_REGENERATION", "1") };
+        let unpublished = retry_land(fx);
+        unsafe { std::env::remove_var("FLUENT_TEST_FAIL_CAPTURE_PROVENANCE_REGENERATION") };
+        let error = unpublished.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("injected capture provenance regeneration failure"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn failed_landing_retry_preserves_learner_proof_across_rebases() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_native_launcher_for_test(launch_with_expertise, || {
+            let fx = failed_landing_after_learner_retry(true, false);
+            let history = failed_task_history(&fx);
+            let workspace = fx.root.parent().unwrap().join("work-6-work-1-attempt-1");
+            fs::write(fx.root.join("target.txt"), "target advance\n").unwrap();
+            git_run(&fx.root, &["add", "target.txt"]);
+            git_run(&fx.root, &["commit", "-qm", "Advance target"]);
+            let advanced_target = head(&fx.root);
+
+            let hooks = fx.root.join(".fluent/hooks");
+            fs::create_dir_all(&hooks).unwrap();
+            let check = hooks.join("check-pre-merge");
+            fs::write(&check, "#!/bin/sh\nexit 42\n").unwrap();
+            fs::set_permissions(&check, fs::Permissions::from_mode(0o755)).unwrap();
+            fail_before_rebase_publication(&fx);
+            let rebased =
+                git::run_stdout(&workspace, &["rev-parse", "HEAD"], "rebased tip").unwrap();
+            assert_ne!(rebased, fx.candidate);
+            let item = fx.store.read_work_item("work-1").unwrap();
+            assert_eq!(item.merge_candidates[0].candidate_commit, fx.candidate);
+            assert_eq!(
+                item.merge_candidates[0].merge_state.status,
+                MergeCandidateMergeStatus::Failed
+            );
+            assert_eq!(
+                item.attempts[0]
+                    .tasks
+                    .last()
+                    .unwrap()
+                    .output
+                    .as_ref()
+                    .unwrap()
+                    .commit,
+                rebased
+            );
+            assert_eq!(head(&fx.root), advanced_target);
+
+            let error = retry_land(&fx).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("check-pre-merge failed (exit 42)"),
+                "{error:#}"
+            );
+            let published = fx.store.read_work_item("work-1").unwrap();
+            assert_eq!(published.merge_candidates[0].candidate_commit, rebased);
+            assert_eq!(
+                published.merge_candidates[0].merge_state.status,
+                MergeCandidateMergeStatus::Failed
+            );
+            assert_eq!(head(&fx.root), advanced_target);
+
+            // After a published transition, another landing can again fail
+            // between completing its Rebase Task and moving the candidate pointer.
+            fs::write(fx.root.join("target.txt"), "second target advance\n").unwrap();
+            git_run(&fx.root, &["add", "target.txt"]);
+            git_run(&fx.root, &["commit", "-qm", "Advance target again"]);
+            let advanced_target = head(&fx.root);
+            fail_before_rebase_publication(&fx);
+            let final_tip =
+                git::run_stdout(&workspace, &["rev-parse", "HEAD"], "rebased tip").unwrap();
+            assert_ne!(final_tip, rebased);
+            let unpublished = fx.store.read_work_item("work-1").unwrap();
+            assert_eq!(unpublished.merge_candidates[0].candidate_commit, rebased);
+            assert_eq!(
+                unpublished.merge_candidates[0].merge_state.status,
+                MergeCandidateMergeStatus::Failed
+            );
+            assert_eq!(head(&fx.root), advanced_target);
+
+            fs::remove_file(check).unwrap();
+            assert_eq!(retry_land(&fx).unwrap(), final_tip);
+            assert_eq!(head(&fx.root), final_tip);
+            assert_eq!(failed_task_history(&fx), history);
+            assert_eq!(
+                fx.store.read_work_item("work-1").unwrap().attempts[0].learning,
+                item.attempts[0].learning
+            );
+        });
     }
 
     pub(super) fn assert_retry_rejects_unresolved_work() {
         with_native_launcher_for_test(launch, || {
-            let fx = failed_landing_after_learner_retry(false);
+            let fx = failed_landing_after_learner_retry(false, false);
             let target = head(&fx.root);
             let workspace = fx.root.parent().unwrap().join("work-6-work-1-attempt-1");
             let reject = |diagnostic: &str| {

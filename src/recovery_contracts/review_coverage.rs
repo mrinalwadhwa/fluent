@@ -47,12 +47,13 @@ fn learner_transition_preserves_reviewed_domains(project_root: &Path, output: &T
 
 /// Authenticate the complete rebase chain and return its original Writer tip.
 /// A later no-op retry must extend the chain instead of replacing this origin.
-fn authenticated_rebase_origin<'a>(
+pub(crate) fn authenticated_rebase_origin<'a>(
     project_root: &Path,
     attempt: &'a Attempt,
     candidate: &MergeCandidate,
 ) -> Result<Option<&'a str>> {
     let mut origin = None;
+    let mut prior_base = None;
     let mut prior_tip = None;
     let mut commits = Vec::new();
     for task in attempt
@@ -78,7 +79,8 @@ fn authenticated_rebase_origin<'a>(
             task.id
         );
         if let Some(prior_tip) = prior_tip {
-            let repeats_unpublished_transition = origin == Some(base) && output.commit == prior_tip;
+            let repeats_unpublished_transition =
+                prior_base == Some(base) && output.commit == prior_tip;
             anyhow::ensure!(
                 base == prior_tip || repeats_unpublished_transition,
                 "completed Rebase Task {} does not continue the proven rebase history",
@@ -87,6 +89,7 @@ fn authenticated_rebase_origin<'a>(
         } else {
             origin = Some(base);
         }
+        prior_base = Some(base);
         prior_tip = Some(output.commit.as_str());
         commits.extend([base, output.commit.as_str()]);
     }
@@ -144,7 +147,8 @@ fn authenticated_rebase_origin<'a>(
         };
         anyhow::ensure!(
             writer_matches
-                && ((origin == Some(candidate.candidate_commit.as_str()) && source_head == tip)
+                && ((prior_base == Some(candidate.candidate_commit.as_str())
+                    && source_head == tip)
                     || published_post_rebase_transition),
             "completed Rebase history does not start at the landing candidate"
         );

@@ -641,22 +641,7 @@ fn merge_candidate_checked(
         .attempts
         .iter()
         .find(|attempt| attempt.id == candidate.attempt_id)
-        .and_then(|attempt| {
-            attempt
-                .tasks
-                .iter()
-                .rev()
-                .find(|task| task.kind == TaskKind::Rebase)
-                .filter(|task| task.status == TaskStatus::Complete)
-                .and_then(|task| task.output.as_ref())
-                .filter(|output| {
-                    output.base_commit.as_deref() == Some(candidate.candidate_commit.as_str())
-                        && output.workspace_id == candidate.source_workspace.id
-                        && output.workspace_path == candidate.source_workspace.path
-                        && output.source_branch == candidate.source_branch
-                })
-                .map(|output| output.commit.as_str())
-        });
+        .and_then(|attempt| unpublished_rebase_tip(attempt, &candidate));
     anyhow::ensure!(
         live_tip == candidate.candidate_commit || recorded_rebase_tip == Some(live_tip.as_str()),
         "candidate HEAD {live_tip} differs from reviewed Merge Candidate {}; rerun the Attempt before landing",
@@ -2872,6 +2857,26 @@ fn set_candidate_executing_checked(
     .map_err(Into::into)
 }
 
+fn unpublished_rebase_tip<'a>(
+    attempt: &'a crate::work_model::Attempt,
+    candidate: &MergeCandidate,
+) -> Option<&'a str> {
+    attempt
+        .tasks
+        .iter()
+        .rev()
+        .find(|task| task.kind == TaskKind::Rebase)
+        .filter(|task| task.status == TaskStatus::Complete)
+        .and_then(|task| task.output.as_ref())
+        .filter(|output| {
+            output.base_commit.as_deref() == Some(candidate.candidate_commit.as_str())
+                && output.workspace_id == candidate.source_workspace.id
+                && output.workspace_path == candidate.source_workspace.path
+                && output.source_branch == candidate.source_branch
+        })
+        .map(|output| output.commit.as_str())
+}
+
 fn ensure_failed_landing_task_history(
     project_root: &Path,
     item: &WorkItem,
@@ -2882,12 +2887,12 @@ fn ensure_failed_landing_task_history(
         candidate_id: candidate.id.clone(),
         reason,
     };
-    let mut failed_learn = None;
+    let mut unresolved_learn = None;
     for task in &attempt.tasks {
         match (&task.kind, &task.status) {
             (TaskKind::Rebase, _) | (_, TaskStatus::Complete | TaskStatus::Superseded) => {}
-            (TaskKind::Learn, TaskStatus::Failed) => {
-                failed_learn.get_or_insert(task);
+            (TaskKind::Learn, TaskStatus::Failed | TaskStatus::Executing) => {
+                unresolved_learn.get_or_insert(task);
             }
             _ => {
                 return Err(ineligible(format!(
@@ -2897,14 +2902,43 @@ fn ensure_failed_landing_task_history(
             }
         }
     }
-    if let Some(task) = failed_learn {
-        crate::lifecycle_recovery::inspect_succeeded_learner_history(
-            project_root,
-            item,
-            attempt,
-            candidate,
-        )
-        .map_err(|error| {
+    if let Some(task) = unresolved_learn {
+        let proof = (|| -> Result<()> {
+            let workspace = resolve_managed_candidate_workspace_path(
+                project_root,
+                &candidate.source_workspace.path,
+                &item.id,
+                &attempt.id,
+            )?;
+            ensure_same_git_repository(project_root, &workspace)?;
+            ensure_registered_worktree(project_root, &workspace)?;
+            let tip = head_commit(&workspace)?;
+            let learned_commit = if item.learner_mode.is_capture() {
+                crate::recovery_contracts::review_coverage::authenticated_rebase_origin(
+                    project_root,
+                    attempt,
+                    candidate,
+                )?
+                .unwrap_or(&candidate.candidate_commit)
+            } else {
+                &candidate.candidate_commit
+            };
+            anyhow::ensure!(
+                (tip == candidate.candidate_commit
+                    || (item.learner_mode.is_capture()
+                        && unpublished_rebase_tip(attempt, candidate) == Some(tip.as_str())))
+                    && candidate_fully_clean(&workspace)?,
+                "Learner history requires the exact clean landing candidate"
+            );
+            crate::lifecycle_recovery::inspect_succeeded_learner_history(
+                project_root,
+                item,
+                attempt,
+                candidate,
+                learned_commit,
+            )
+        })();
+        proof.map_err(|error| {
             ineligible(format!(
                 "Attempt has unresolved non-landing Task {}: {error:#}",
                 task.id
