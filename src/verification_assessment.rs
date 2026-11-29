@@ -4282,6 +4282,33 @@ fn accepted_recheck_result(
     attempt: &work_model::Attempt,
     recovery: &EvidenceRecovery,
 ) -> Option<AcceptedRecheckResult> {
+    read_accepted_recheck_result(project_root, attempt, recovery, |path| {
+        bound_recovery_artifact(project_root, path)
+    })
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn accepted_recheck_with_read_hook_for_test(
+    project_root: &Path,
+    attempt: &work_model::Attempt,
+    recovery: &EvidenceRecovery,
+    mut after_read: impl FnMut(&str),
+) -> bool {
+    read_accepted_recheck_result(project_root, attempt, recovery, |path| {
+        let artifact = bound_recovery_artifact(project_root, path)?;
+        after_read(path);
+        Ok(artifact)
+    })
+    .is_some()
+}
+
+fn read_accepted_recheck_result(
+    project_root: &Path,
+    attempt: &work_model::Attempt,
+    recovery: &EvidenceRecovery,
+    mut read_artifact: impl FnMut(&str) -> Result<(work_model::BoundRecheckArtifact, Vec<u8>)>,
+) -> Option<AcceptedRecheckResult> {
     if recovery.state != EvidenceRecoveryState::Complete
         || recovery.targets.len() != 1
         || recovery.targets[0].role != "tests"
@@ -4368,39 +4395,51 @@ fn accepted_recheck_result(
             && task.status == TaskStatus::Complete
             && task.is_failed_command_recheck()
     })?;
-    let current_artifacts =
-        failed_command_recheck_correction_artifacts(project_root, recheck).ok()?;
-    if current_artifacts.len() != binding.recheck_artifacts.len()
-        || !current_artifacts
-            .iter()
-            .zip(&binding.recheck_artifacts)
-            .all(|(current, bound)| {
-                current.path == bound.path
-                    && bound_recovery_artifact(project_root, &current.path).is_ok_and(
-                        |(_, bytes)| format!("sha256:{:x}", Sha256::digest(&bytes)) == bound.digest,
-                    )
-            })
-    {
+    let area = &recheck.artifact_area.as_ref()?.path;
+    let [bound_manifest, bound_results, bound_logs @ ..] = binding.recheck_artifacts.as_slice()
+    else {
+        return None;
+    };
+    let mut read_bound = |path: &str, bound: &work_model::BoundRecheckArtifact| {
+        if path != bound.path {
+            return None;
+        }
+        let (actual, bytes) = read_artifact(path).ok()?;
+        (actual == *bound).then_some(bytes)
+    };
+
+    // Use the verified bytes both to derive the required artifacts and to
+    // evaluate the recheck. Their paths can change after the read.
+    let manifest: crate::tester::FailedCommandRecheckManifest =
+        serde_json::from_slice(&read_bound(
+            &format!("{area}/failed-command-recheck.json"),
+            bound_manifest,
+        )?)
+        .ok()?;
+    let recheck_results: crate::tester::TesterResults = serde_json::from_slice(&read_bound(
+        &format!("{area}/tester-results.json"),
+        bound_results,
+    )?)
+    .ok()?;
+    let artifacts =
+        recheck_correction_artifacts(project_root, recheck, &manifest, &recheck_results).ok()?;
+    let [_, _, logs @ ..] = artifacts.as_slice() else {
+        return None;
+    };
+    if logs.len() != bound_logs.len() {
         return None;
     }
-    let source_bytes = bound_recovery_artifact(project_root, &binding.source_results.path)
-        .ok()?
-        .1;
-    if format!("sha256:{:x}", Sha256::digest(&source_bytes)) != binding.source_results.digest {
+    for (log, bound) in logs.iter().zip(bound_logs) {
+        read_bound(&log.path, bound)?;
+    }
+
+    let (source_binding, source_bytes) =
+        bound_recovery_artifact(project_root, &binding.source_results.path).ok()?;
+    if source_binding != binding.source_results {
         return None;
     }
     let source: crate::tester::TesterResults = serde_json::from_slice(&source_bytes).ok()?;
     let command = source.commands.get(binding.command_index)?;
-    let area = &recheck.artifact_area.as_ref()?.path;
-    let (_, manifest_bytes) =
-        bound_recovery_artifact(project_root, &format!("{area}/failed-command-recheck.json"))
-            .ok()?;
-    let manifest: crate::tester::FailedCommandRecheckManifest =
-        serde_json::from_slice(&manifest_bytes).ok()?;
-    let (_, recheck_bytes) =
-        bound_recovery_artifact(project_root, &format!("{area}/tester-results.json")).ok()?;
-    let recheck_results: crate::tester::TesterResults =
-        serde_json::from_slice(&recheck_bytes).ok()?;
     // A recheck needs its own execution proof; the original failing receipt
     // cannot authorize or attest to this later execution.
     let source_manifest_path = Path::new(&binding.source_results.path)
@@ -4506,6 +4545,19 @@ pub(crate) fn failed_command_recheck_correction_artifacts(
     let results_path =
         validate_managed_file_path(project_root, &format!("{}/tester-results.json", area.path))?;
     let results: crate::tester::TesterResults = serde_json::from_slice(&fs::read(&results_path)?)?;
+    recheck_correction_artifacts(project_root, recheck, &manifest, &results)
+}
+
+fn recheck_correction_artifacts(
+    project_root: &Path,
+    recheck: &Task,
+    manifest: &crate::tester::FailedCommandRecheckManifest,
+    results: &crate::tester::TesterResults,
+) -> Result<Vec<work_model::ArtifactRef>> {
+    let area = recheck
+        .artifact_area
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("failed-command recheck has no artifact area"))?;
     let expected_commit = recheck
         .review_context
         .as_ref()

@@ -65067,6 +65067,179 @@ fn canonical_tester_replacement_covers_attributed_failure() {
     ));
 }
 
+const RECHECK_NO_CHANGE_WRITER: &str = r#"#!/bin/bash
+python3 - <<'PY'
+import hashlib, json, os, subprocess
+from pathlib import Path
+root = Path(os.environ['FIXTURE_PROJECT'])
+source = Path(os.environ['FIXTURE_RESULTS'])
+area = source.parent.parent / 'attempt-1-write-2'
+if (area.parent / 'attempt-1-write-3').is_dir():
+    raise SystemExit(23)
+assert area.is_dir(), area
+results = json.loads(source.read_bytes())
+check = os.environ['FIXTURE_VERIFICATION']
+subprocess.run(check, shell=True, check=True)
+paths = [source]
+for command in results['commands']:
+    if command['exit_code'] != 0:
+        paths.extend(source.parent / command[key] for key in ('stdout_log', 'stderr_log'))
+(area / 'no-change.json').write_text(json.dumps({
+    'schema_version':1, 'reason':'The relay failure appears transient.',
+    'verification':[{'command':check,'result':'pass'}],
+    'inspected_artifacts':[{'path':str(path.relative_to(root)),
+        'digest':'sha256:'+hashlib.sha256(path.read_bytes()).hexdigest()} for path in paths]
+}))
+PY
+"#;
+
+fn accepted_legacy_recheck_fixture(
+    tmp: &TempDir,
+) -> (PathBuf, PathBuf, fluent::work_model::Attempt) {
+    use fluent::work_model::TaskKind;
+
+    let work = "reviewed-exact-recheck";
+    let extractor = r#"#!/bin/sh
+python3 - "$1" <<'PYTHON'
+import json, pathlib, sys
+commands = json.loads((pathlib.Path(sys.argv[1]) / 'commands.json').read_text())
+print(json.dumps([{'id':f'command-{i}:false','test_harness':'shell-harness','status':'fail'}
+                  for i, command in enumerate(commands) if command['command'] == 'false']))
+PYTHON
+"#;
+    let (project, candidate, source) = canonical_evidence_fixture_with_extractor(
+        tmp,
+        work,
+        &["true", "false"],
+        serde_json::json!({}),
+        Some(extractor),
+    );
+    let bin = tmp.path().join("bin");
+    write_mock_claude(&bin, RECHECK_NO_CHANGE_WRITER);
+    fluent_cmd()
+        .current_dir(&project)
+        .env("PATH", mock_path(&bin))
+        .env("FIXTURE_PROJECT", &project)
+        .env("FIXTURE_RESULTS", &source)
+        .env("FIXTURE_VERIFICATION", "true")
+        .env("FLUENT_MAX_TOTAL_WRITE_ROUNDS", "2")
+        .args(["attempt", "run", work, "attempt-1", "--no-sandbox"])
+        .assert()
+        .success();
+    let store = WorkModelStore::new(&project);
+    let pending = store.read_work_item(work).unwrap();
+    let recheck = pending.attempts[0]
+        .tasks
+        .iter()
+        .find(|task| task.is_failed_command_recheck())
+        .unwrap();
+    let manifest = format!(
+        "{}/failed-command-recheck.json",
+        recheck.artifact_area.as_ref().unwrap().path
+    );
+    let evidence = tmp.path().join("host.json");
+    write_json_path(
+        &evidence,
+        &serde_json::json!({
+            "schema_version":1,"producer":"authorized fixture host","check":"false",
+            "working_directory":".","result":"pass","run_at":"2026-09-09T12:00:00Z","output":"ok"
+        }),
+    );
+    fluent_cmd()
+        .current_dir(&project)
+        .args([
+            "attempt",
+            "evidence",
+            "attach",
+            work,
+            "attempt-1",
+            "--candidate",
+            &candidate,
+            "--recheck-artifact",
+            &manifest,
+            "--evidence-file",
+            evidence.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    write_mock_claude(
+        &bin,
+        &learner_mock_script(r#"{"schema_version":1,"observations":[],"work_items":[]}"#),
+    );
+    fluent_cmd()
+        .current_dir(&project)
+        .env("PATH", mock_path(&bin))
+        .env("FLUENT_MAX_TOTAL_WRITE_ROUNDS", "4")
+        .args(["attempt", "run", work, "attempt-1", "--no-sandbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("is ready"));
+    let accepted = store.read_work_item(work).unwrap();
+    let attempt = &accepted.attempts[0];
+    assert!(accepted_legacy_recheck(attempt).required_check.is_none());
+    let view =
+        fluent::verification_assessment::assess_current_verification(&project, attempt).unwrap();
+    assert!(view.candidate_defects().is_empty(), "{view:#?}");
+    assert!(view.commands[1].satisfied, "{view:#?}");
+    assert_eq!(
+        attempt
+            .tasks
+            .iter()
+            .filter(|task| task.kind == TaskKind::Write)
+            .count(),
+        2
+    );
+    (
+        project,
+        source,
+        accepted.attempts.into_iter().next().unwrap(),
+    )
+}
+
+fn accepted_legacy_recheck(
+    attempt: &fluent::work_model::Attempt,
+) -> &fluent::work_model::EvidenceRecovery {
+    use fluent::work_model::EvidenceRecoveryState;
+    let [recovery] = attempt.evidence_recoveries.as_slice() else {
+        panic!("expected one reviewed legacy recheck");
+    };
+    assert_eq!(recovery.state, EvidenceRecoveryState::Complete);
+    recovery
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn reviewed_recheck_reader_uses_verified_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let (project, _, attempt) = accepted_legacy_recheck_fixture(&tmp);
+    let recovery = accepted_legacy_recheck(&attempt);
+    let recheck = attempt
+        .tasks
+        .iter()
+        .find(|task| task.is_failed_command_recheck())
+        .unwrap();
+    let area = &recheck.artifact_area.as_ref().unwrap().path;
+    for name in ["failed-command-recheck.json", "tester-results.json"] {
+        let path = format!("{area}/{name}");
+        let original = fs::read(project.join(&path)).unwrap();
+        let mut reads = 0;
+        let accepted = fluent::verification_assessment::accepted_recheck_with_read_hook_for_test(
+            &project,
+            &attempt,
+            recovery,
+            |read_path| {
+                if read_path == path {
+                    reads += 1;
+                    fs::write(project.join(&path), b"{}").unwrap();
+                }
+            },
+        );
+        assert_eq!(reads, 1, "must read {name} once");
+        assert!(accepted, "must consume the validated {name} bytes");
+        fs::write(project.join(&path), original).unwrap();
+    }
+}
+
 fn canonical_tester_replacement_reaches_ready(extractor: Option<&str>) {
     let tmp = TempDir::new().unwrap();
     let work = "canonical-reuse";
