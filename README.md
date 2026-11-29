@@ -443,6 +443,12 @@ Codex launches also have a response-liveness guard. After Codex has started a tu
 
 For a local Attempt, `fluent attempt cancel <work-item-id> <attempt-id>` first records a durable stop, then settles every owned Writer, verification, Tester, review, and Learner worker. The active cancellation blocks further work until explicitly resumed. An Attempt with a persisted pending Merge Candidate stays `complete` with the candidate preserved; other Attempts become `interrupted`. Repeating cancellation after settlement leaves history unchanged. A scheduler launch admitted before cancellation preserves that stop even if it starts later. Run `fluent attempt run <work-item-id> <attempt-id>` in the foreground, or authorize a new `fluent queue resume <work-item-id> --attempt <attempt-id>` after the prior dispatch settles, to retry unfinished work while preserving completed Tasks and prior artifacts. A canceled verification retry gets a new artifact directory so its earlier logs remain available.
 
+If a canceled local verification Writer produced no output and accepted proof
+now resolves every failure in its saved assignment, explicit resume can mark
+that Writer `superseded` and continue checking the unchanged candidate. Fluent
+keeps the assignment, evidence, and cancellation audit. Unresolved checks and
+ordinary qualification still apply. See [verification Writer recovery](skills/fluent.full/references/host-evidence-recovery.md#resume-after-a-verification-writer-was-canceled).
+
 Once every Reviewer and the final Tester pass, the Learner examines the accepted change and the evidence from every round, updates Expertise when it finds something reusable, and records possible follow-ups in a handoff. The Attempt then produces a ready Merge Candidate.
 
 A ready Merge Candidate contains the reviewed change and any Expertise captured by the Learner, but it has not changed the target branch. Ask Fluent to show you the candidate so you can inspect it and decide whether to land it. By default, Fluent waits for your decision. Projects that want automatic landing can opt into a separate auto-merge process.

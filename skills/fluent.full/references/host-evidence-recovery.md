@@ -27,6 +27,7 @@ schedules a Writer on the existing Attempt.
 - [Diagnose a reported process leak](#diagnose-a-reported-process-leak)
 - [Attach host-only evidence](#attach-host-only-evidence)
 - [Attach proof for a carried finding](#attach-proof-for-a-carried-finding)
+- [Resume after a verification Writer was canceled](#resume-after-a-verification-writer-was-canceled)
 - [Declare when a command result applies](#declare-when-a-command-result-applies)
 - [Run one focused Tests check](#run-one-focused-tests-check)
 - [Classify a candidate-bound source correction](#classify-a-candidate-bound-source-correction)
@@ -245,6 +246,30 @@ proof, source Review, matrix, candidate, or accepted Review bytes block progress
 Older executables reject finding-bound records and transactions. Continue with
 the compatible executable; a record upgrade or an absent binding supplies no
 finding acceptance.
+
+## Resume after a verification Writer was canceled
+
+Use `fluent attempt run <work-item-id> <attempt-id>` or
+`fluent queue resume <work-item-id> --attempt <attempt-id>` to resume the same
+Attempt. Fluent can retire a canceled verification Writer when its execution
+has settled, it has no Task output, and its saved assignment contains only
+structured failures from the current candidate's canonical Tester run. For
+each assigned failure, the verification assessment must attribute it to an
+exact command occurrence with accepted proof and a passing targeted Tests
+Review. The saved assignment, source evidence, candidate workspace, and
+cancellation history must all match.
+
+Fluent records the Writer as `superseded` and preserves its assignment and
+execution artifacts. The audit under the Attempt's
+`verification-writer-retirements` directory binds the before and after Task
+records, the stop and settlement, and the exact proof. If publication stops
+partway through, repeat foreground `fluent attempt run` to finish it from the
+original audit. A later stop still requires its own explicit resume.
+
+Unresolved assignments remain on the ordinary correction path. Changed proof,
+unverifiable execution ownership, or a missing cancellation transition blocks
+retirement. Independent checks, ordinary Reviews, and Learner readiness still
+govern whether the candidate can advance.
 
 ## Declare when a command result applies
 
