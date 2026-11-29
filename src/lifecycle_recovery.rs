@@ -1105,13 +1105,7 @@ fn inspect_legacy_headless_capture(
             }),
         "legacy headless Learner execution falls outside its single retained run"
     );
-    let area = reference.path.strip_suffix("execution.json").unwrap();
-    let (_, bytes) = crate::managed_artifact::bound_recovery_artifact(
-        project_root,
-        &format!("{area}execution-receipt"),
-    )
-    .context("read legacy headless Learner child receipt")?;
-    crate::execution::verify_settled_child(record, &bytes, owner)?;
+    verify_headless_learner_child(project_root, reference, record, owner)?;
     Ok((run, (*lower, upper)))
 }
 
@@ -1215,6 +1209,7 @@ fn inspect_retained_headless_invocation(
     logical_runs: u32,
 ) -> Result<u64> {
     let mut runs = std::collections::BTreeMap::new();
+    let mut predecessor = std::collections::BTreeMap::new();
     let mut windows = std::collections::BTreeMap::new();
     let mut generations = std::collections::BTreeSet::new();
     for (reference, relative) in learner_run_execution_references(attempt) {
@@ -1222,32 +1217,40 @@ fn inspect_retained_headless_invocation(
             .strip_suffix("/execution.json")
             .and_then(learner_invocation_number)
             .context("retained Learner has an invalid execution reference")?;
-        let path =
-            crate::managed_artifact::validate_managed_file_path(project_root, &reference.path)?;
-        let execution = crate::execution::verify_settled(&path, owner)?;
-        let reserved = ExecutionTime::parse_from_rfc3339(
-            crate::recovery_contracts::learner::headless_reserved_at(attempt, &reference.path)?,
-        )?;
+        let execution = read_learner_execution(project_root, &reference.path, owner)?;
         let started = ExecutionTime::parse_from_rfc3339(&execution.started_at)?;
-        let settled = ExecutionTime::parse_from_rfc3339(
-            execution
-                .settled_at
-                .as_deref()
-                .context("Learner has no settlement time")?,
-        )?;
+        let settled = settlement_time(&execution)?;
         anyhow::ensure!(
-            reserved <= started
-                && started <= settled
-                && reserved < settled
+            started <= settled
                 && execution
                     .launch_generation
                     .as_ref()
-                    .is_some_and(|generation| generations.insert(generation.clone()))
-                && windows.insert(run, (reserved, settled)).is_none(),
+                    .is_some_and(|generation| generations.insert(generation.clone())),
             "retained Learner invocation has invalid or duplicate execution history"
         );
-        runs.insert(run, (reference, execution));
+        if let Some(reserved) =
+            crate::recovery_contracts::learner::headless_reserved_at(attempt, &reference.path)?
+        {
+            let reserved = ExecutionTime::parse_from_rfc3339(reserved)?;
+            anyhow::ensure!(
+                reserved <= started
+                    && reserved < settled
+                    && windows.insert(run, (reserved, settled)).is_none(),
+                "retained Learner invocation has invalid or duplicate reservation history"
+            );
+            runs.insert(run, (reference, execution));
+        } else {
+            anyhow::ensure!(
+                predecessor
+                    .insert(run, (reference, execution, started, settled))
+                    .is_none(),
+                "predecessor Learner has duplicate execution history"
+            );
+        }
     }
+    let (first, (first_reserved, _)) = windows
+        .first_key_value()
+        .context("latest headless Learner run has no host-recorded reservation")?;
     anyhow::ensure!(
         runs.len()
             == attempt
@@ -1261,21 +1264,86 @@ fn inspect_retained_headless_invocation(
                 .count(),
         "retained headless Learner has incomplete reservation history"
     );
-    let (_, batches) = group_learner_reservations(windows, logical_runs)?;
+
+    // Earlier releases replaced the reservation timestamp when a child started.
+    // Admit a single settled predecessor run as history only when its complete
+    // prefix is disjoint from the newer reservation windows.
+    let reserved_runs = if let Some((_, (_, first_execution, ..))) = predecessor.first_key_value() {
+        let mut first_child = None;
+        let mut last_child = None;
+        let mut last_unused_start = None;
+        let mut first_unused_settlement = None;
+        for (expected, (run, (reference, record, started, settled))) in (1..).zip(&predecessor) {
+            anyhow::ensure!(
+                expected == *run
+                    && run < first
+                    && settled < first_reserved
+                    && record.owner_pid == first_execution.owner_pid
+                    && record.state == crate::execution::ExecutionState::Settled,
+                "predecessor Learner history is not a disjoint settled prefix"
+            );
+            if record.leader_pid > 0 {
+                anyhow::ensure!(
+                    last_child.is_none_or(|previous| previous <= *started),
+                    "predecessor Learner children overlap"
+                );
+                verify_headless_learner_child(project_root, reference, record, owner)?;
+                first_child.get_or_insert(*started);
+                last_child = Some(*settled);
+            } else {
+                anyhow::ensure!(
+                    record.process_group_id == 0,
+                    "invalid unused predecessor reservation"
+                );
+                last_unused_start = Some(
+                    last_unused_start.map_or(*started, |time: ExecutionTime| time.max(*started)),
+                );
+                first_unused_settlement = Some(
+                    first_unused_settlement
+                        .map_or(*settled, |time: ExecutionTime| time.min(*settled)),
+                );
+            }
+        }
+        if let (Some(start), Some(end)) = (last_unused_start, first_unused_settlement) {
+            anyhow::ensure!(
+                start < end
+                    && first_child.is_none_or(|first| start <= first)
+                    && last_child.is_none_or(|last| last <= end),
+                "predecessor Learner reservations do not describe one logical run"
+            );
+        }
+        logical_runs
+            .checked_sub(1)
+            .context("predecessor Learner has no logical run")?
+    } else {
+        logical_runs
+    };
+
+    let (_, batches) = group_learner_reservations(windows, reserved_runs)?;
     let (run, (reference, execution)) = runs
         .iter()
         .rev()
         .find(|(run, (_, execution))| {
-            batches.get(run) == Some(&(logical_runs as usize)) && execution.leader_pid > 0
+            batches.get(run) == Some(&(reserved_runs as usize)) && execution.leader_pid > 0
         })
         .context("latest headless Learner run has no settled child invocation")?;
+    verify_headless_learner_child(project_root, reference, execution, owner)?;
+    Ok(*run)
+}
+
+fn verify_headless_learner_child(
+    project_root: &Path,
+    reference: &ArtifactRef,
+    execution: &crate::execution::ExecutionRecord,
+    owner: &crate::execution::AttemptExecutionOwner,
+) -> Result<()> {
     let receipt_dir = reference.path.strip_suffix("execution.json").unwrap();
     let receipt_path = format!("{receipt_dir}execution-receipt");
     let (_, receipt) =
         crate::managed_artifact::bound_recovery_artifact(project_root, &receipt_path)
             .with_context(|| format!("read retained Learner child receipt {receipt_path}"))?;
-    crate::execution::verify_settled_child(execution, &receipt, owner)?;
-    Ok(*run)
+    crate::execution::verify_settled_child(execution, &receipt, owner)
+        .with_context(|| format!("verify retained Learner child receipt {receipt_path}"))
 }
 
 /// Recover the original tested identity for a typed capture publication failure.

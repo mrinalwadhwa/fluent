@@ -67644,6 +67644,17 @@ fn capture_advances_audited_verification_retirement() {
 #[cfg(feature = "test-support")]
 #[test]
 fn learner_retired_correction_retry_recovers_later_headless_run_without_draft() {
+    check_later_headless_capture(false);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn learner_retired_correction_retry_recovers_mixed_headless_history() {
+    check_later_headless_capture(true);
+}
+
+#[cfg(feature = "test-support")]
+fn check_later_headless_capture(predecessor: bool) {
     let fixture = VerificationRetirementFixture::new(true);
     let reviewed = fixture.item().attempts[0]
         .current_candidate_commit()
@@ -67658,11 +67669,71 @@ fn learner_retired_correction_retry_recovers_later_headless_run_without_draft() 
   if [ -n "$DRAFT" ]; then"#,
         ),
     );
-    fixture
-        .command("run")
-        .arg("--no-sandbox")
-        .assert()
-        .success();
+    let historical_executions = if predecessor {
+        if let Some(binary) = std::env::var_os("FLUENT_CAPTURE_PREDECESSOR") {
+            assert!(
+                String::from_utf8(
+                    std::process::Command::new(&binary)
+                        .arg("--version")
+                        .output()
+                        .unwrap()
+                        .stdout
+                )
+                .unwrap()
+                .contains("67ebfa20")
+            );
+            assert_cmd::Command::new(binary)
+                .current_dir(&fixture.project)
+                .env("PATH", mock_path(&fixture.bin))
+                .args([
+                    "attempt",
+                    "run",
+                    VerificationRetirementFixture::WORK,
+                    "attempt-1",
+                    "--no-sandbox",
+                ])
+                .assert()
+                .success();
+        } else {
+            fixture
+                .command("run")
+                .arg("--no-sandbox")
+                .env("FLUENT_TEST_LEGACY_LEARNER_CAPTURE_FAILURE", "1")
+                .assert()
+                .success();
+        }
+        let failed = fixture.item();
+        let mut executions = Vec::new();
+        for artifact in &failed.attempts[0].artifacts {
+            if artifact.producer_id == "local-execution" && artifact.path.contains("/learner/runs/")
+            {
+                let path = fixture.project.join(&artifact.path);
+                executions.push((path.clone(), fs::read(&path).unwrap()));
+                let receipt = path.with_file_name("execution-receipt");
+                if receipt.is_file() {
+                    executions.push((receipt.clone(), fs::read(receipt).unwrap()));
+                }
+            }
+        }
+        assert!(
+            executions
+                .iter()
+                .any(|(path, _)| path.ends_with("execution-receipt"))
+        );
+        assert!(!failed.attempts[0].artifacts.iter().any(|artifact| {
+            artifact
+                .producer_id
+                .starts_with("learner-headless-reserved-at:")
+        }));
+        executions
+    } else {
+        fixture
+            .command("run")
+            .arg("--no-sandbox")
+            .assert()
+            .success();
+        Vec::new()
+    };
     assert!(
         fixture.item().attempts[0]
             .learning
@@ -67699,6 +67770,37 @@ echo learned > .fluent/expertise/history.md
     let retired = fixture.writer();
     let successor = git_head(&fixture._workspace.workspace);
     write_mock_claude(&fixture.bin, "#!/bin/sh\nexit 93\n");
+    if let Some((receipt, bytes)) = historical_executions
+        .iter()
+        .find(|(path, _)| path.ends_with("execution-receipt"))
+    {
+        fs::write(receipt, b"invalid legacy receipt").unwrap();
+        fixture
+            .command("run")
+            .arg("--no-sandbox")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "verify retained Learner child receipt",
+            ));
+        assert_eq!(fixture.item(), interrupted);
+        assert!(fixture.item().merge_candidates[0].ready_at.is_none());
+        fs::write(receipt, bytes).unwrap();
+        let execution = receipt.with_file_name("execution.json");
+        let original = fs::read(&execution).unwrap();
+        let mut overlapping: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        overlapping["settled_at"] = serde_json::json!("2099-01-01T00:00:00Z");
+        fs::write(&execution, serde_json::to_vec(&overlapping).unwrap()).unwrap();
+        fixture
+            .command("run")
+            .arg("--no-sandbox")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("not a disjoint settled prefix"));
+        assert_eq!(fixture.item(), interrupted);
+        assert!(fixture.item().merge_candidates[0].ready_at.is_none());
+        fs::write(execution, original).unwrap();
+    }
     fixture
         .command("run")
         .arg("--no-sandbox")
@@ -67722,6 +67824,9 @@ echo learned > .fluent/expertise/history.md
     assert_eq!(fs::read(earlier_draft).unwrap(), stale_bytes);
     assert!(handoff.follow_ups.is_empty());
     assert_eq!(handoff.learning.expertise.len(), 1);
+    for (path, bytes) in historical_executions {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -67938,6 +68043,50 @@ fn learner_retired_correction_retry_recovers_predecessor_capture() {
     let original_results = fs::read(&fixture.results).unwrap();
     let execution = gate.with_file_name("execution.json");
     let original_execution = fs::read(&execution).unwrap();
+    let receipt = execution.with_file_name("execution-receipt");
+    let original_receipt = fs::read(&receipt).unwrap();
+
+    let workspace = &fixture._workspace.workspace;
+    let reflog = PathBuf::from(
+        git::run_stdout(
+            workspace,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "logs/HEAD",
+            ],
+            "resolve retained checkout reflog",
+        )
+        .unwrap(),
+    );
+    let original_reflog = fs::read(&reflog).unwrap();
+    let remaining: Vec<u8> = original_reflog
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| {
+            !(line.ends_with(b"\tcommit: Update expertise\n")
+                && line.split(|&byte| byte == b' ').nth(1) == Some(successor.as_bytes()))
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_ne!(remaining, original_reflog);
+    fs::write(&reflog, remaining).unwrap();
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "reflog does not identify the exact successor",
+        ));
+    assert_eq!(fixture.item(), before);
+    assert!(fixture.item().merge_candidates[0].ready_at.is_none());
+    assert_eq!(git_head(workspace), successor);
+    assert_eq!(fs::read(&gate).unwrap(), proof);
+    assert_eq!(fs::read(&execution).unwrap(), original_execution);
+    assert_eq!(fs::read(receipt).unwrap(), original_receipt);
+    fs::write(&reflog, original_reflog).unwrap();
 
     let mut tampered = proof.clone();
     tampered.push(b'\n');
@@ -68043,50 +68192,6 @@ fn learner_capture_authority_fences_predecessor_writes_and_replay() {
             for downgrade_root in [false, true] {
                 if downgrade_root && !journal {
                     fs::write(&root, &old_root).unwrap();
-    let receipt = execution.with_file_name("execution-receipt");
-    let original_receipt = fs::read(&receipt).unwrap();
-
-    let workspace = &fixture._workspace.workspace;
-    let reflog = PathBuf::from(
-        git::run_stdout(
-            workspace,
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "logs/HEAD",
-            ],
-            "resolve retained checkout reflog",
-        )
-        .unwrap(),
-    );
-    let original_reflog = fs::read(&reflog).unwrap();
-    let remaining: Vec<u8> = original_reflog
-        .split_inclusive(|&byte| byte == b'\n')
-        .filter(|line| {
-            !(line.ends_with(b"\tcommit: Update expertise\n")
-                && line.split(|&byte| byte == b' ').nth(1) == Some(successor.as_bytes()))
-        })
-        .flatten()
-        .copied()
-        .collect();
-    assert_ne!(remaining, original_reflog);
-    fs::write(&reflog, remaining).unwrap();
-    fixture
-        .command("run")
-        .arg("--no-sandbox")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "reflog does not identify the exact successor",
-        ));
-    assert_eq!(fixture.item(), before);
-    assert!(fixture.item().merge_candidates[0].ready_at.is_none());
-    assert_eq!(git_head(workspace), successor);
-    assert_eq!(fs::read(&gate).unwrap(), proof);
-    assert_eq!(fs::read(&execution).unwrap(), original_execution);
-    assert_eq!(fs::read(receipt).unwrap(), original_receipt);
-    fs::write(&reflog, original_reflog).unwrap();
                     let mut record = read_json_path(&child);
                     record["schema_version"] = serde_json::json!(17);
                     fs::write(&child, serde_json::to_vec_pretty(&record).unwrap()).unwrap();

@@ -3037,8 +3037,11 @@ Fluent verifies the original successor against the checkout reflog within the
 settled execution window. It reconstructs the passing gate and compares its
 bytes with the retained gate. An executable project check runs in a disposable
 checkout. Headless predecessor recovery requires one logical run and a settled
-unused repair reservation that bounds publication. An ambiguous invocation or
-missing independent evidence blocks recovery before the successor is accepted.
+unused repair reservation that bounds publication. A newer headless run can
+also follow a single settled predecessor run. Fluent verifies the older child
+receipts and ensures the older run ended before the newer reservations.
+An ambiguous invocation or missing independent evidence blocks recovery before
+the successor is accepted.
 Work records and their transaction journal fence the newer capture authority
 from writers that cannot validate it.
 

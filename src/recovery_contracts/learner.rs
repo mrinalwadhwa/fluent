@@ -363,15 +363,13 @@ pub(crate) fn is_headless_reservation(artifact: &crate::work_model::ArtifactRef)
 pub(crate) fn headless_reserved_at<'a>(
     attempt: &'a Attempt,
     execution_path: &str,
-) -> Result<&'a str> {
+) -> Result<Option<&'a str>> {
     let mut starts = attempt
         .artifacts
         .iter()
         .filter(|artifact| artifact.path == execution_path)
         .filter_map(|artifact| artifact.producer_id.strip_prefix(RESERVATION_PREFIX));
-    let start = starts
-        .next()
-        .context("missing host-recorded headless Learner reservation")?;
+    let start = starts.next();
     anyhow::ensure!(
         starts.next().is_none(),
         "duplicate headless Learner reservation"
