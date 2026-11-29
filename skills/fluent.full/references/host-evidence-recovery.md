@@ -265,8 +265,11 @@ Fluent records the Writer as `superseded` and preserves its assignment and
 execution artifacts. The audit under the Attempt's
 `verification-writer-retirements` directory binds the before and after Task
 records, the stop and settlement, and the exact proof. If publication stops
-partway through, repeat foreground `fluent attempt run` to finish it from the
-original audit. A later stop still requires its own explicit resume.
+partway through, repeat foreground `fluent attempt run`. Before the Work record
+commits, Fluent rechecks the proof and candidate. After it commits, Fluent
+confirms the saved outcome and audit before removing the leftover journal.
+A later stop still requires its own explicit resume, even if the Attempt was
+already paused when the operator canceled it.
 
 Unresolved assignments remain on the ordinary correction path. Changed proof,
 unverifiable execution ownership, or a missing cancellation transition blocks

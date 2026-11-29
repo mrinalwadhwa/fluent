@@ -11776,7 +11776,10 @@ impl WorkModelStore {
                     return Ok(());
                 }
                 base_children_digest = Some(work_item_children_digest(&current_item)?);
-                if has_verification_retirement(work_item) {
+                if crate::lifecycle_recovery::verification_retirement::introduces_operation(
+                    &current_item,
+                    work_item,
+                ) {
                     verification_retirement_base = Some(current_item.clone());
                 }
                 reject_intake_contract_change(&current_item, work_item).map_err(|source| {
@@ -12377,13 +12380,14 @@ impl WorkModelStore {
             },
         })?;
         let path = self.work_item_path(&transaction.id)?;
-        let current_revision = if path.exists() {
-            let current = read_json_file::<WorkItemRecord>(&path)?;
+        let current_root: Option<WorkItemRecord> = if path.exists() {
+            let current: WorkItemRecord = read_json_file(&path)?;
             ensure_supported_record_schema(&path, "Work Item", current.schema_version)?;
-            Some(current.storage_revision)
+            Some(current)
         } else {
             None
         };
+        let current_revision = current_root.as_ref().map(|record| record.storage_revision);
         let valid_revision = current_revision == transaction.base_revision
             || current_revision == Some(transaction.target_revision);
         if !valid_revision {
@@ -12395,48 +12399,18 @@ impl WorkModelStore {
             });
         }
 
-        let validate_retirement = || -> anyhow::Result<()> {
-            if !has_verification_retirement(&transaction.work_item) {
-                anyhow::ensure!(
-                    transaction.verification_retirement_base.is_none()
-                        && transaction.schema_version
-                            != WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION,
-                    "verification retirement journal lost its authority"
-                );
-                return Ok(());
-            }
-            let base = transaction
-                .verification_retirement_base
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("verification retirement journal lost its base"))?;
-            anyhow::ensure!(
-                transaction.schema_version
-                    == WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION
-                    && current_revision.is_some()
-                    && base.id == transaction.id
-                    && transaction.base_children_digest.as_deref()
-                        == Some(work_item_children_digest(base)?.as_str()),
-                "verification retirement journal base changed"
-            );
-            base.validate()?;
-            if crate::lifecycle_recovery::verification_retirement::validate_publication(
-                &self.project_root,
-                base,
-                &transaction.work_item,
-                &transaction.managed_files,
-            )? {
-                let current = self.read_work_item_file_unlocked(&path, false)?;
-                self.validate_recovery_children(&current, base, &transaction.work_item)?;
-            }
-            Ok(())
-        };
-        validate_retirement().map_err(|error| WorkModelStorageError::InvalidModel {
-            path: path.clone(),
-            source: WorkModelError::InvalidRecoveryOperation {
-                attempt_id: transaction.id.clone(),
-                reason: format!("pending verification retirement is unverifiable: {error:#}"),
-            },
-        })?;
+        let committed_retirement = self
+            .validate_verification_retirement_transaction(transaction, current_root.as_ref())
+            .map_err(|error| WorkModelStorageError::InvalidModel {
+                path: path.clone(),
+                source: WorkModelError::InvalidRecoveryOperation {
+                    attempt_id: transaction.id.clone(),
+                    reason: format!("pending verification retirement is unverifiable: {error:#}"),
+                },
+            })?;
+        if committed_retirement {
+            return self.remove_work_item_transaction(&transaction.id);
+        }
 
         if path.exists() {
             let current = self.read_work_item_file_unlocked(&path, false)?;
@@ -12543,19 +12517,118 @@ impl WorkModelStore {
                 source,
             }
         })?;
-        let transaction_path = self.work_transaction_path(&transaction.id)?;
         #[cfg(test)]
         if persist_fault::should_fault_creation_after_publish(&transaction.work_item) {
             return Err(WorkModelStorageError::WriteFile {
-                path: transaction_path,
+                path: self.work_transaction_path(&transaction.id)?,
                 source: io::Error::other("injected post-publication transaction cleanup fault"),
             });
         }
-        fs::remove_file(&transaction_path).map_err(|source| WorkModelStorageError::WriteFile {
-            path: transaction_path,
-            source,
-        })?;
-        Ok(())
+        self.remove_work_item_transaction(&transaction.id)
+    }
+
+    fn remove_work_item_transaction(&self, id: &str) -> Result<(), WorkModelStorageError> {
+        let path = self.work_transaction_path(id)?;
+        #[cfg(feature = "test-support")]
+        if std::env::var("FLUENT_TEST_WORK_MODEL_INTERRUPT")
+            .ok()
+            .as_deref()
+            == Some(format!("after-root-publication:{id}").as_str())
+        {
+            return Err(WorkModelStorageError::WriteFile {
+                path,
+                source: io::Error::other("injected post-publication transaction cleanup fault"),
+            });
+        }
+        fs::remove_file(&path).map_err(|source| WorkModelStorageError::WriteFile { path, source })
+    }
+
+    /// Return true when only cleanup remains after an audited retirement.
+    fn validate_verification_retirement_transaction(
+        &self,
+        transaction: &WorkItemTransaction,
+        current_root: Option<&WorkItemRecord>,
+    ) -> anyhow::Result<bool> {
+        use crate::lifecycle_recovery::verification_retirement as retirement;
+        let target = &transaction.work_item;
+        let fenced = transaction.schema_version
+            == WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION;
+        anyhow::ensure!(
+            has_verification_retirement(target) == fenced,
+            "verification retirement journal lost its authority or version fence"
+        );
+        if !fenced {
+            anyhow::ensure!(
+                transaction.verification_retirement_base.is_none(),
+                "verification retirement journal has an unexpected base"
+            );
+            return Ok(false);
+        }
+        let root = current_root
+            .ok_or_else(|| anyhow::anyhow!("retirement history requires a published Work root"))?;
+        let root_committed = root.storage_revision == transaction.target_revision;
+        let published_audits = root
+            .transitions
+            .iter()
+            .filter_map(|transition| {
+                (transition.object_kind == "task" && transition.new_state == "superseded")
+                    .then_some(transition.evidence_ref.as_deref())
+                    .flatten()
+            })
+            .collect::<HashSet<_>>();
+        let publishes_audit = target
+            .attempts
+            .iter()
+            .flat_map(|attempt| &attempt.artifacts)
+            .filter(|artifact| artifact.producer_id == retirement::PRODUCER)
+            .any(|artifact| {
+                !published_audits.contains(artifact.path.as_str())
+                    || transaction
+                        .managed_files
+                        .iter()
+                        .any(|file| file.path == artifact.path)
+            });
+        let base = transaction.verification_retirement_base.as_ref();
+        if !publishes_audit
+            && !base.is_some_and(|base| retirement::introduces_operation(base, target))
+        {
+            return Ok(false);
+        }
+
+        let base =
+            base.ok_or_else(|| anyhow::anyhow!("verification retirement journal lost its base"))?;
+        anyhow::ensure!(
+            base.id == transaction.id
+                && transaction.base_children_digest.as_deref()
+                    == Some(work_item_children_digest(base)?.as_str()),
+            "verification retirement journal base changed"
+        );
+        base.validate()?;
+        anyhow::ensure!(
+            retirement::validate_publication(
+                &self.project_root,
+                base,
+                target,
+                &transaction.managed_files,
+                root_committed,
+            )?,
+            "verification retirement journal does not introduce an audited operation"
+        );
+        let current = self.assemble_split_work_item(root.clone(), false)?;
+        if root_committed {
+            let mut expected_root = WorkItemRecord::from(target);
+            expected_root.storage_revision = transaction.target_revision;
+            anyhow::ensure!(
+                *root == expected_root
+                    && current.attempts == target.attempts
+                    && current.merge_candidates == target.merge_candidates
+                    && self.managed_files_are_published(&transaction.managed_files)?,
+                "committed verification retirement target or immutable audit changed"
+            );
+        } else {
+            self.validate_recovery_children(&current, base, target)?;
+        }
+        Ok(root_committed)
     }
 
     fn assemble_split_work_item(
@@ -13059,6 +13132,12 @@ fn append_transition_ledger(
     }
 }
 
+pub(crate) const CANCELLATION_TRANSITION_KIND: &str = "attempt-cancellation";
+
+pub(crate) fn cancellation_transition_reason(requested_at: &str) -> String {
+    format!("explicit cancellation requested at {requested_at}")
+}
+
 fn append_durable_transitions(
     prior: Option<&WorkItem>,
     work_item: &mut WorkItem,
@@ -13131,6 +13210,43 @@ fn append_durable_transitions(
             reason: metadata.reason.clone().or(reason),
             evidence_ref: metadata.evidence_ref.clone(),
         });
+    }
+    if metadata.origin == DurableTransitionOrigin::AttemptExecutor
+        && let Some(prior) = prior
+    {
+        for attempt in &work_item.attempts {
+            let Some(stop) = attempt
+                .cancellation
+                .as_ref()
+                .filter(|stop| stop.settled_at.is_none() && stop.resumed_at.is_none())
+            else {
+                continue;
+            };
+            let prior_stop = prior
+                .attempts
+                .iter()
+                .find(|before| before.id == attempt.id)
+                .and_then(|before| before.cancellation.as_ref());
+            if prior_stop.is_some_and(|before| before.requested_at == stop.requested_at) {
+                continue;
+            }
+            let sequence = work_item
+                .transitions
+                .last()
+                .map_or(previous + 1, |entry| entry.sequence + 1);
+            work_item.transitions.push(DurableWorkTransition {
+                sequence,
+                object_kind: CANCELLATION_TRANSITION_KIND.into(),
+                object_id: attempt.id.clone(),
+                old_state: None,
+                new_state: "requested".into(),
+                occurred_at: now.clone(),
+                elapsed_seconds: None,
+                origin: metadata.origin,
+                reason: Some(cancellation_transition_reason(&stop.requested_at)),
+                evidence_ref: None,
+            });
+        }
     }
 }
 

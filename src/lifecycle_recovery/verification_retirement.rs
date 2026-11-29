@@ -133,23 +133,65 @@ fn execution_binding(
     Ok(binding)
 }
 
+fn names_evidence_resume(transition: &DurableWorkTransition, check: &str, path: &str) -> bool {
+    transition.origin == DurableTransitionOrigin::External
+        && transition.old_state.as_deref() == Some("needs-user")
+        && transition.new_state == "reviewing"
+        && transition.reason.as_deref()
+            == Some(&format!("attach evidence for required check {check}"))
+        && transition.evidence_ref.as_deref() == Some(path)
+}
+
 fn is_bound_evidence_resume(
     transition: &DurableWorkTransition,
     obligations: &[AcceptedVerificationFinding],
 ) -> bool {
-    transition.origin == DurableTransitionOrigin::External
-        && transition.old_state.as_deref() == Some("needs-user")
-        && transition.new_state == "reviewing"
-        && obligations.iter().any(|obligation| {
-            transition.reason.as_deref()
-                == Some(&format!(
-                    "attach evidence for required check {}",
-                    obligation.check_id
-                ))
-                && obligation.proof.iter().any(|binding| {
-                    transition.evidence_ref.as_deref() == Some(binding.path.as_str())
-                })
-        })
+    obligations.iter().any(|obligation| {
+        obligation
+            .proof
+            .iter()
+            .any(|binding| names_evidence_resume(transition, &obligation.check_id, &binding.path))
+    })
+}
+
+fn is_predecessor_evidence_resume(attempt: &Attempt, transition: &DurableWorkTransition) -> bool {
+    // A replaced attachment may have requested more evidence. Its immutable
+    // attachment operation still proves the earlier stop was consumed.
+    attempt.evidence_recoveries.iter().any(|recovery| {
+        let Some(check) = &recovery.required_check else {
+            return false;
+        };
+        if !matches!(
+            check.source,
+            crate::work_model::RequiredCheckSource::CanonicalTester { .. }
+        ) || recovery.candidate_commit != check.candidate_commit
+            || attempt.current_candidate_commit() != Some(check.candidate_commit.as_str())
+            || !names_evidence_resume(transition, &check.id, &recovery.attachment.snapshot_path)
+        {
+            return false;
+        }
+        let request = RecoveryOperationRequest::new(
+            "host-evidence-required-check-attachment",
+            &attempt.work_item_id,
+            &attempt.id,
+            Some(check.candidate_commit.clone()),
+            None,
+            Some(recovery.attachment.digest.clone()),
+            None,
+            None,
+            Some(crate::verification_policy::digest(check.id.as_bytes())),
+        );
+        attempt
+            .recovery_operation(&request.operation_id())
+            .is_some_and(|operation| operation.matches_request(&request))
+    })
+}
+
+fn stop_transition(transition: &DurableWorkTransition, attempt_id: &str) -> bool {
+    transition.object_id == attempt_id
+        && ((transition.object_kind == crate::work_model::CANCELLATION_TRANSITION_KIND
+            && transition.new_state == "requested")
+            || (transition.object_kind == "attempt" && transition.new_state == "needs-user"))
 }
 
 fn canceled_writer(
@@ -158,7 +200,6 @@ fn canceled_writer(
     attempt: &Attempt,
     task: &Task,
     current_stop: &DurableWorkTransition,
-    obligations: &[AcceptedVerificationFinding],
     resumed_at: &str,
     recorded_at: &str,
 ) -> Result<RetiredWriter> {
@@ -188,10 +229,12 @@ fn canceled_writer(
             && settlement.new_state == "needsuser",
         "verification Writer did not settle from canceled execution"
     );
-    let cancellation = transitions_for(item, "attempt", &attempt.id)
+    let cancellation = item
+        .transitions
+        .iter()
         .rev()
         .find(|transition| {
-            transition.sequence < settlement.sequence && transition.new_state == "needs-user"
+            transition.sequence < settlement.sequence && stop_transition(transition, &attempt.id)
         })
         .context("verification Writer settlement has no preceding Attempt stop")?;
     let predecessor_resume = resume
@@ -200,7 +243,7 @@ fn canceled_writer(
             transitions_for(item, "attempt", &attempt.id).find(|transition| {
                 settlement.sequence < transition.sequence
                     && transition.sequence < current_stop.sequence
-                    && is_bound_evidence_resume(transition, obligations)
+                    && is_predecessor_evidence_resume(attempt, transition)
             })
         });
     ensure!(
@@ -354,17 +397,25 @@ fn inspect(
             "verification retirement is not authorized to resume the current cancellation"
         );
     }
-    let current_stop = transitions_for(item, "attempt", id)
+    let current_stop = item
+        .transitions
+        .iter()
         .rev()
         .find(|transition| {
-            transition.new_state == "needs-user"
+            stop_transition(transition, id)
                 && timestamp(&transition.occurred_at)
                     .is_ok_and(|at| requested <= at && at <= settled)
         })
         .context("current verification cancellation transition is missing")?;
     ensure!(
-        current_stop.origin == DurableTransitionOrigin::AttemptExecutor,
-        "verification cancellation has the wrong origin"
+        current_stop.origin == DurableTransitionOrigin::AttemptExecutor
+            && (current_stop.object_kind == "attempt"
+                || current_stop.reason.as_deref()
+                    == Some(
+                        crate::work_model::cancellation_transition_reason(&stop.requested_at)
+                            .as_str()
+                    )),
+        "verification cancellation has the wrong origin or request identity"
     );
     let stop_resume_transition = if stop.resumed_at.is_some() {
         let resume = transitions_for(item, "attempt", id)
@@ -432,7 +483,6 @@ fn inspect(
             attempt,
             task,
             current_stop,
-            &obligations,
             resumed_at,
             recorded_at,
         )?);
@@ -509,12 +559,26 @@ pub(crate) fn resume(
     Ok(true)
 }
 
-/// Recompute the original decision before replaying a pending publication.
+pub(crate) fn introduces_operation(base: &WorkItem, target: &WorkItem) -> bool {
+    target.attempts.iter().any(|attempt| {
+        let prior = base.attempts.iter().find(|prior| prior.id == attempt.id);
+        attempt.recovery_operations.iter().any(|operation| {
+            operation.operation_kind == PRODUCER
+                && prior
+                    .and_then(|record| record.recovery_operation(&operation.operation_id))
+                    .is_none()
+        })
+    })
+}
+
+/// Compare a retirement publication with its immutable audit. Recompute live
+/// eligibility only while the root is unpublished.
 pub(crate) fn validate_publication(
     project: &Path,
     base: &WorkItem,
     target: &WorkItem,
     files: &[ManagedWorkItemFile],
+    root_committed: bool,
 ) -> Result<bool> {
     let mut publication = false;
     for attempt in &target.attempts {
@@ -539,18 +603,30 @@ pub(crate) fn validate_publication(
                 .find(|file| file.digest == digest)
                 .context("retirement journal lost its audit bytes")?;
             let audit: RetirementAudit = serde_json::from_slice(&file.bytes)?;
-            let expected = inspect(
-                project,
-                base,
-                &attempt.id,
-                operation.authorization.as_deref(),
-                &audit.recorded_at,
-            )?
-            .context("retirement journal has no eligible predecessor")?;
-            let reference = expected.artifact();
             ensure!(
-                audit == expected
-                    && file.path == reference.path
+                audit.schema_version == 1
+                    && !audit.writers.is_empty()
+                    && audit.work_item_id == target.id
+                    && audit.attempt_id == attempt.id,
+                "retirement journal audit names a different Work, Attempt, or cohort"
+            );
+            if !root_committed {
+                let expected = inspect(
+                    project,
+                    base,
+                    &attempt.id,
+                    operation.authorization.as_deref(),
+                    &audit.recorded_at,
+                )?
+                .context("retirement journal has no eligible predecessor")?;
+                ensure!(
+                    audit == expected,
+                    "retirement journal no longer matches live authority"
+                );
+            }
+            let reference = audit.artifact();
+            ensure!(
+                file.path == reference.path
                     && attempt.artifacts.contains(&reference)
                     && operation.matches_request(&audit.request(digest))
                     && attempt.cancellation.as_ref().is_some_and(|stop| {
@@ -561,6 +637,14 @@ pub(crate) fn validate_publication(
                 "retirement journal no longer matches authorized inputs"
             );
             let mut expected = attempt_in(base, &attempt.id)?.clone();
+            ensure!(
+                expected.cancellation.as_ref() == Some(&audit.stop)
+                    && audit
+                        .writers
+                        .iter()
+                        .all(|writer| expected.tasks.contains(&writer.before)),
+                "retirement audit no longer matches the recorded predecessor"
+            );
             apply(&audit, &mut expected);
             ensure!(
                 target.transitions.starts_with(&base.transitions)

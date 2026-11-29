@@ -67338,6 +67338,10 @@ impl VerificationRetirementFixture {
     }
 
     fn complete_targeted_review(project: &Path) {
+        Self::write_targeted_verdict(project, "Verdict: pass\n\nExact command proof passes.\n");
+    }
+
+    fn write_targeted_verdict(project: &Path, verdict: &str) {
         use fluent::work_model::{TaskStatus, set_task_terminal};
         let work = Self::WORK;
         let store = WorkModelStore::new(project);
@@ -67359,11 +67363,7 @@ impl VerificationRetirementFixture {
             .unwrap();
         let area = project.join(&review.artifact_area.as_ref().unwrap().path);
         fs::create_dir_all(&area).unwrap();
-        fs::write(
-            area.join("review.md"),
-            "Verdict: pass\n\nExact command proof passes.\n",
-        )
-        .unwrap();
+        fs::write(area.join("review.md"), verdict).unwrap();
         store
             .mutate_work_item(work, |item| {
                 let review = item.attempts[0]
@@ -67752,9 +67752,213 @@ fn verification_retirement_ignores_historical_candidate_proof() {
 }
 
 #[cfg(feature = "test-support")]
+fn check_retirement_replacement_after_same_status_stop() {
+    use fluent::work_model::*;
+    let fixture = VerificationRetirementFixture::with_proof(
+        RetirementProof::AttachedAfterCancellation,
+        false,
+        false,
+    );
+    let work = VerificationRetirementFixture::WORK;
+    let assignment = fixture.writer().writer_correction_assignment;
+    VerificationRetirementFixture::write_targeted_verdict(
+        &fixture.project,
+        "Verdict: fail\nDisposition: evidence-needed\nExternal-Condition: Host conditions changed.\nAdditional-Proof: Attach a new observation.\n",
+    );
+    fixture.command("run").assert().success();
+    let paused = fixture.item();
+    let attempt = &paused.attempts[0];
+    assert_eq!(attempt.status, AttemptStatus::NeedsUser);
+    assert_eq!(
+        attempt.evidence_recoveries[0].state,
+        EvidenceRecoveryState::NeedsEvidence
+    );
+    let first_stop = attempt.cancellation.as_ref().unwrap();
+    assert!(first_stop.resumed_at.is_some());
+
+    fixture.command("cancel").assert().success();
+    let stopped = fixture.item();
+    let attempt = &stopped.attempts[0];
+    assert_eq!(attempt.status, AttemptStatus::NeedsUser);
+    let second_stop = attempt.cancellation.as_ref().unwrap();
+    assert!(second_stop.settled_at.is_some());
+    assert_ne!(second_stop.requested_at, first_stop.requested_at);
+    let check = attempt.evidence_recoveries[0]
+        .required_check
+        .as_ref()
+        .unwrap();
+    let evidence = fixture._temp.path().join("replacement-host.json");
+    fs::write(
+        &evidence,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1, "producer": "fixture host", "check": check.command,
+            "working_directory": ".", "result": "pass", "run_at": now_iso8601(),
+            "output": "replacement observation",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fluent_cmd()
+        .current_dir(&fixture.project)
+        .args([
+            "attempt",
+            "evidence",
+            "attach",
+            work,
+            "attempt-1",
+            "--candidate",
+            &check.candidate_commit,
+            "--required-check",
+            &check.id,
+            "--evidence-file",
+            evidence.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    VerificationRetirementFixture::complete_targeted_review(&fixture.project);
+    let store = WorkModelStore::new(&fixture.project);
+    let root = store.work_item_path(work).unwrap();
+    let original = fs::read(&root).unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let stops = record["transitions"].as_array_mut().unwrap();
+    let latest_stop = stops
+        .iter()
+        .rposition(|entry| entry["object_kind"] == "attempt-cancellation")
+        .unwrap();
+    stops.remove(latest_stop);
+    fs::write(&root, serde_json::to_vec(&record).unwrap()).unwrap();
+    let before = snapshot_tree(&fixture.project.join(".fluent/work"));
+    fixture
+        .command("run")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "current verification cancellation transition is missing",
+        ));
+    assert_eq!(snapshot_tree(&fixture.project.join(".fluent/work")), before);
+    fs::write(&root, original).unwrap();
+
+    fixture
+        .command("run")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("required-check-needs-user.md"));
+    let retired = fixture.item();
+    assert_eq!(
+        retired.attempts[0].evidence_recoveries[1].state,
+        EvidenceRecoveryState::Complete
+    );
+    assert_eq!(fixture.writer().status, TaskStatus::Superseded);
+    assert_eq!(fixture.writer().writer_correction_assignment, assignment);
+}
+
+#[cfg(feature = "test-support")]
+fn check_retirement_finishes_committed_publication() {
+    let fixture = VerificationRetirementFixture::new(true);
+    let work = VerificationRetirementFixture::WORK;
+    let root = fixture.project.join(".fluent/work");
+    let journal = root.join("transactions").join(format!("{work}.json"));
+    fixture
+        .command("run")
+        .env(
+            "FLUENT_TEST_WORK_MODEL_INTERRUPT",
+            format!("after-root-publication:{work}"),
+        )
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "injected post-publication transaction cleanup fault",
+        ));
+    assert!(journal.is_file());
+    let store = WorkModelStore::new(&fixture.project);
+    let committed = store.read_work_item_snapshot(work).unwrap();
+    let attempt = &committed.attempts[0];
+    let audit = attempt
+        .artifacts
+        .iter()
+        .find(|a| a.producer_id == "verification-writer-retirement")
+        .unwrap();
+    let audit = fixture.project.join(&audit.path);
+    let audit_bytes = fs::read(&audit).unwrap();
+    let assignment = attempt
+        .tasks
+        .iter()
+        .find(|t| t.id == fixture.writer_id)
+        .unwrap()
+        .writer_correction_assignment
+        .clone();
+    assert!(attempt.cancellation.as_ref().unwrap().resumed_at.is_some());
+
+    fs::write(&audit, b"changed committed audit").unwrap();
+    let before = snapshot_tree(&root);
+    fixture.command("cancel").assert().failure();
+    assert_eq!(snapshot_tree(&root), before);
+    fs::write(&audit, &audit_bytes).unwrap();
+    let root_path = store.work_item_path(work).unwrap();
+    let published_root = fs::read(&root_path).unwrap();
+    let mut root_record: serde_json::Value = serde_json::from_slice(&published_root).unwrap();
+    root_record["title"] = "Different committed root".into();
+    fs::write(&root_path, serde_json::to_vec(&root_record).unwrap()).unwrap();
+    let before = snapshot_tree(&root);
+    fixture
+        .command("cancel")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "committed verification retirement target or immutable audit changed",
+        ));
+    assert_eq!(snapshot_tree(&root), before);
+    fs::write(&root_path, published_root).unwrap();
+
+    let original = fs::read(&fixture.results).unwrap();
+    fs::write(&fixture.results, b"changed live proof after commit").unwrap();
+    fixture.command("cancel").assert().success();
+    assert!(!journal.exists());
+    let item = fixture.item();
+    assert!(item.attempts[0].cancellation_requested());
+    assert_eq!(fixture.writer().status, TaskStatus::Superseded);
+    assert_eq!(fixture.writer().writer_correction_assignment, assignment);
+    assert_eq!(fs::read(&audit).unwrap(), audit_bytes);
+    fs::write(&fixture.results, original).unwrap();
+}
+
+#[cfg(feature = "test-support")]
+fn check_retirement_ordinary_mutation_needs_no_retirement_base() {
+    let fixture = VerificationRetirementFixture::new(true);
+    fixture
+        .command("run")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("remains unresolved: `exit 4`"));
+    let work = VerificationRetirementFixture::WORK;
+    let journal = fixture
+        .project
+        .join(".fluent/work/transactions")
+        .join(format!("{work}.json"));
+    fixture
+        .command("cancel")
+        .env(
+            "FLUENT_TEST_WORK_MODEL_INTERRUPT",
+            format!("before-root-publication:{work}"),
+        )
+        .assert()
+        .failure();
+    let transaction: serde_json::Value =
+        serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    assert!(transaction.get("verification_retirement_base").is_none());
+    assert_eq!(transaction["schema_version"], 17);
+    fixture.command("cancel").assert().success();
+    assert!(!journal.exists());
+    assert_eq!(fixture.writer().status, TaskStatus::Superseded);
+}
+
+#[cfg(feature = "test-support")]
 #[test]
 fn verification_retirement_replays_predecessor_history() {
     use fluent::work_model::*;
+    check_retirement_replacement_after_same_status_stop();
+    check_retirement_finishes_committed_publication();
+    check_retirement_ordinary_mutation_needs_no_retirement_base();
 
     for interruption in [
         "before-child-publication",
