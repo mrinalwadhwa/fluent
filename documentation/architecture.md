@@ -1809,6 +1809,53 @@ entries remain separate requirements. A canonical execution writes
 command list, configuration and extractor digests, and whether the run covers
 the complete configured list.
 
+For a native failed-command recheck, Fluent hashes the source result bytes it
+parses to select commands and records each selected command's original
+configuration index. The Tester stages the captured extractor, verified
+command records, logs, and final launch profiles beside the raw Task artifacts.
+The command and extractor profiles exclude the snapshot and durable Work state
+from inherited writes, including when the project lives under a shared
+temporary directory. The raw Task area and rebuildable caches keep their
+existing write access. Each retry stages its own read-only inputs and profiles.
+Fluent retains each command launch and settlement with its captured output, or
+the supervisor settlement for an ordered parallel group. The proof binds these
+identities, the extractor's own settlement, results, manifests, logs and any
+permission receipts to the Task reservation and candidate. Fluent streams
+command logs when staging and verifying them. At launch and during proof
+assessment, Fluent reads and hashes the full canonical and recheck Tester
+results before parsing them.
+The size limit still applies to structured metadata such as manifests and
+receipts. Fluent registers the content-addressed proof in the same Work-model
+transaction that completes the Task. Assessment uses the registered proof and
+its verified bytes.
+Older rechecks and trusted unsandboxed runs retain their legacy recovery routes.
+Native assertion credit requires a proof from the protected execution route.
+
+A proof can resolve an original structured named failure even when its command
+still exits nonzero. The assertion identity and command occurrence must match.
+The canonical and recheck results both need a structured `identity`. Extractors
+can emit a `named-test` identity with `path` and `name`, a `rust` identity with
+`binary` and `name`, or a `python` identity with `path` and `name`. The Tester
+can also normalize a recognized, fully qualified native `id` into one of these
+identities. Factory's extractor emits raw IDs and relies on normalization for
+binary-qualified Nextest names. Its shell harness emits whole-script IDs, which
+carry no exact assertion credit. The native recheck fixtures exercise named
+assertion credit with their own extractor.
+
+Extractors can provide a zero-based `command_index` local to that execution. If
+the field is absent, attribution requires a harness that occurs exactly once
+in the full configuration. Later applicable observations of the same assertion
+govern its credit. A sole executed pass can resolve a sole executed canonical
+failure. Any later executed failure for the same assertion and command
+occurrence revokes that credit, even if an alias passes in the same run.
+Skipped and unrun aliases supply no verdict. An unrelated run, an unobserved
+assertion, or multiple executed passes leave existing credit as it was. After
+a revocation, a later recheck with a sole executed pass can restore credit.
+
+Complete-command obligations still require their existing evidence. Reviewed
+whole-command replacements, required host evidence, targeted Tests Review, and
+the ordinary final Tester use their existing gates.
+
 The existing Attempt evidence-recovery record stores a typed `required_check`
 with the project Work Item, Attempt, candidate, exact command, relative working
 directory, comparison commit, original Tester Task, and immutable manifest,
