@@ -56,8 +56,8 @@ fn receipt_path(path: &Path) -> PathBuf {
     path.with_file_name("execution-receipt")
 }
 
-/// Bind unused settlement to the managed Learn Task and its launch generation.
-fn learner_unused_proof(path: &Path, record: &ExecutionRecord) -> Option<String> {
+/// Bind host launch evidence to the managed Learn Task and its generation.
+fn learner_launch_binding(path: &Path, record: &ExecutionRecord) -> Option<String> {
     let owner = record.attempt_owner.as_ref()?;
     let generation = record.launch_generation.as_deref()?;
     let task = path.parent()?.file_name()?.to_str()?;
@@ -69,11 +69,16 @@ fn learner_unused_proof(path: &Path, record: &ExecutionRecord) -> Option<String>
         && number == run.to_string()
         && path == expected
         && record.schema_version == LAUNCH_PROTOCOL_VERSION
-        && valid_launch_generation(generation)
-        && record.state == ExecutionState::Settled
+        && valid_launch_generation(generation))
+    .then(|| format!("{area}\n{generation}\n"))
+}
+
+fn learner_unused_proof(path: &Path, record: &ExecutionRecord) -> Option<String> {
+    (record.state == ExecutionState::Settled
         && record.leader_pid == 0
         && record.process_group_id == 0)
-        .then(|| format!("{area}\n{generation}\n"))
+        .then(|| learner_launch_binding(path, record))
+        .flatten()
 }
 
 pub(crate) fn receipt_absent(path: &Path) -> Result<bool> {
@@ -965,6 +970,12 @@ fn publish_running_record(
     record.started_at = now.clone();
     record.heartbeat_at = now;
     record.settled_at = None;
+    if let Some(binding) = learner_launch_binding(path, &record) {
+        crate::atomic_write::atomic_write(
+            &path.with_file_name("execution-child"),
+            binding.as_bytes(),
+        )?;
+    }
     crate::atomic_write::atomic_write(path, &serde_json::to_vec_pretty(&record)?)?;
     Ok(record)
 }
@@ -1095,23 +1106,41 @@ pub(crate) fn verify_learner_launch_proof(
                 metadata.is_file() && matches_child_receipt(record, &std::fs::read(&receipt)?),
                 "retained child receipt does not match the Learn Task execution"
             );
+            if !descriptor_present {
+                verify_learner_proof_file(
+                    &path.with_file_name("execution-child"),
+                    learner_launch_binding(path, record),
+                    "Learn Task execution has no Task-bound child launch proof",
+                )?;
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if descriptor_present {
                 return Ok(());
             }
-            let proof = path.with_file_name("execution-unused");
-            let expected = learner_unused_proof(path, record);
-            anyhow::ensure!(
-                expected.is_some_and(|expected| {
-                    std::fs::symlink_metadata(&proof).is_ok_and(|metadata| metadata.is_file())
-                        && std::fs::read(&proof).is_ok_and(|bytes| bytes == expected.as_bytes())
-                }),
-                "Learn Task execution has no Task-bound unused launch proof"
-            );
+            verify_learner_proof_file(
+                &path.with_file_name("execution-unused"),
+                learner_unused_proof(path, record),
+                "Learn Task execution has no Task-bound unused launch proof",
+            )?;
         }
         Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
+
+fn verify_learner_proof_file(
+    path: &Path,
+    expected: Option<String>,
+    diagnostic: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        expected.is_some_and(|expected| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+                && std::fs::read(path).is_ok_and(|bytes| bytes == expected.as_bytes())
+        }),
+        "{diagnostic}"
+    );
     Ok(())
 }
 
