@@ -67429,6 +67429,149 @@ fn verification_retirement_preserves_ordinary_workflows() {
     );
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn verification_retirement_replays_predecessor_history() {
+    use fluent::work_model::*;
+
+    for interruption in [
+        "before-child-publication",
+        "before-root-publication:verification-retirement",
+    ] {
+        let fixture = VerificationRetirementFixture::new(true);
+        let work = VerificationRetirementFixture::WORK;
+        let root = fixture.project.join(".fluent/work");
+        let artifact_bytes = snapshot_tree(&fixture.artifact());
+        let first_stop = fixture.item().attempts[0].cancellation.clone().unwrap();
+        // Reproduce a predecessor that already consumed the first stop and
+        // left the canceled Writer Planned without launching it again.
+        reopen_retirement_predecessor(&fixture);
+
+        fixture
+            .command("run")
+            .env("FLUENT_TEST_WORK_MODEL_INTERRUPT", interruption)
+            .assert()
+            .failure();
+        assert!(
+            root.join("transactions")
+                .join(format!("{work}.json"))
+                .is_file()
+        );
+        let original = fs::read(&fixture.results).unwrap();
+        fs::write(&fixture.results, b"changed during partial publication").unwrap();
+        let interrupted = snapshot_tree(&root);
+        fixture
+            .command("run")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "pending verification retirement is unverifiable",
+            ));
+        assert_eq!(snapshot_tree(&root), interrupted);
+        fs::write(&fixture.results, original).unwrap();
+        fixture
+            .command("run")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("remains unresolved: `exit 4`"));
+        let retired = fixture.item();
+        let attempt = &retired.attempts[0];
+        let audits = attempt
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.producer_id == "verification-writer-retirement")
+            .collect::<Vec<_>>();
+        assert_eq!(audits.len(), 1);
+        let audit = fixture.project.join(&audits[0].path);
+        let audit_bytes = fs::read(&audit).unwrap();
+        assert_eq!(fixture.writer().status, TaskStatus::Superseded);
+        assert_eq!(snapshot_tree(&fixture.artifact()), artifact_bytes);
+        assert_eq!(
+            attempt.cancellation.as_ref().unwrap().requested_at,
+            first_stop.requested_at
+        );
+
+        fixture.command("cancel").assert().success();
+        let newer_stop = fixture.item().attempts[0].cancellation.clone().unwrap();
+        assert_ne!(newer_stop.requested_at, first_stop.requested_at);
+        assert!(newer_stop.resumed_at.is_none());
+        assert_eq!(fs::read(audit).unwrap(), audit_bytes);
+        assert_eq!(fixture.writer().status, TaskStatus::Superseded);
+    }
+    // Keep a Writer canceled during one episode, then explicitly stop the
+    // predecessor again while its Writer is still Planned.
+    let fixture = VerificationRetirementFixture::new(true);
+    let work = VerificationRetirementFixture::WORK;
+    reopen_retirement_predecessor(&fixture);
+    fixture.command("cancel").assert().success();
+    fluent_cmd()
+        .current_dir(&fixture.project)
+        .args(["queue", "resume", work, "--attempt", "attempt-1"])
+        .assert()
+        .success();
+    let dispatch = fluent::queue::claim(&fixture.project, work, "attempt-1")
+        .unwrap()
+        .unwrap();
+    let dispatch = fluent::queue::mark_running(&fixture.project, &dispatch).unwrap();
+
+    fixture
+        .command("run")
+        .args(["--dispatch-id", &dispatch.dispatch_id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("remains unresolved: `exit 4`"));
+    let item = fixture.item();
+    let attempt = &item.attempts[0];
+    let audit = attempt
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.producer_id == "verification-writer-retirement")
+        .unwrap();
+    let audit_bytes = fs::read(fixture.project.join(&audit.path)).unwrap();
+    let audit_value: serde_json::Value = serde_json::from_slice(&audit_bytes).unwrap();
+    assert_ne!(
+        audit_value["writers"][0]["cancellation-transition"],
+        audit_value["stop-transition"]
+    );
+    assert!(audit_value["writers"][0]["predecessor-resume-transition"].is_number());
+
+    fixture.command("cancel").assert().success();
+    let stopped = fixture.item();
+    assert!(stopped.attempts[0].cancellation_requested());
+    fixture
+        .command("run")
+        .args(["--dispatch-id", &dispatch.dispatch_id])
+        .assert()
+        .failure();
+    assert_eq!(fixture.item(), stopped);
+    assert_eq!(
+        fs::read(fixture.project.join(&audit.path)).unwrap(),
+        audit_bytes
+    );
+}
+
+#[cfg(feature = "test-support")]
+fn reopen_retirement_predecessor(fixture: &VerificationRetirementFixture) {
+    use fluent::work_model::*;
+    let store = WorkModelStore::new(&fixture.project);
+    store
+        .mutate_work_item_with_transition(
+            VerificationRetirementFixture::WORK,
+            &DurableTransitionMetadata {
+                origin: DurableTransitionOrigin::AttemptExecutor,
+                reason: None,
+                evidence_ref: None,
+            },
+            |item| {
+                let attempt = &mut item.attempts[0];
+                attempt.cancellation.as_mut().unwrap().resumed_at = Some(now_iso8601());
+                reopen_attempt(attempt);
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
 #[test]
 fn reviewed_host_result_satisfies_only_bound_check() {
     let tmp = TempDir::new().unwrap();

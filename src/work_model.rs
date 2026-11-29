@@ -12398,8 +12398,10 @@ impl WorkModelStore {
         let validate_retirement = || -> anyhow::Result<()> {
             if !has_verification_retirement(&transaction.work_item) {
                 anyhow::ensure!(
-                    transaction.verification_retirement_base.is_none(),
-                    "unexpected verification retirement journal base"
+                    transaction.verification_retirement_base.is_none()
+                        && transaction.schema_version
+                            != WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION,
+                    "verification retirement journal lost its authority"
                 );
                 return Ok(());
             }
