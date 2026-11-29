@@ -4184,6 +4184,7 @@ mod tests {
         learner_retry_rejects_non_relaunchable_failure_without_queue_mutation();
         learner_retry_rejects_live_owner_without_queue_mutation();
         learner_retry_rejects_duplicate_resume_during_live_learning();
+        learner_retry_rejects_missing_native_learn_task();
         learner_retry_rejects_stale_or_conflicting_logical_history();
         learner_retry_rejects_a_substituted_native_execution();
 
@@ -4310,6 +4311,69 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn learner_retry_rejects_missing_native_learn_task() {
+        use crate::work_attempt_loop::{WorkAttemptRunConfig, run_attempt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap().join("main");
+        setup_project(&project);
+        write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        let store = WorkModelStore::new(&project);
+        resume(&project, "wi-1", "attempt-1", None).unwrap();
+        let queued = fs::read(queue_file(&project, "wi-1")).unwrap();
+        let original = store.read_work_item("wi-1").unwrap();
+        store
+            .mutate_work_item("wi-1", |item| {
+                item.attempts[0]
+                    .tasks
+                    .retain(|task| task.kind != TaskKind::Learn);
+                Ok(())
+            })
+            .unwrap();
+        let before = store.read_work_item("wi-1").unwrap();
+        assert_eq!(
+            before.attempts[0].tasks.len() + 1,
+            original.attempts[0].tasks.len()
+        );
+        assert_eq!(before.attempts[0].artifacts, original.attempts[0].artifacts);
+        let calls = AtomicUsize::new(0);
+        let learner = |_: &crate::work_attempt_loop::LearnerCoderRequest<'_>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let resolver = crate::content::ContentResolver::new(Some(&project));
+        let resumed = resume(&project, "wi-1", "attempt-1", Some(9));
+        let claimed = claim(&project, "wi-1", "attempt-1");
+        let foreground = run_attempt(WorkAttemptRunConfig {
+            project_root: &project,
+            store: &store,
+            work_item_id: "wi-1",
+            attempt_id: "attempt-1",
+            resolver: &resolver,
+            extra_args: &[],
+            no_sandbox: false,
+            tester_no_sandbox: false,
+            resume_cancellation_requested_at: None,
+            coder_mapping_inputs: None,
+            learner_run_coder: Some(&learner),
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), queued);
+        assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+        for error in [
+            resumed.unwrap_err(),
+            claimed.unwrap_err(),
+            foreground.unwrap_err(),
+        ] {
+            assert!(
+                format!("{error:#}").contains("native execution history has no Learn Task"),
+                "{error:#}"
+            );
         }
     }
 

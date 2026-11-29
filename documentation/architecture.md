@@ -2313,12 +2313,16 @@ operator surface. They read Work Items through `work_status.rs`, which
 reduces stored Work Items to operator-facing rows. That boundary chooses
 the latest Attempt, the active or waiting Task, the matching Merge
 Candidate, and a short action label. A pending candidate is `merge-ready`
-only when its Attempt passes the shared Learning advancement gate. A safely
-relaunchable Learning state is `learner-not-ready`, whose next action reruns
-the Attempt rather than offering land; a non-relaunchable evidence-pending
-state is `learner-blocked`. The originating Attempt prints one inspection hint,
-but later status and show commands emit no next action for that row, avoiding an
-inspection self-loop and allowing other actionable Work to surface. The boundary
+only when its Attempt passes the shared Learning advancement gate. A failed,
+relaunchable Learner leaves the candidate `learner-not-ready`. Status and Work
+Item show give required-check recovery precedence. Once those checks qualify,
+they show `fluent queue resume <work-item-id> --attempt <attempt-id>` if Learner
+retry is eligible and withhold retry guidance if a blocker remains. Operators
+can also retry an eligible Learner directly with
+`fluent attempt run <work-item-id> <attempt-id>`. A non-relaunchable
+evidence-pending state is `learner-blocked`. The originating Attempt prints one
+inspection hint, but later status and show commands emit no next action for that
+row, avoiding an inspection self-loop and allowing other actionable Work to surface. The boundary
 returns valid rows and per-file read errors together so one bad Work Item file
 does not hide the rest of the queue.
 `fluent dashboard` groups Work by project. Counted Current, Needs you, Running,
@@ -5066,12 +5070,14 @@ Queue admission and claim share a read-only check. They require exactly one
 pending, unreviewed Merge Candidate, a clean workspace at the recorded commit,
 and no live Learner owner.
 
-The check accepts completed Tasks and validated Superseded history. It also
-accepts retained failed native Learn Tasks when their executions have settled
-and passing reviews and canonical Tester results still apply to the candidate.
-The latest Learning run must match a failed Learn Task, or a completed Learn
-Task when Fluent recorded a handoff publication failure. Unrelated failed or
-incomplete work blocks retry. The resume preserves the previous
+The check accepts Complete Tasks and valid Superseded Tasks as history. If an
+Attempt retains native Learn Tasks or their execution references, Fluent
+requires matching Task and execution history, passing reviews, and canonical
+Tester evidence for the candidate. For a failed Learning record, the latest
+logical run must match a settled Failed Learn Task. A settled Complete Learn
+Task can match that run only when Fluent accepted the Learner result and
+recorded a typed handoff publication failure. Unrelated failed or incomplete
+work blocks retry. The resume preserves the previous
 dispatch and all Task and execution records. The Attempt repeats admission
 before reserving a new run and executes only the Learner. For a typed handoff
 publication failure that retains a verified expertise-only successor, the

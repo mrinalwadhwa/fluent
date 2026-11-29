@@ -617,6 +617,36 @@ pub(crate) struct LearnerRetryAdmission {
     pub(crate) verified_tester_commit: Option<String>,
 }
 
+fn learner_run_execution_references(
+    attempt: &Attempt,
+) -> impl Iterator<Item = (&ArtifactRef, &str)> {
+    let run_prefix = format!(
+        "{}/runs/",
+        crate::learner::handoff_dir_rel(&attempt.work_item_id, &attempt.id)
+    );
+    attempt.artifacts.iter().filter_map(move |reference| {
+        if reference.producer_id != "local-execution" {
+            return None;
+        }
+        let relative = reference.path.strip_prefix(&run_prefix)?;
+        Some((reference, relative))
+    })
+}
+
+pub(crate) fn has_native_learner_history(attempt: &Attempt) -> bool {
+    // Native reservations still require validation when their Learn Tasks are missing.
+    attempt
+        .tasks
+        .iter()
+        .any(|task| task.kind == TaskKind::Learn)
+        || (attempt.terminal_mode == crate::work_model::TerminalMode::Native
+            && (learner_run_execution_references(attempt).next().is_some()
+                || attempt
+                    .artifacts
+                    .iter()
+                    .any(|reference| reference.producer_id == "learner-settled-interruption")))
+}
+
 /// Recheck the same admission conditions when the caller already owns the
 /// Learner lease and is about to reserve the next run.
 pub(crate) fn inspect_learner_retry_launch(
@@ -639,10 +669,7 @@ pub(crate) fn inspect_learner_retry_launch(
         .learning
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Attempt {attempt_id:?} has no failed Learner record"))?;
-    let has_learn_history = attempt
-        .tasks
-        .iter()
-        .any(|task| task.kind == TaskKind::Learn);
+    let has_learn_history = has_native_learner_history(attempt);
     let interrupted = learning.is_in_progress() && has_learn_history;
     if !(learning.is_failed() || interrupted) {
         anyhow::bail!("Attempt {attempt_id:?} has no failed or interrupted Learner run");
@@ -691,6 +718,13 @@ pub(crate) fn inspect_learner_retry_launch(
     }
 
     if has_learn_history {
+        anyhow::ensure!(
+            attempt
+                .tasks
+                .iter()
+                .any(|task| task.kind == TaskKind::Learn),
+            "Learner retry native execution history has no Learn Task"
+        );
         let proof = learner_retry_proof_attempt(project_root, item, attempt)?;
         let settled_interruption =
             inspect_native_learner_history(project_root, attempt, &proof, learning)?;
@@ -902,23 +936,13 @@ fn inspect_native_learner_history(
         attempt.terminal_mode == crate::work_model::TerminalMode::Native && runs > 0,
         "Learner retry Tasks do not match native Learning history"
     );
-    let run_prefix = format!(
-        "{}/runs/",
-        crate::learner::handoff_dir_rel(&attempt.work_item_id, &attempt.id)
-    );
     let owner = crate::execution::AttemptExecutionOwner {
         project_root: project_root.to_path_buf(),
         work_item_id: attempt.work_item_id.clone(),
         attempt_id: attempt.id.clone(),
     };
     let mut reservations = std::collections::BTreeMap::new();
-    for reference in &attempt.artifacts {
-        if reference.producer_id != "local-execution" {
-            continue;
-        }
-        let Some(relative) = reference.path.strip_prefix(&run_prefix) else {
-            continue;
-        };
+    for (reference, relative) in learner_run_execution_references(attempt) {
         let number = relative
             .strip_suffix("/execution.json")
             .and_then(learner_invocation_number)

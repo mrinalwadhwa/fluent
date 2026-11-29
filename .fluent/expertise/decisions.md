@@ -328,6 +328,15 @@ groups to identify successive runs, and the persisted Learning run count to
 check that the history is complete. Reserve repair slots before launch so
 recovery can continue to distinguish these groups.
 
+When Fluent accepts an expertise successor, it records the SHA-256 of the
+exact Learner candidate-gate bytes in the same Work revision as the candidate
+pointer. The existing Attempt artifact reference stores the exact managed
+gate path and uses `learner-candidate-gate:sha256:<hex>` as its
+`producer_id`. Recovery requires exactly one reference with that prefix
+for the gate's exact path and compares its digest with the retained bytes.
+Keep this encoding when changing artifact references so retry can still
+authenticate each gate without a Work schema change.
+
 ---
 
 ## The transcript pump's console sink is synchronous and terminal-only; config is per-capture and status has one coordinator

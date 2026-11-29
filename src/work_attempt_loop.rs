@@ -4286,10 +4286,7 @@ fn has_native_learner_retry_history(attempt: &Attempt) -> bool {
         .learning
         .as_ref()
         .is_some_and(|learning| learning.is_failed() || learning.is_in_progress())
-        && attempt
-            .tasks
-            .iter()
-            .any(|task| task.kind == TaskKind::Learn)
+        && crate::lifecycle_recovery::has_native_learner_history(attempt)
 }
 
 /// Run the Learner for a passing code-producing Attempt and record its durable,

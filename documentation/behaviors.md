@@ -6125,11 +6125,12 @@ completed, review-passed Attempt whose Learner failed with a relaunchable
 disposition, THE SYSTEM SHALL append an Attempt-bound resume dispatch only
 while exactly one pending unreviewed Merge Candidate identifies the clean
 candidate HEAD and no Learner run is live. Task history may include Complete
-Tasks and valid Superseded Tasks. If it includes native Learn Tasks, Fluent
-shall match them to settled executions and check the passing ordinary reviews
-and canonical Tester evidence for the candidate. The latest Learning run shall
-match a failed Learn Task, or a completed Learn Task when the recorded failure
-occurred during handoff publication.
+Tasks and valid Superseded Tasks. If the Attempt retains native Learn Tasks
+or their execution references, Fluent shall require matching Task and
+settled execution history and check the passing ordinary reviews and canonical
+Tester evidence for the candidate. The latest Learning run shall match a Failed
+Learn Task. A Complete Learn Task can match that run only when Fluent accepted
+the Learner result and recorded a typed handoff publication failure.
 Test: tests/binary.rs (learner_terminal_history_queue_resume_accepts_superseded)
 Test: src/queue.rs (resume_queues_and_claims_only_the_retryable_failed_learner)
 Test: src/queue.rs (learner_retry_preserves_verified_expertise_after_handoff_failure)
@@ -9937,17 +9938,17 @@ Test: tests/binary.rs (learner_retry_completes_existing_record_idempotently)
 ### B11a
 
 WHEN `fluent attempt run <work-item-id> <attempt-id>` is invoked for an
-otherwise complete code-producing Attempt whose learning record is failed with
-a relaunchable disposition and whose Task history contains Complete Tasks and
-valid Superseded Tasks, THE SYSTEM SHALL retry only the Learner and its
-candidate or handoff bookkeeping. For a pre-land retry with retained failed
-native Learn Tasks, THE SYSTEM SHALL recheck the clean pending candidate,
-passing reviews and canonical Tester evidence, the latest logical Learning
-run, and settled execution with no live owner before reserving a new run.
-It shall preserve the failed Learn Tasks and reject unrelated incomplete work.
-When the recorded failure occurred during handoff publication, the latest
-settled Learn Task shall match the completed invocation that produced the
-accepted handoff.
+otherwise complete code-producing Attempt whose Learning record is failed with
+a relaunchable disposition, THE SYSTEM SHALL retry only the Learner and its
+candidate or handoff bookkeeping. Complete Tasks and valid Superseded Tasks
+may remain in history. For a pre-land retry with native Learn Tasks or their
+execution references, THE SYSTEM SHALL recheck the clean pending candidate,
+passing reviews and canonical Tester evidence, matching Task and logical
+Learning run history, and settled execution with no live owner before
+reserving a new run. It shall preserve failed Learn Tasks and reject
+unrelated incomplete work. The latest run shall match a Failed Learn Task.
+A Complete Learn Task can match that run only when Fluent accepted the Learner
+result and recorded a typed handoff publication failure.
 If the pending candidate is an already verified expertise-only successor,
 Fluent shall validate the matching Learner candidate gate and the original
 review and canonical Tester evidence before retrying from that successor.
@@ -10662,13 +10663,19 @@ WHEN the latest code-producing Attempt has passed review and has a pending Merge
 Candidate but its Learning state is absent, in progress, handoff-pending, or
 failed with a relaunchable disposition,
 THE SYSTEM SHALL label the Work Item `learner-not-ready` rather than
-`merge-ready`, direct the operator to `fluent attempt run` to run or retry the
-Learner, and SHALL NOT direct the operator to land the candidate.
+`merge-ready` and SHALL NOT direct the operator to land the candidate. For a
+failed Learner, status and Work Item show SHALL give required-check recovery
+precedence and show `fluent queue resume <work-item-id> --attempt <attempt-id>`
+only when retry is eligible. They SHALL withhold Learner retry guidance while
+required-check proof or another eligibility condition blocks retry. The
+foreground retry remains available through B11a.
 Test: src/work_status.rs (summarize_passed_attempt_without_learning_is_not_merge_ready)
 Test: src/work_status.rs (summarize_passed_attempt_with_running_learning_is_not_merge_ready)
 Test: src/work_status.rs (summarize_passed_attempt_with_handoff_pending_learning_is_not_merge_ready)
 Test: src/work_status.rs (summarize_passed_attempt_with_failed_learning_is_not_merge_ready)
 Test: src/guidance.rs (next_action_for_learner_not_ready_names_attempt_run_without_land)
+Test: src/queue.rs (learner_retry_status_uses_current_candidate_eligibility)
+Test: tests/binary.rs (landed_status_keeps_unmerged_checks_strict)
 
 ### B13
 
