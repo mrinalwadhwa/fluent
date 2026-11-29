@@ -80849,8 +80849,19 @@ fn landed_status_keeps_unmerged_checks_strict() {
     let incomplete = fluent::work_status::load_work_status(&project).unwrap();
     assert_eq!(incomplete.rows[0].action, "learner-not-ready");
     assert!(incomplete.rows[0].evidence_history.is_none());
-    assert!(incomplete.rows[0].recovery_blocker.is_some());
+    let incomplete_row = &incomplete.rows[0];
+    assert!(
+        incomplete_row
+            .recovery_blocker
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Required check proof is missing or changed")),
+        "{:?}",
+        incomplete_row.recovery_blocker
+    );
+    assert!(incomplete_row.next_action.is_none());
+    assert!(fluent::guidance::next_action_for_status_row(incomplete_row).is_none());
     let shown = read_work_show_json(&project, "work-1");
+    assert!(shown.get("next-action").is_none());
     assert!(shown["evidence-recovery"].is_object());
     assert!(shown["verification-diagnostic"].is_string());
 }

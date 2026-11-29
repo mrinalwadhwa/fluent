@@ -1156,22 +1156,45 @@ fn derive_attempt_recovery_guidance(
             blocker: None,
         };
     }
+    let required_check =
+        project_root.and_then(
+            |root| match crate::recovery_contracts::required_check_recovery_status(root, attempt) {
+                Ok(Some(status)) => Some(AttemptRecoveryGuidance {
+                    next_action: status.next_action,
+                    blocker: Some(status.reason),
+                }),
+                Err(error) => Some(AttemptRecoveryGuidance {
+                    next_action: None,
+                    blocker: Some(format!(
+                        "Required check proof is missing or changed: {error:#}"
+                    )),
+                }),
+                Ok(None) => None,
+            },
+        );
     if let Some((root, item)) = project_root.zip(item)
         && crate::lifecycle_recovery::is_learner_retry_recovery(item, &attempt.id)
     {
-        let eligible = if item
+        if item
             .attempts
             .last()
-            .is_some_and(|current| current.id == attempt.id)
+            .is_none_or(|current| current.id != attempt.id)
         {
-            crate::lifecycle_recovery::inspect_learner_retry_recovery(root, item, &attempt.id)
-        } else {
-            Err(anyhow::anyhow!(
-                "Attempt {:?} is no longer current",
-                attempt.id
-            ))
-        };
-        return match eligible {
+            return AttemptRecoveryGuidance {
+                next_action: None,
+                blocker: Some(format!("Attempt {:?} is no longer current", attempt.id)),
+            };
+        }
+        // Required-check recovery owns the next operation until the proof
+        // qualifies, including for Attempts with no retained native Learn Task.
+        if let Some(required_check) = required_check {
+            return required_check;
+        }
+        return match crate::lifecycle_recovery::inspect_learner_retry_recovery(
+            root,
+            item,
+            &attempt.id,
+        ) {
             Ok(()) => AttemptRecoveryGuidance {
                 next_action: Some(format!(
                     "fluent queue resume {} --attempt {}",
@@ -1185,19 +1208,9 @@ fn derive_attempt_recovery_guidance(
             },
         };
     }
-    let blocker =
-        project_root.and_then(
-            |root| match crate::recovery_contracts::required_check_recovery_status(root, attempt) {
-                Ok(Some(status)) => Some(status.reason),
-                Err(error) => Some(format!(
-                    "Required check proof is missing or changed: {error:#}"
-                )),
-                Ok(None) => None,
-            },
-        );
     AttemptRecoveryGuidance {
         next_action: derive_other_attempt_recovery_next_action(attempt, project_root),
-        blocker,
+        blocker: required_check.and_then(|guidance| guidance.blocker),
     }
 }
 
