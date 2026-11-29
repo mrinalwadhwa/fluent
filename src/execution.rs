@@ -512,6 +512,14 @@ pub(crate) fn prepare_launch(
     Ok(LaunchReservation { path, record })
 }
 
+#[cfg(feature = "test-support")]
+pub fn prepare_owned_launch_for_test(
+    transcript: &Path,
+    owner: AttemptExecutionOwner,
+) -> Result<()> {
+    prepare_launch(transcript, Some(owner)).map(|_| ())
+}
+
 /// Retain the exact unlaunched identity published by this caller. Spawning a
 /// child replaces its generation; that child's supervisor owns its settlement.
 pub(crate) struct LaunchReservation {
@@ -1049,7 +1057,16 @@ pub(crate) fn verify_settled(
     owner: &AttemptExecutionOwner,
 ) -> Result<ExecutionRecord> {
     let record: ExecutionRecord = serde_json::from_slice(&std::fs::read(path)?)?;
-    check_protocol(&record)?;
+    verify_settled_record(path, &record, owner)?;
+    Ok(record)
+}
+
+fn verify_settled_record(
+    path: &Path,
+    record: &ExecutionRecord,
+    owner: &AttemptExecutionOwner,
+) -> Result<()> {
+    check_protocol(record)?;
     anyhow::ensure!(
         matches!(
             record.state,
@@ -1060,7 +1077,7 @@ pub(crate) fn verify_settled(
         "execution is unsettled, live, or belongs to another Attempt: {}",
         path.display()
     );
-    Ok(record)
+    Ok(())
 }
 
 /// Validate the exact record and receipt bytes retained by a settled native run.
@@ -1142,6 +1159,61 @@ fn verify_learner_proof_file(
         }),
         "{diagnostic}"
     );
+    Ok(())
+}
+
+/// Verify the settlement of the exact owned Task reservation or launched child.
+pub(crate) fn verify_settled_task_execution(
+    path: &Path,
+    record: &ExecutionRecord,
+    owner: &AttemptExecutionOwner,
+    task_started_at: &str,
+    task_settled_at: &str,
+) -> Result<()> {
+    verify_settled_record(path, record, owner)?;
+    let parse = chrono::DateTime::parse_from_rfc3339;
+    let task_started = parse(task_started_at)?;
+    let task_settled = parse(task_settled_at)?;
+    let started = parse(&record.started_at)?;
+    let heartbeat = parse(&record.heartbeat_at)?;
+    let settled = parse(
+        record
+            .settled_at
+            .as_deref()
+            .context("missing execution settlement")?,
+    )?;
+    let generation = record.launch_generation.as_deref().unwrap_or_default();
+    anyhow::ensure!(
+        record.schema_version == LAUNCH_PROTOCOL_VERSION
+            && record.owner_pid > 0
+            && valid_launch_generation(generation)
+            && started <= heartbeat
+            && heartbeat <= settled
+            && settled <= task_settled
+            && task_started <= settled,
+        "execution has invalid Task settlement or launch identity: {}",
+        path.display()
+    );
+    if record.leader_pid == 0 && record.process_group_id == 0 {
+        // Native reservation comes before the Task start stamp. An unused
+        // reservation keeps its initial heartbeat and has no current receipt.
+        anyhow::ensure!(
+            started <= task_started
+                && heartbeat == started
+                && receipt_absent_or_prior_generation(path, generation)?,
+            "execution is not a settled unused Task reservation: {}",
+            path.display()
+        );
+    } else {
+        // Publishing a running child stamps a new start after the Task starts.
+        anyhow::ensure!(
+            record.leader_pid != 0
+                && record.leader_pid == record.process_group_id
+                && task_started <= started,
+            "execution does not match the launched Task: {}",
+            path.display()
+        );
+    }
     Ok(())
 }
 

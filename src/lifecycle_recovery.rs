@@ -1288,10 +1288,12 @@ fn validate_superseded_learner_history(
         let project_root = project_root.ok_or_else(|| {
             anyhow::anyhow!("Superseded Task history requires its recovery authority")
         })?;
+        let retired = verification_retirement::terminal_tasks(project_root, attempt)?;
         crate::recovery_contracts::writer_completion::validate_terminal_superseded_history(
             project_root,
             attempt,
             work_item_id,
+            retired,
         )?;
     }
     Ok(())

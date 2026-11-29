@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    execution::{self, AttemptExecutionOwner, ExecutionRecord, ExecutionState},
+    execution::{self, AttemptExecutionOwner, ExecutionRecord},
     verification_assessment::{self, AcceptedVerificationFinding, bound_recovery_artifact},
     work_model::{
         ArtifactRef, AttemptCancellation, AttemptStatus, BoundRecheckArtifact,
@@ -119,25 +119,16 @@ fn execution_binding(
         work_item_id: item.id.clone(),
         attempt_id: attempt.id.clone(),
     };
-    let started = timestamp(&record.started_at)?;
-    let settled = timestamp(
-        record
-            .settled_at
-            .as_deref()
-            .context("missing execution settlement")?,
+    execution::verify_settled_task_execution(
+        &project.join(&path),
+        &record,
+        &owner,
+        task.started_at.as_deref().context("missing Writer start")?,
+        &settlement.occurred_at,
     )?;
     ensure!(
-        matches!(
-            record.state,
-            ExecutionState::Settled | ExecutionState::Canceled
-        ) && (record.attempt_owner.as_ref() == Some(&owner)
-            || (record.schema_version == 1 && record.attempt_owner.is_none()))
-            && timestamp(task.started_at.as_deref().context("missing Writer start")?)? <= started
-            && started <= settled
-            && settled <= timestamp(&settlement.occurred_at)?
-            && !execution::execution_is_live(&project.join(&path))?
-            && bound_recovery_artifact(project, &path)?.0 == binding,
-        "verification Writer execution is unsettled, changed, live, or owned by another Attempt"
+        bound_recovery_artifact(project, &path)?.0 == binding,
+        "verification Writer execution changed while validating settlement"
     );
     Ok(binding)
 }

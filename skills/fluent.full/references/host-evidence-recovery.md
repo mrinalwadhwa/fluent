@@ -257,7 +257,9 @@ structured failures from the current candidate's canonical Tester run. For
 each assigned failure, the verification assessment must attribute it to an
 exact command occurrence with accepted proof and a passing targeted Tests
 Review. The saved assignment, source evidence, candidate workspace, and
-cancellation history must all match.
+cancellation history must all match. The execution record must belong to the
+exact Attempt. A settled reservation can qualify even if cancellation prevented
+the Writer child from launching.
 
 Fluent records the Writer as `superseded` and preserves its assignment and
 execution artifacts. The audit under the Attempt's

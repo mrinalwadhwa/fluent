@@ -23528,6 +23528,10 @@ fn learner_failure_blocks_candidate_readiness() {
 
 #[test]
 fn learner_retry_completes_existing_record_idempotently() {
+    check_learner_retry_completes_existing_record();
+}
+
+fn check_learner_retry_completes_existing_record() {
     let tmp = TempDir::new().unwrap();
     let main_dir = setup_git_project(&tmp);
     let bin_dir = tmp.path().join("bin-learner-retry");
@@ -48921,6 +48925,10 @@ fn attempt_evidence_attach_recovers_failed_no_change_writer_in_same_attempt() {
 
 #[test]
 fn attempt_evidence_attach_supersedes_interrupted_output_free_evidence_correction() {
+    check_interrupted_output_free_evidence_correction();
+}
+
+fn check_interrupted_output_free_evidence_correction() {
     let tmp = TempDir::new().unwrap();
     let (project, candidate, review_path, evidence) =
         setup_failed_evidence_recovery_fixture(&tmp, "evidence-interrupted-correction");
@@ -67001,29 +67009,60 @@ struct VerificationRetirementFixture {
 }
 
 #[cfg(feature = "test-support")]
+enum RetirementProof {
+    None,
+    Canonical,
+    AttachedAfterCancellation,
+    Historical { replacement: bool },
+}
+
+#[cfg(feature = "test-support")]
 impl VerificationRetirementFixture {
     const WORK: &str = "verification-retirement";
 
     fn new(accept_proof: bool) -> Self {
-        Self::with_proof_timing(accept_proof, false)
+        let proof = if accept_proof {
+            RetirementProof::Canonical
+        } else {
+            RetirementProof::None
+        };
+        Self::with_proof(proof, false, false)
     }
 
-    fn with_proof_timing(accept_proof: bool, attach_after_cancel: bool) -> Self {
+    fn with_proof(proof: RetirementProof, before_launch: bool, second_failure: bool) -> Self {
         use fluent::work_model::*;
 
         let temp = TempDir::new().unwrap();
         let work = Self::WORK;
-        let (project, candidate, results) = canonical_evidence_fixture_with_extractor(
+        let tests = if second_failure {
+            r#"[{"id":"command-0:false","test_harness":"shell-harness","status":"fail"},{"id":"command-1:exit 4","test_harness":"shell-harness","status":"fail"}]"#
+        } else {
+            r#"[{"id":"command-0:false","test_harness":"shell-harness","status":"fail"}]"#
+        };
+        let extractor = format!("#!/bin/sh\nprintf '%s\\n' '{tests}'\n");
+        let (project, mut candidate, mut results) = canonical_evidence_fixture_with_extractor(
             &temp,
             work,
             &["false", "exit 4"],
             serde_json::json!({}),
-            Some(
-                "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"command-0:false\",\"test_harness\":\"shell-harness\",\"status\":\"fail\"}]'\n",
-            ),
+            Some(&extractor),
         );
+        let project = project.canonicalize().unwrap();
+        results = results.canonicalize().unwrap();
         let workspace = bind_candidate_to_managed_sibling(&project, work, &candidate);
         let store = WorkModelStore::new(&project);
+        if matches!(proof, RetirementProof::Historical { .. }) {
+            Self::attach_and_complete_targeted_review(&temp, &project, &candidate);
+            fluent::work_attempt_loop::interpret_completed_reviews_for_test(
+                &project,
+                &store,
+                work,
+                "attempt-1",
+            )
+            .unwrap();
+            (candidate, results) =
+                Self::run_successor_tester(&project, &workspace.workspace, &candidate);
+        }
         let mut reservation = store.read_work_item(work).unwrap();
         let tester = reservation.attempts[0].tasks.last().unwrap();
         let input = ArtifactRef {
@@ -67042,7 +67081,10 @@ impl VerificationRetirementFixture {
         let writer = reservation.attempts[0].tasks.pop().unwrap();
         assert_eq!(writer.id, writer_id);
         let assignment = writer.writer_correction_assignment.as_ref().unwrap();
-        assert_eq!(assignment.findings.len(), 1);
+        assert_eq!(
+            assignment.findings.len(),
+            if second_failure { 2 } else { 1 }
+        );
         assert_eq!(assignment.findings[0].role, "verification");
 
         let bin = temp.path().join("bin");
@@ -67050,7 +67092,7 @@ impl VerificationRetirementFixture {
             &bin,
             &learner_mock_script(r#"{"schema_version":1,"observations":[],"work_items":[]}"#),
         );
-        if accept_proof && !attach_after_cancel {
+        if matches!(proof, RetirementProof::Canonical) {
             Self::attach_and_complete_targeted_review(&temp, &project, &candidate);
             fluent::work_attempt_loop::interpret_completed_reviews_for_test(
                 &project,
@@ -67060,9 +67102,12 @@ impl VerificationRetirementFixture {
             )
             .unwrap();
         }
+        if matches!(proof, RetirementProof::Historical { replacement: true }) {
+            Self::attach_reviewed_replacement(&temp, &project, &candidate);
+        }
         let mut interrupted = store.read_work_item(work).unwrap();
         assert!(interrupted.merge_candidates.is_empty());
-        if accept_proof && !attach_after_cancel {
+        if matches!(proof, RetirementProof::Canonical) {
             assert_eq!(
                 interrupted.attempts[0].evidence_recoveries[0].state,
                 EvidenceRecoveryState::Complete
@@ -67079,16 +67124,6 @@ impl VerificationRetirementFixture {
         store
             .write_work_item_with_transition(&interrupted, &metadata)
             .unwrap();
-        let started = "2020-01-01T00:00:00Z";
-        store
-            .mutate_work_item_with_transition(work, &metadata, |item| {
-                let writer = item.attempts[0].tasks.last_mut().unwrap();
-                writer.status = TaskStatus::Executing;
-                writer.started_at = Some(started.into());
-                Ok(())
-            })
-            .unwrap();
-        let interrupted = store.read_work_item(work).unwrap();
         let area = project.join(
             &interrupted.attempts[0]
                 .tasks
@@ -67100,16 +67135,52 @@ impl VerificationRetirementFixture {
                 .path,
         );
         fs::create_dir_all(&area).unwrap();
-        fs::write(
-            area.join("execution.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "schema_version": 1, "state": "settled", "owner_pid": 1,
-                "leader_pid": 0, "process_group_id": 0, "started_at": started,
-                "heartbeat_at": started, "settled_at": started, "attempt_owner": null
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let execution = area.join("execution.json");
+        let owner = fluent::execution::AttemptExecutionOwner {
+            project_root: project.clone(),
+            work_item_id: work.into(),
+            attempt_id: "attempt-1".into(),
+        };
+        if before_launch {
+            fluent::execution::prepare_owned_launch_for_test(
+                &area.join("transcript.jsonl"),
+                owner.clone(),
+            )
+            .unwrap();
+        }
+        store
+            .mutate_work_item_with_transition(work, &metadata, |item| {
+                let writer = item.attempts[0].tasks.last_mut().unwrap();
+                writer.status = TaskStatus::Executing;
+                mark_task_started(writer);
+                Ok(())
+            })
+            .unwrap();
+
+        if before_launch {
+            let reservation: fluent::execution::ExecutionRecord =
+                serde_json::from_slice(&fs::read(&execution).unwrap()).unwrap();
+            let item = store.read_work_item(work).unwrap();
+            let task = item.attempts[0].tasks.last().unwrap();
+            assert!(reservation.started_at.as_str() < task.started_at.as_deref().unwrap());
+            assert_eq!(
+                reservation.state,
+                fluent::execution::ExecutionState::Launching
+            );
+        } else {
+            let started = now_iso8601();
+            fs::write(
+                &execution,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 2, "state": "settled", "owner_pid": 1,
+                    "leader_pid": 2, "process_group_id": 2, "started_at": started,
+                    "heartbeat_at": started, "settled_at": started, "attempt_owner": owner,
+                    "launch_generation": "78969b17519d40a1aa194f7a4972932b"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
         let fixture = Self {
             _temp: temp,
             _workspace: workspace,
@@ -67120,19 +67191,162 @@ impl VerificationRetirementFixture {
         };
         fixture.command("cancel").assert().success();
         assert_eq!(fixture.writer().status, TaskStatus::NeedsUser);
-        if attach_after_cancel {
+        if before_launch {
+            let reservation: fluent::execution::ExecutionRecord =
+                serde_json::from_slice(&fs::read(&execution).unwrap()).unwrap();
+            assert_eq!(
+                reservation.state,
+                fluent::execution::ExecutionState::Canceled
+            );
+            assert_eq!(
+                (reservation.leader_pid, reservation.process_group_id),
+                (0, 0)
+            );
+        }
+        if matches!(proof, RetirementProof::AttachedAfterCancellation) {
             Self::attach_and_complete_targeted_review(&fixture._temp, &fixture.project, &candidate);
         }
         fixture
     }
 
+    fn run_successor_tester(
+        project: &Path,
+        workspace: &Path,
+        predecessor: &str,
+    ) -> (String, PathBuf) {
+        use fluent::work_model::*;
+        let work = Self::WORK;
+        git::run(
+            workspace,
+            &["commit", "--allow-empty", "-m", "Advance fixture candidate"],
+            "advance fixture candidate",
+        )
+        .unwrap();
+        let candidate = git_head(workspace);
+        assert_ne!(candidate, predecessor);
+        let store = WorkModelStore::new(project);
+        let mut item = store.read_work_item(work).unwrap();
+        let mut output = item.attempts[0].tasks[0].output.clone().unwrap();
+        output.base_commit = Some(predecessor.into());
+        output.commit = candidate.clone();
+        item.add_next_write_round("attempt-1", vec![]).unwrap();
+        let writer = item.attempts[0].tasks.last_mut().unwrap();
+        writer.output = Some(output);
+        set_task_terminal(writer, TaskStatus::Complete);
+        let area = project.join(&writer.artifact_area.as_ref().unwrap().path);
+        fs::create_dir_all(&area).unwrap();
+        fs::write(area.join("transcript.jsonl"), "{}\n").unwrap();
+        let reviews = item
+            .add_next_review_tasks("attempt-1", fluent::review::REVIEWERS)
+            .unwrap();
+        for review in item.attempts[0]
+            .tasks
+            .iter_mut()
+            .filter(|task| reviews.contains(&task.id))
+        {
+            set_task_terminal(review, TaskStatus::Complete);
+            let area = project.join(&review.artifact_area.as_ref().unwrap().path);
+            fs::create_dir_all(&area).unwrap();
+            fs::write(area.join("review.md"), "Verdict: pass\n\n## Findings\n").unwrap();
+        }
+        let tester = item.add_final_tester_task("attempt-1").unwrap();
+        let area = project.join(
+            &item.attempts[0]
+                .tasks
+                .last()
+                .unwrap()
+                .artifact_area
+                .as_ref()
+                .unwrap()
+                .path,
+        );
+        store.write_work_item(&item).unwrap();
+        fluent_cmd()
+            .current_dir(project)
+            .args(["task", "run", work, "attempt-1", &tester, "--no-sandbox"])
+            .assert()
+            .success();
+        (candidate, area.join("tester-results.json"))
+    }
+
+    fn attach_reviewed_replacement(temp: &TempDir, project: &Path, candidate: &str) {
+        use fluent::work_model::*;
+        let store = WorkModelStore::new(project);
+        let work = Self::WORK;
+        let mut item = store.read_work_item(work).unwrap();
+        let attempt = &mut item.attempts[0];
+        let review = attempt
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| task.kind == TaskKind::Review && task.role == "tests")
+            .unwrap();
+        let source = format!("{}/review.md", review.artifact_area.as_ref().unwrap().path);
+        fs::write(project.join(&source), "Verdict: fail\nDisposition: evidence-needed\nEvidence-Command: false\nEvidence-Working-Directory: .\n\n## Findings\n- [ ] Observe the exact check\n").unwrap();
+        attempt.status = AttemptStatus::NeedsUser;
+        attempt.pause_kind = Some(PauseKind::Uncertain);
+        attempt.review_state = Some(AttemptReviewState::Failed);
+        store.write_work_item(&item).unwrap();
+        let evidence = temp.path().join("successor-review-proof.json");
+        fs::write(
+            &evidence,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1, "producer": "fixture host", "check": "false",
+                "working_directory": ".", "result": "pass", "run_at": now_iso8601(), "output": "ok"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fluent_cmd()
+            .current_dir(project)
+            .args([
+                "attempt",
+                "evidence",
+                "attach",
+                work,
+                "attempt-1",
+                "--candidate",
+                candidate,
+                "--review-artifact",
+                &source,
+                "--evidence-file",
+                evidence.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        Self::complete_targeted_review(project);
+        fluent::work_attempt_loop::interpret_completed_reviews_for_test(
+            project,
+            &store,
+            work,
+            "attempt-1",
+        )
+        .unwrap();
+        let item = store.read_work_item(work).unwrap();
+        let recoveries = &item.attempts[0].evidence_recoveries;
+        assert_eq!(recoveries.len(), 2);
+        assert_eq!(recoveries[1].state, EvidenceRecoveryState::Complete);
+        assert!(matches!(
+            recoveries[1].required_check.as_ref().unwrap().source,
+            RequiredCheckSource::ReviewRequested { .. }
+        ));
+    }
+
     fn attach_and_complete_targeted_review(temp: &TempDir, project: &Path, candidate: &str) {
+        attach_canonical_fixture_result(temp, project, Self::WORK, candidate, 0, "false");
+        Self::complete_targeted_review(project);
+    }
+
+    fn complete_targeted_review(project: &Path) {
         use fluent::work_model::{TaskStatus, set_task_terminal};
         let work = Self::WORK;
         let store = WorkModelStore::new(project);
-        attach_canonical_fixture_result(temp, project, work, candidate, 0, "false");
         let reviewing = store.read_work_item(work).unwrap();
-        let review_id = reviewing.attempts[0].evidence_recoveries[0].targets[0]
+        let review_id = reviewing.attempts[0]
+            .evidence_recoveries
+            .last()
+            .unwrap()
+            .targets[0]
             .review_task_id
             .as_deref()
             .unwrap();
@@ -67196,8 +67410,13 @@ impl VerificationRetirementFixture {
 #[cfg(feature = "test-support")]
 #[test]
 fn resolved_verification_writers_retire_via_public_resume() {
-    for attach_after_cancel in [false, true] {
-        let fixture = VerificationRetirementFixture::with_proof_timing(true, attach_after_cancel);
+    for (attach_after_cancel, before_launch) in [(false, false), (true, false), (false, true)] {
+        let proof = if attach_after_cancel {
+            RetirementProof::AttachedAfterCancellation
+        } else {
+            RetirementProof::Canonical
+        };
+        let fixture = VerificationRetirementFixture::with_proof(proof, before_launch, false);
         let before = fixture.writer();
         let artifacts = snapshot_tree(&fixture.artifact());
         let results = fs::read(&fixture.results).unwrap();
@@ -67292,6 +67511,27 @@ fn verification_retirement_rejects_invalid_authority() {
         fs::write(path, original).unwrap();
     }
 
+    let original = fs::read(&execution).unwrap();
+    for missing_owner in [false, true] {
+        let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        if missing_owner {
+            record["schema_version"] = 1.into();
+            record["attempt_owner"] = serde_json::Value::Null;
+            record.as_object_mut().unwrap().remove("launch_generation");
+        } else {
+            record["attempt_owner"]["attempt_id"] = "attempt-2".into();
+        }
+        fs::write(&execution, serde_json::to_vec(&record).unwrap()).unwrap();
+        let before = snapshot_tree(&root);
+        fixture
+            .command("run")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("belongs to another Attempt"));
+        assert_eq!(snapshot_tree(&root), before);
+    }
+    fs::write(&execution, original).unwrap();
+
     let task_path = root
         .join("tasks")
         .join(VerificationRetirementFixture::WORK)
@@ -67357,6 +67597,9 @@ fn verification_retirement_rejects_invalid_authority() {
 #[cfg(feature = "test-support")]
 #[test]
 fn verification_retirement_preserves_ordinary_workflows() {
+    check_interrupted_output_free_evidence_correction();
+    check_learner_retry_completes_existing_record();
+
     let temp = TempDir::new().unwrap();
     let project = setup_git_project(&temp);
     let work = "ordinary-cancel-without-journal";
@@ -67402,7 +67645,44 @@ fn verification_retirement_preserves_ordinary_workflows() {
             .all(|task| task.status != TaskStatus::Superseded)
     );
 
-    let fixture = VerificationRetirementFixture::new(false);
+    for accept_one_finding in [false, true] {
+        let fixture = VerificationRetirementFixture::with_proof(
+            if accept_one_finding {
+                RetirementProof::Canonical
+            } else {
+                RetirementProof::None
+            },
+            false,
+            accept_one_finding,
+        );
+        if accept_one_finding {
+            let item = fixture.item();
+            let attempt = &item.attempts[0];
+            let assignment = fixture.writer().writer_correction_assignment.unwrap();
+            assert_eq!(assignment.findings.len(), 2);
+            let assessment = fluent::verification_assessment::assess_current_verification(
+                &fixture.project,
+                attempt,
+            )
+            .unwrap();
+            let defects = assessment.candidate_defects();
+            assert_eq!(defects.len(), 1);
+            assert_eq!(
+                format!("finding:verification:{}", defects[0].id),
+                assignment
+                    .findings
+                    .iter()
+                    .find(|finding| finding.requirement.contains("exit 4"))
+                    .unwrap()
+                    .id
+            );
+        }
+        assert_actionable_verification_writer(&fixture);
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn assert_actionable_verification_writer(fixture: &VerificationRetirementFixture) {
     let before = fixture.writer().writer_correction_assignment.unwrap();
     // An actionable correction remains on the normal Writer route even when
     // the prior Attempt transition is unavailable.
@@ -67431,6 +67711,48 @@ fn verification_retirement_preserves_ordinary_workflows() {
 
 #[cfg(feature = "test-support")]
 #[test]
+fn verification_retirement_ignores_historical_candidate_proof() {
+    use fluent::work_model::*;
+    let fixture = VerificationRetirementFixture::with_proof(
+        RetirementProof::Historical { replacement: false },
+        false,
+        false,
+    );
+    assert_actionable_verification_writer(&fixture);
+
+    let fixture = VerificationRetirementFixture::with_proof(
+        RetirementProof::Historical { replacement: true },
+        false,
+        false,
+    );
+    let item = fixture.item();
+    let attempt = &item.attempts[0];
+    assert_ne!(
+        attempt.evidence_recoveries[0].candidate_commit,
+        attempt.current_candidate_commit().unwrap()
+    );
+    let check = &attempt.evidence_recoveries[0]
+        .required_check
+        .as_ref()
+        .unwrap()
+        .id;
+    let assessment =
+        fluent::verification_assessment::assess_current_verification(&fixture.project, attempt)
+            .unwrap();
+    assert!(
+        assessment
+            .commands
+            .iter()
+            .any(|command| command.id == *check && command.satisfied)
+    );
+    let assignment = fixture.writer().writer_correction_assignment;
+    let _ = fixture.command("run").output().unwrap();
+    assert_eq!(fixture.writer().status, TaskStatus::Superseded);
+    assert_eq!(fixture.writer().writer_correction_assignment, assignment);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn verification_retirement_replays_predecessor_history() {
     use fluent::work_model::*;
 
@@ -67441,6 +67763,16 @@ fn verification_retirement_replays_predecessor_history() {
         let fixture = VerificationRetirementFixture::new(true);
         let work = VerificationRetirementFixture::WORK;
         let root = fixture.project.join(".fluent/work");
+        let assignment =
+            serde_json::to_vec(&fixture.writer().writer_correction_assignment).unwrap();
+        let original = fs::read(&fixture.results).unwrap();
+        let audit = root
+            .join("artifacts")
+            .join(work)
+            .join("attempt-1")
+            .join("verification-writer-retirements")
+            .join(&fixture.writer_id)
+            .join("retirement.json");
         let artifact_bytes = snapshot_tree(&fixture.artifact());
         let first_stop = fixture.item().attempts[0].cancellation.clone().unwrap();
         // Reproduce a predecessor that already consumed the first stop and
@@ -67457,7 +67789,20 @@ fn verification_retirement_replays_predecessor_history() {
                 .join(format!("{work}.json"))
                 .is_file()
         );
-        let original = fs::read(&fixture.results).unwrap();
+        let audit_bytes = fs::read(&audit).unwrap();
+        let published_audit: serde_json::Value = serde_json::from_slice(&audit_bytes).unwrap();
+        let proof_files: Vec<_> = published_audit["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|obligation| obligation["proof"].as_array().unwrap())
+            .map(|binding| {
+                let path = fixture.project.join(binding["path"].as_str().unwrap());
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        assert!(!proof_files.is_empty());
         fs::write(&fixture.results, b"changed during partial publication").unwrap();
         let interrupted = snapshot_tree(&root);
         fixture
@@ -67468,7 +67813,7 @@ fn verification_retirement_replays_predecessor_history() {
                 "pending verification retirement is unverifiable",
             ));
         assert_eq!(snapshot_tree(&root), interrupted);
-        fs::write(&fixture.results, original).unwrap();
+        fs::write(&fixture.results, &original).unwrap();
         fixture
             .command("run")
             .assert()
@@ -67482,8 +67827,24 @@ fn verification_retirement_replays_predecessor_history() {
             .filter(|artifact| artifact.producer_id == "verification-writer-retirement")
             .collect::<Vec<_>>();
         assert_eq!(audits.len(), 1);
-        let audit = fixture.project.join(&audits[0].path);
-        let audit_bytes = fs::read(&audit).unwrap();
+        assert_eq!(audit, fixture.project.join(&audits[0].path));
+        assert_eq!(fs::read(&audit).unwrap(), audit_bytes);
+        for (path, bytes) in proof_files {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+        assert_eq!(fs::read(&fixture.results).unwrap(), original);
+        assert_eq!(
+            serde_json::to_vec(&fixture.writer().writer_correction_assignment).unwrap(),
+            assignment
+        );
+        let operations: Vec<_> = attempt
+            .recovery_operations
+            .iter()
+            .filter(|operation| operation.operation_kind == "verification-writer-retirement")
+            .collect();
+        assert_eq!(operations.len(), 1);
+        let digest = format!("sha256:{:x}", Sha256::digest(&audit_bytes));
+        assert_eq!(operations[0].input_digest.as_deref(), Some(digest.as_str()));
         assert_eq!(fixture.writer().status, TaskStatus::Superseded);
         assert_eq!(snapshot_tree(&fixture.artifact()), artifact_bytes);
         assert_eq!(

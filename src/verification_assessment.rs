@@ -1069,12 +1069,7 @@ pub(crate) fn accepted_writer_retirement_findings(
         let mut proof = vec![results_ref.clone(), manifest.clone()];
         proof.extend(logs.iter().cloned());
         proof.extend(reconstruction.iter().cloned());
-        let latest = attempt.evidence_recoveries.iter().rev().find(|recovery| {
-            recovery
-                .required_check
-                .as_ref()
-                .is_some_and(|saved| saved.id == check.id)
-        });
+        let latest = latest_required_check_recovery(attempt, check);
         if let Some(recovery) = latest {
             if recovery.state != EvidenceRecoveryState::Complete {
                 continue;
@@ -1243,6 +1238,17 @@ mod command_failure_attribution_tests {
     }
 }
 
+fn latest_required_check_recovery<'a>(
+    attempt: &'a work_model::Attempt,
+    check: &work_model::RequiredCheck,
+) -> Option<&'a EvidenceRecovery> {
+    attempt.evidence_recoveries.iter().rev().find(|recovery| {
+        recovery.required_check.as_ref().is_some_and(|bound| {
+            bound.id == check.id && bound.candidate_commit == check.candidate_commit
+        })
+    })
+}
+
 pub(crate) fn validate_required_check_acceptance_at(
     project_root: &Path,
     attempt: &work_model::Attempt,
@@ -1277,15 +1283,7 @@ pub(crate) fn validate_required_check_acceptance_at(
     }
     // A newer conflicting result must receive its own review; the older pass
     // cannot silently defeat the operator's subsequently submitted evidence.
-    let recovery = attempt
-        .evidence_recoveries
-        .iter()
-        .rev()
-        .find(|recovery| {
-            recovery.required_check.as_ref().is_some_and(|bound| {
-                bound.id == check.id && bound.candidate_commit == check.candidate_commit
-            })
-        })
+    let recovery = latest_required_check_recovery(attempt, check)
         .context("required check has no recorded evidence")?;
     anyhow::ensure!(
         recovery.required_check.as_ref() == Some(check)

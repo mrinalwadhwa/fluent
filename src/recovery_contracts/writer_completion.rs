@@ -17,12 +17,14 @@ pub(crate) const PRODUCER: &str = "writer-completion-recovery";
 const MAX_RESOLUTION_BYTES: usize = 4_096;
 const INSTRUCTIONS_MARKER: &str = "Fluent writer-completion recovery";
 
-/// Admit terminal Superseded Tasks only when a completed replacement still
-/// carries the exact authority and operation written by completion recovery.
+/// Validate remaining Superseded Tasks against the exact authority and
+/// operation retained by their completed Writer replacements.
+/// The caller supplies Task IDs already verified against other recovery audits.
 pub(crate) fn validate_terminal_superseded_history(
     project_root: &Path,
     attempt: &Attempt,
     work_item_id: &str,
+    mut authorized: BTreeSet<String>,
 ) -> Result<()> {
     let actual = attempt
         .tasks
@@ -30,8 +32,6 @@ pub(crate) fn validate_terminal_superseded_history(
         .filter(|task| task.status == TaskStatus::Superseded)
         .map(|task| task.id.clone())
         .collect::<BTreeSet<_>>();
-    let mut authorized =
-        crate::lifecycle_recovery::verification_retirement::terminal_tasks(project_root, attempt)?;
     for reference in attempt
         .artifacts
         .iter()
@@ -748,16 +748,25 @@ mod retry_history_tests {
         attempt.tasks[1].completed_at = Some(approved.clone());
         attempt.tasks[2].status = TaskStatus::Superseded;
         attempt.tasks[2].completed_at = Some(approved);
-        validate_terminal_superseded_history(root, attempt, "history").unwrap();
+        validate_terminal_superseded_history(root, attempt, "history", BTreeSet::new()).unwrap();
         let valid = attempt.clone();
         attempt.tasks[2].instructions = Some("changed reservation".into());
-        assert!(validate_terminal_superseded_history(root, attempt, "history").is_err());
+        assert!(
+            validate_terminal_superseded_history(root, attempt, "history", BTreeSet::new())
+                .is_err()
+        );
         *attempt = valid.clone();
         attempt.tasks[1].status = TaskStatus::Failed;
-        assert!(validate_terminal_superseded_history(root, attempt, "history").is_err());
+        assert!(
+            validate_terminal_superseded_history(root, attempt, "history", BTreeSet::new())
+                .is_err()
+        );
         *attempt = valid;
         fs::create_dir_all(root.join(&attempt.tasks[2].artifact_area.as_ref().unwrap().path))
             .unwrap();
-        assert!(validate_terminal_superseded_history(root, attempt, "history").is_err());
+        assert!(
+            validate_terminal_superseded_history(root, attempt, "history", BTreeSet::new())
+                .is_err()
+        );
     }
 }
