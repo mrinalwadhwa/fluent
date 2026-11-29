@@ -5078,6 +5078,15 @@ invocation has settled, Fluent records its verified execution with the next
 reservation so later retries can recognize the interruption and preserve the
 original Task.
 
+Fluent holds the Learner lease across a logical run, including schema repairs.
+It reserves the initial invocation and every possible repair slot before
+launch, then settles the execution records for all slots before releasing the
+lease. The reservations for one run overlap in time. A later run starts after
+the previous reservations have settled, so its reservation window is disjoint.
+Recovery uses these windows to match Learn Tasks to the recorded run count.
+When terminal setup publishes a Task descriptor, recovery also checks that its
+Task identity and launch generation match the settled native execution.
+
 The terminal-history incident is covered by the
 `learner_terminal_history_queue_`, `learner_terminal_history_claim_`,
 `learner_terminal_history_foreground_`, `learner_terminal_history_scheduler_`,

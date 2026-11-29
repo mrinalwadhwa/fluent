@@ -891,13 +891,15 @@ fn inspect_native_learner_history(
             "Learn Task {:?} has a live owner",
             task.id
         );
-        crate::terminal_sessions::ensure_resource_retired(&owner, &task.id)?;
         let path =
             crate::managed_artifact::validate_managed_file_path(project_root, &native_record.path)
                 .with_context(|| {
                     format!("read settled native execution for Learn Task {:?}", task.id)
                 })?;
         let execution = crate::execution::verify_settled(&path, &owner)?;
+        crate::terminal_sessions::verify_retired_execution(
+            &owner, &task.id, &task.role, &path, &execution,
+        )?;
         let native_started = chrono::DateTime::parse_from_rfc3339(&execution.started_at)?;
         let native_settled = chrono::DateTime::parse_from_rfc3339(
             execution

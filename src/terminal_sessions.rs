@@ -1764,23 +1764,61 @@ pub(crate) fn settle_for_execution(path: &Path, record: &ExecutionRecord) -> Res
     Ok(true)
 }
 
-/// Require the terminal owner to finish pane cleanup before recovery.
-pub(crate) fn ensure_resource_retired(
+/// Require retired terminal resources and verify any published launch identity.
+pub(crate) fn verify_retired_execution(
     owner: &crate::execution::AttemptExecutionOwner,
     task_id: &str,
+    role: &str,
+    execution_path: &Path,
+    execution: &ExecutionRecord,
 ) -> Result<()> {
-    let receipt = owner
-        .project_root
-        .join(".fluent/work/terminal-sessions")
+    let registry = Path::new(".fluent/work/terminal-sessions")
         .join(&owner.work_item_id)
         .join(&owner.attempt_id)
-        .join(task_id)
-        .join("resource.json");
+        .join(task_id);
+    let receipt = owner.project_root.join(&registry).join("resource.json");
     match std::fs::symlink_metadata(&receipt) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
         Ok(_) => bail!("Task {task_id:?} still has a terminal resource owner"),
     }
+
+    let relative_descriptor = registry.join(DESCRIPTOR);
+    let path = owner.project_root.join(&relative_descriptor);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        // Terminal setup can fail before publishing a descriptor. The
+        // caller still verifies the settled execution and the Task window.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let root = owner.project_root.canonicalize()?;
+    let canonical_descriptor = root.join(relative_descriptor);
+    ensure!(
+        metadata.is_file() && path.canonicalize()? == canonical_descriptor,
+        "retained terminal descriptor is outside its Task: {}",
+        path.display()
+    );
+    let stored: StoredTerminal = serde_json::from_slice(&std::fs::read(&path)?)
+        .with_context(|| format!("parse retained terminal descriptor {}", path.display()))?;
+    let descriptor = &stored.descriptor;
+    let project_identity = root.to_string_lossy();
+    ensure!(
+        stored.registry_path == canonical_descriptor
+            && stored.execution_record == execution_path.canonicalize()?
+            && descriptor.schema_version == 1
+            && descriptor.source_id == project_identity
+            && descriptor.project_identity == project_identity
+            && descriptor.work_item_id == owner.work_item_id
+            && descriptor.attempt_id == owner.attempt_id
+            && descriptor.task_id == task_id
+            && descriptor.role == role
+            && execution.launch_generation.as_deref()
+                == Some(descriptor.execution_generation.as_str())
+            && descriptor.session_id == format!("{task_id}-{}", descriptor.execution_generation),
+        "retained terminal descriptor does not match the settled execution for Task {task_id:?}"
+    );
+    Ok(())
 }
 
 /// Release only the resource receipt owned by the settled execution generation.

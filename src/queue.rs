@@ -3758,47 +3758,101 @@ mod tests {
     #[test]
     fn learner_retry_rejects_a_substituted_native_execution() {
         let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("main");
+        let project = dir.path().canonicalize().unwrap().join("main");
         setup_project(&project);
         write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
-        resume(&project, "wi-1", "attempt-1", None).unwrap();
         let store = WorkModelStore::new(&project);
         let before = store.read_work_item("wi-1").unwrap();
+        let task = before.attempts[0].tasks.last().unwrap();
+        let path = crate::execution::record_path_for_artifact(
+            &project,
+            &task.artifact_area.as_ref().unwrap().path,
+        );
+        let original = fs::read(&path).unwrap();
+        let record: crate::execution::ExecutionRecord = serde_json::from_slice(&original).unwrap();
+        let generation = record.launch_generation.as_deref().unwrap();
+        let descriptor_path = project
+            .join(".fluent/work/terminal-sessions/wi-1/attempt-1")
+            .join(&task.id)
+            .join("terminal-session.json");
+        let descriptor = crate::terminal_sessions::TerminalDescriptor {
+            schema_version: 1,
+            source_id: project.display().to_string(),
+            project_identity: project.display().to_string(),
+            work_item_id: "wi-1".into(),
+            attempt_id: "attempt-1".into(),
+            task_id: task.id.clone(),
+            execution_generation: generation.into(),
+            session_id: format!("{}-{generation}", task.id),
+            role: task.role.clone(),
+            provider: "codex".into(),
+            lifecycle: crate::terminal_sessions::TerminalLifecycle::Settling,
+            can_observe: false,
+            can_control: false,
+            unavailable_reason: None,
+        };
+        let mut published = serde_json::json!({
+            "descriptor": descriptor,
+            "execution_record": path,
+            "socket": null,
+            "registry_path": descriptor_path,
+        });
+        let descriptor_bytes = serde_json::to_vec(&published).unwrap();
+        fs::create_dir_all(descriptor_path.parent().unwrap()).unwrap();
+        fs::write(&descriptor_path, &descriptor_bytes).unwrap();
+        resume(&project, "wi-1", "attempt-1", None).unwrap();
         let queued = fs::read(queue_file(&project, "wi-1")).unwrap();
 
-        let older_area =
-            crate::work_model::work_artifact_path("wi-1", "attempt-1", "older-native-run");
-        let older = record_learner_execution(
+        let assert_rejected = |diagnostic: &str| {
+            for rejection in [
+                resume(&project, "wi-1", "attempt-1", Some(10)).unwrap_err(),
+                claim(&project, "wi-1", "attempt-1").unwrap_err(),
+            ] {
+                assert!(
+                    format!("{rejection:#}").contains(diagnostic),
+                    "{rejection:#}"
+                );
+                assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), queued);
+                assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+            }
+        };
+        let other_area =
+            crate::work_model::work_artifact_path("wi-1", "attempt-1", "other-native-run");
+        let same_window_record = record_learner_execution(
             &project,
             "wi-1",
             "attempt-1",
-            &older_area,
-            "2024-12-31T23:59:00Z",
-            "2024-12-31T23:59:01Z",
+            &other_area,
+            &record.started_at,
+            record.settled_at.as_deref().unwrap(),
         );
-        let latest = &before.attempts[0]
-            .tasks
-            .last()
-            .unwrap()
-            .artifact_area
-            .as_ref()
-            .unwrap()
-            .path;
-        let path = crate::execution::record_path_for_artifact(&project, latest);
-        let substituted = fs::read(older).unwrap();
+        let substituted = fs::read(same_window_record).unwrap();
+        let other: crate::execution::ExecutionRecord =
+            serde_json::from_slice(&substituted).unwrap();
+        assert_ne!(other.launch_generation, record.launch_generation);
         fs::write(&path, &substituted).unwrap();
-        for rejection in [
-            resume(&project, "wi-1", "attempt-1", Some(10)).unwrap_err(),
-            claim(&project, "wi-1", "attempt-1").unwrap_err(),
-        ] {
-            assert!(
-                format!("{rejection:#}").contains("does not match Learn Task"),
-                "{rejection:#}"
-            );
-            assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), queued);
-            assert_eq!(store.read_work_item("wi-1").unwrap(), before);
-            assert_eq!(fs::read(&path).unwrap(), substituted);
-        }
+        assert_rejected("terminal descriptor does not match");
+        assert_eq!(fs::read(&path).unwrap(), substituted);
+        assert_eq!(fs::read(&descriptor_path).unwrap(), descriptor_bytes);
+
+        fs::write(&path, &original).unwrap();
+        published["descriptor"]["task_id"] = serde_json::json!("attempt-1-learn-run-2");
+        let wrong_task_bytes = serde_json::to_vec(&published).unwrap();
+        fs::write(&descriptor_path, &wrong_task_bytes).unwrap();
+        assert_rejected("terminal descriptor does not match");
+        assert_eq!(fs::read(&descriptor_path).unwrap(), wrong_task_bytes);
+
+        fs::write(&descriptor_path, &descriptor_bytes).unwrap();
+        let mut older = record;
+        older.started_at = "2024-12-31T23:59:00Z".into();
+        older.settled_at = Some("2024-12-31T23:59:01Z".into());
+        fs::write(&path, serde_json::to_vec(&older).unwrap()).unwrap();
+        assert_rejected("does not match Learn Task");
+
+        fs::write(&path, &original).unwrap();
+        assert!(claim(&project, "wi-1", "attempt-1").unwrap().is_some());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read(&descriptor_path).unwrap(), descriptor_bytes);
     }
 
     #[test]
