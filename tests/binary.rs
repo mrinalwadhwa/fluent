@@ -67477,6 +67477,125 @@ fn resolved_verification_writers_retire_via_public_resume() {
                 == 2
         );
     }
+    check_retirement_reaches_readiness_with_independent_evidence();
+}
+
+#[cfg(feature = "test-support")]
+fn check_retirement_reaches_readiness_with_independent_evidence() {
+    use fluent::work_model::*;
+    let fixture = VerificationRetirementFixture::new(true);
+    let work = VerificationRetirementFixture::WORK;
+    let before = fixture.item();
+    let candidate = before.attempts[0].current_candidate_commit().unwrap();
+    let original = fs::read(&fixture.results).unwrap();
+    let assignment = fixture.writer().writer_correction_assignment;
+    attach_canonical_fixture_result(
+        &fixture._temp,
+        &fixture.project,
+        work,
+        candidate,
+        1,
+        "exit 4",
+    );
+    let reviewing = fixture.item();
+    let attempt = &reviewing.attempts[0];
+    assert!(attempt.cancellation.as_ref().unwrap().resumed_at.is_some());
+    let recovery = &attempt.evidence_recoveries[1];
+    assert_eq!(recovery.state, EvidenceRecoveryState::Reviewing);
+    let review_id = recovery.targets[0].review_task_id.as_deref().unwrap();
+    assert!(
+        attempt
+            .tasks
+            .iter()
+            .any(|task| task.id == review_id && task.status == TaskStatus::Planned)
+    );
+
+    fixture
+        .command("run")
+        .args(["--no-sandbox"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("is ready"));
+    let ready = fixture.item();
+    let attempt = &ready.attempts[0];
+    assert_eq!(attempt.review_state, Some(AttemptReviewState::Passed));
+    assert!(attempt.learning.as_ref().unwrap().is_succeeded());
+    assert_eq!(
+        attempt.evidence_recoveries[1].state,
+        EvidenceRecoveryState::Complete
+    );
+    assert!(
+        attempt
+            .tasks
+            .iter()
+            .any(|task| task.id == review_id && task.status == TaskStatus::Complete)
+    );
+    let retired_at = ready
+        .transitions
+        .iter()
+        .find(|transition| {
+            transition.object_kind == "task"
+                && transition.object_id == fixture.writer_id
+                && transition.new_state == "superseded"
+        })
+        .unwrap()
+        .sequence;
+    let review_started_at = ready
+        .transitions
+        .iter()
+        .find(|transition| {
+            transition.object_kind == "task"
+                && transition.object_id == review_id
+                && transition.new_state == "executing"
+        })
+        .unwrap()
+        .sequence;
+    assert!(retired_at < review_started_at);
+    let retired = fixture.writer();
+    assert_eq!(retired.status, TaskStatus::Superseded);
+    assert_eq!(retired.writer_correction_assignment, assignment);
+    assert!(retired.output.is_none());
+    assert_eq!(
+        attempt
+            .tasks
+            .iter()
+            .filter(|task| task.kind == TaskKind::Write)
+            .count(),
+        2
+    );
+    assert_eq!(
+        attempt
+            .tasks
+            .iter()
+            .filter(|task| task.kind == TaskKind::Tester)
+            .count(),
+        1
+    );
+    assert_eq!(fs::read(&fixture.results).unwrap(), original);
+    let merge = &ready.merge_candidates[0];
+    assert_eq!(merge.candidate_commit, candidate);
+    assert!(merge.ready_at.is_some());
+    let audits: Vec<_> = attempt
+        .artifacts
+        .iter()
+        .filter(|reference| reference.producer_id == "verification-writer-retirement")
+        .collect();
+    let [audit] = audits.as_slice() else {
+        panic!("expected exactly one retirement audit");
+    };
+    let bytes = fs::read(fixture.project.join(&audit.path)).unwrap();
+    let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+    assert_eq!(
+        attempt
+            .recovery_operations
+            .iter()
+            .filter(
+                |operation| operation.operation_kind == "verification-writer-retirement"
+                    && operation.input_digest.as_deref() == Some(digest.as_str())
+            )
+            .count(),
+        1
+    );
 }
 
 #[cfg(feature = "test-support")]
@@ -67695,7 +67814,14 @@ fn assert_actionable_verification_writer(fixture: &VerificationRetirementFixture
     root.as_object_mut().unwrap().remove("transitions");
     fs::write(root_path, serde_json::to_vec_pretty(&root).unwrap()).unwrap();
 
-    let _ = fixture.command("run").output().unwrap();
+    fixture
+        .command("run")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "Task              {}",
+            fixture.writer_id
+        )));
     let item = fixture.item();
     let attempt = &item.attempts[0];
     assert!(attempt.cancellation.as_ref().unwrap().resumed_at.is_some());
@@ -67993,6 +68119,24 @@ fn verification_retirement_replays_predecessor_history() {
                 .join(format!("{work}.json"))
                 .is_file()
         );
+        let journal = root.join("transactions").join(format!("{work}.json"));
+        let journal_bytes = fs::read(&journal).unwrap();
+        let mut target: serde_json::Value = serde_json::from_slice(&journal_bytes).unwrap();
+        let digest = &mut target["work_item"]["attempts"][0]["evidence_recoveries"][0]["targets"]
+            [0]["review_digest"];
+        assert!(digest.is_string());
+        *digest = format!("sha256:{}", "0".repeat(64)).into();
+        fs::write(&journal, serde_json::to_vec(&target).unwrap()).unwrap();
+        let before = snapshot_tree(&root);
+        fixture
+            .command("run")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "retirement journal changed unrelated",
+            ));
+        assert_eq!(snapshot_tree(&root), before);
+        fs::write(&journal, journal_bytes).unwrap();
         let audit_bytes = fs::read(&audit).unwrap();
         let published_audit: serde_json::Value = serde_json::from_slice(&audit_bytes).unwrap();
         let proof_files: Vec<_> = published_audit["obligations"]

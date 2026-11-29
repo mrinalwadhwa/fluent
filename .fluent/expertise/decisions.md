@@ -1242,3 +1242,18 @@ earlier invocation's activity. See the [native Codex architecture contract](../.
 and `codex_bootstrap_recovery_rejects_prior_launches_and_retained_progress` in
 `src/work_task_executor.rs`. Related:
 [[reviewer-bootstrap-proof-spans-task-history]].
+
+
+## Fence durable verification Writer retirement
+
+A Work Item with audited verification Writer retirement uses Work and Attempt
+record schema 17, writer envelope 15, and journal schema 17. Preserve these
+compatibility fences on later ordinary writes so an older Fluent cannot mutate
+the published authority or replay an interrupted transaction.
+
+Journal the full predecessor only when a transaction introduces a retirement
+operation. While the root is unpublished, replay checks live eligibility and
+compares the full resulting Attempt with the authorized change, including its
+accepted evidence records. Once the root commits, verify the stored root,
+children, and immutable audit to finish journal cleanup. Later lifecycle
+operations continue through their normal qualification checks.

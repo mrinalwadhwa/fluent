@@ -840,33 +840,7 @@ impl WorkItem {
     /// still produce the same durable blocker and next-operation description.
     pub(crate) fn synchronize_pause_records(&mut self, project_root: &Path) {
         for attempt in &mut self.attempts {
-            if attempt.status != AttemptStatus::NeedsUser {
-                attempt.pause_record = None;
-                continue;
-            }
-            let next_action = crate::work_status::derive_attempt_recovery_next_action(
-                Some(attempt),
-                Some(project_root),
-            );
-            let no_safe_operation_reason = next_action.is_none().then(|| {
-                format!(
-                    "No public recovery operation is currently eligible for pause kind {}.",
-                    attempt
-                        .pause_kind
-                        .as_ref()
-                        .map(PauseKind::as_str)
-                        .unwrap_or("unknown")
-                )
-            });
-            let mut generated =
-                PauseRecord::generated(attempt, next_action, no_safe_operation_reason);
-            if let Some(existing) = attempt.pause_record.as_ref() {
-                if existing.same_content(&generated) {
-                    continue;
-                }
-                generated.created_at = existing.created_at.clone();
-            }
-            attempt.pause_record = Some(generated);
+            attempt.synchronize_pause_record(project_root);
         }
     }
 
@@ -5950,6 +5924,32 @@ impl Default for Attempt {
 }
 
 impl Attempt {
+    pub(crate) fn synchronize_pause_record(&mut self, project_root: &Path) {
+        if self.status != AttemptStatus::NeedsUser {
+            self.pause_record = None;
+            return;
+        }
+        let next_action =
+            crate::work_status::derive_attempt_recovery_next_action(Some(self), Some(project_root));
+        let no_safe_operation_reason = next_action.is_none().then(|| {
+            format!(
+                "No public recovery operation is currently eligible for pause kind {}.",
+                self.pause_kind
+                    .as_ref()
+                    .map(PauseKind::as_str)
+                    .unwrap_or("unknown")
+            )
+        });
+        let mut generated = PauseRecord::generated(self, next_action, no_safe_operation_reason);
+        if let Some(existing) = self.pause_record.as_ref() {
+            if existing.same_content(&generated) {
+                return;
+            }
+            generated.created_at = existing.created_at.clone();
+        }
+        self.pause_record = Some(generated);
+    }
+
     pub fn cancellation_requested(&self) -> bool {
         self.cancellation
             .as_ref()

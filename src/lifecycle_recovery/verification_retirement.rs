@@ -142,21 +142,9 @@ fn names_evidence_resume(transition: &DurableWorkTransition, check: &str, path: 
         && transition.evidence_ref.as_deref() == Some(path)
 }
 
-fn is_bound_evidence_resume(
-    transition: &DurableWorkTransition,
-    obligations: &[AcceptedVerificationFinding],
-) -> bool {
-    obligations.iter().any(|obligation| {
-        obligation
-            .proof
-            .iter()
-            .any(|binding| names_evidence_resume(transition, &obligation.check_id, &binding.path))
-    })
-}
-
-fn is_predecessor_evidence_resume(attempt: &Attempt, transition: &DurableWorkTransition) -> bool {
-    // A replaced attachment may have requested more evidence. Its immutable
-    // attachment operation still proves the earlier stop was consumed.
+fn is_recorded_evidence_resume(attempt: &Attempt, transition: &DurableWorkTransition) -> bool {
+    // The recorded attachment proves that it consumed the stop. Its check
+    // may be independent of the Writer assignment or still await Review.
     attempt.evidence_recoveries.iter().any(|recovery| {
         let Some(check) = &recovery.required_check else {
             return false;
@@ -166,6 +154,12 @@ fn is_predecessor_evidence_resume(attempt: &Attempt, transition: &DurableWorkTra
             crate::work_model::RequiredCheckSource::CanonicalTester { .. }
         ) || recovery.candidate_commit != check.candidate_commit
             || attempt.current_candidate_commit() != Some(check.candidate_commit.as_str())
+            || !verification_assessment::snapshot_path(
+                &attempt.work_item_id,
+                &attempt.id,
+                &recovery.attachment.digest,
+            )
+            .is_ok_and(|path| path == recovery.attachment.snapshot_path)
             || !names_evidence_resume(transition, &check.id, &recovery.attachment.snapshot_path)
         {
             return false;
@@ -243,7 +237,7 @@ fn canceled_writer(
             transitions_for(item, "attempt", &attempt.id).find(|transition| {
                 settlement.sequence < transition.sequence
                     && transition.sequence < current_stop.sequence
-                    && is_predecessor_evidence_resume(attempt, transition)
+                    && is_recorded_evidence_resume(attempt, transition)
             })
         });
     ensure!(
@@ -422,7 +416,7 @@ fn inspect(
             .find(|transition| {
                 transition.sequence > current_stop.sequence
                     && timestamp(&transition.occurred_at).is_ok_and(|at| resumed <= at)
-                    && (is_bound_evidence_resume(transition, &obligations)
+                    && (is_recorded_evidence_resume(attempt, transition)
                         || (attempt.status == AttemptStatus::Planned
                             && transition.origin == DurableTransitionOrigin::AttemptExecutor
                             && transition.old_state.as_deref() == Some("needs-user")
@@ -662,17 +656,42 @@ pub(crate) fn validate_publication(
                     }),
                 "retirement journal lost its audited Superseded transitions"
             );
+            // Replay the reducer. The journal supplies only the timestamps
+            // that the operation recorder originally generated.
+            let mut recorded = crate::work_model::RecoveryOperationRecord::from_request(
+                &audit.request(digest),
+                &expected,
+                None,
+            );
             ensure!(
-                attempt.status == expected.status
-                    && attempt.pause_kind == expected.pause_kind
-                    && attempt.pause_recovery == expected.pause_recovery
-                    && attempt.tasks == expected.tasks
-                    && attempt.artifacts == expected.artifacts
-                    && attempt.recovery_operations.len() == expected.recovery_operations.len() + 1
-                    && expected
-                        .recovery_operations
-                        .iter()
-                        .all(|record| { attempt.recovery_operations.contains(record) }),
+                timestamp(&operation.created_at)? >= timestamp(&audit.recorded_at)?
+                    && operation.completed_at == operation.created_at,
+                "retirement journal recovery operation has invalid timestamps"
+            );
+            recorded.created_at.clone_from(&operation.created_at);
+            recorded.completed_at.clone_from(&operation.completed_at);
+            expected.recovery_operations.push(recorded);
+            if !root_committed {
+                let previous_pause = expected.pause_record.clone();
+                expected.synchronize_pause_record(project);
+                if expected.pause_record != previous_pause
+                    && let (Some(derived), Some(saved)) =
+                        (&mut expected.pause_record, &attempt.pause_record)
+                {
+                    if previous_pause.is_none() {
+                        derived.created_at.clone_from(&saved.created_at);
+                    }
+                    derived.updated_at.clone_from(&saved.updated_at);
+                }
+            } else if expected.status == AttemptStatus::NeedsUser {
+                // The root and children are already durable. The store
+                // checks the saved projection against the committed target.
+                expected.pause_record.clone_from(&attempt.pause_record);
+            } else {
+                expected.pause_record = None;
+            }
+            ensure!(
+                *attempt == expected,
                 "retirement journal changed unrelated Task or recovery history"
             );
         }
