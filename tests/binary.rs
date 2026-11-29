@@ -68043,6 +68043,50 @@ fn learner_capture_authority_fences_predecessor_writes_and_replay() {
             for downgrade_root in [false, true] {
                 if downgrade_root && !journal {
                     fs::write(&root, &old_root).unwrap();
+    let receipt = execution.with_file_name("execution-receipt");
+    let original_receipt = fs::read(&receipt).unwrap();
+
+    let workspace = &fixture._workspace.workspace;
+    let reflog = PathBuf::from(
+        git::run_stdout(
+            workspace,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "logs/HEAD",
+            ],
+            "resolve retained checkout reflog",
+        )
+        .unwrap(),
+    );
+    let original_reflog = fs::read(&reflog).unwrap();
+    let remaining: Vec<u8> = original_reflog
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| {
+            !(line.ends_with(b"\tcommit: Update expertise\n")
+                && line.split(|&byte| byte == b' ').nth(1) == Some(successor.as_bytes()))
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_ne!(remaining, original_reflog);
+    fs::write(&reflog, remaining).unwrap();
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "reflog does not identify the exact successor",
+        ));
+    assert_eq!(fixture.item(), before);
+    assert!(fixture.item().merge_candidates[0].ready_at.is_none());
+    assert_eq!(git_head(workspace), successor);
+    assert_eq!(fs::read(&gate).unwrap(), proof);
+    assert_eq!(fs::read(&execution).unwrap(), original_execution);
+    assert_eq!(fs::read(receipt).unwrap(), original_receipt);
+    fs::write(&reflog, original_reflog).unwrap();
                     let mut record = read_json_path(&child);
                     record["schema_version"] = serde_json::json!(17);
                     fs::write(&child, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
