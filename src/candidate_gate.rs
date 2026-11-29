@@ -201,6 +201,104 @@ pub(crate) fn run_learner_gate_with_verified_tester(
     Ok((evidence, bindings))
 }
 
+/// Reconstruct the predecessor gate from the exact checkout and check policy.
+/// Run an executable project check in a disposable repository and retain the
+/// predecessor's log identity only after the independently run check passes.
+pub(crate) fn authenticate_legacy_learner_gate(
+    request: CandidateGateRequest<'_>,
+    original: &crate::work_model::BoundRecheckArtifact,
+    bytes: &[u8],
+) -> Result<Vec<crate::work_model::ArtifactRef>> {
+    let mut tester = None;
+    let evidence = assess_candidate_gate_with_project_check(
+        request,
+        None,
+        None,
+        None,
+        &mut tester,
+        replay_legacy_project_check,
+    )?;
+    anyhow::ensure!(
+        evidence.disposition == CandidateGateDisposition::Passed
+            && serde_json::to_vec_pretty(&evidence)? == bytes,
+        "retained Learner gate differs from the independently reconstructed passing gate"
+    );
+    Ok(vec![
+        crate::work_model::ArtifactRef {
+            path: original.path.clone(),
+            producer_id: format!("{LEARNER_GATE_BINDING_PREFIX}{}", original.digest),
+        },
+        tester.context("legacy Learner gate did not bind canonical Tester evidence")?,
+    ])
+}
+
+fn replay_legacy_project_check(
+    request: &CandidateGateRequest<'_>,
+    base: &str,
+) -> Result<CandidateCheckEvidence> {
+    let Some(hook) = crate::hooks::find_hook(request.project_root, "check-pre-merge") else {
+        return run_project_check(request, base);
+    };
+    let retained_log = request
+        .artifact_path
+        .parent()
+        .context("Learner gate has no run")?
+        .join("hooks/check-pre-merge.log");
+    let retained_relative = evidence_path(request.project_root, &retained_log);
+    let (_, retained_bytes) =
+        crate::managed_artifact::bound_recovery_artifact(request.project_root, &retained_relative)
+            .context("read the predecessor Learner project-check log")?;
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("candidate");
+    crate::git::run(
+        request.workspace,
+        &[
+            "clone",
+            "--quiet",
+            "--no-hardlinks",
+            "--no-checkout",
+            "--",
+            request
+                .workspace
+                .to_str()
+                .context("Learner checkout path is not UTF-8")?,
+            workspace
+                .to_str()
+                .context("isolated checkout path is not UTF-8")?,
+        ],
+        "clone legacy Learner gate checkout",
+    )?;
+    crate::git::run(
+        &workspace,
+        &["checkout", "--quiet", "--detach", request.candidate_commit],
+        "check out exact legacy Learner successor",
+    )?;
+    crate::git::run(
+        &workspace,
+        &["remote", "remove", "origin"],
+        "remove live remote",
+    )?;
+    let scratch_project = temp.path().join("project");
+    let scratch_hooks = scratch_project.join(".fluent/hooks");
+    fs::create_dir_all(&scratch_hooks)?;
+    fs::copy(hook, scratch_hooks.join("check-pre-merge"))?;
+    let scratch_gate = temp.path().join(CANDIDATE_GATE_FILE);
+    let scratch = CandidateGateRequest {
+        project_root: &scratch_project,
+        workspace: &workspace,
+        artifact_path: &scratch_gate,
+        ..*request
+    };
+    let mut check = run_project_check(&scratch, base)?;
+    anyhow::ensure!(
+        check.status == CandidateCheckStatus::Passed
+            && fs::read(temp.path().join("hooks/check-pre-merge.log"))? == retained_bytes,
+        "legacy Learner project-check log differs from the independent passing check"
+    );
+    check.log_path = Some(retained_relative);
+    Ok(check)
+}
+
 fn run_candidate_gate_with_proof(
     request: CandidateGateRequest<'_>,
     prior_candidate_gate_path: Option<&Path>,
@@ -258,6 +356,24 @@ fn assess_candidate_gate(
     tested_commit: Option<&str>,
     tester_binding: &mut Option<crate::work_model::ArtifactRef>,
 ) -> Result<CandidateGateEvidence> {
+    assess_candidate_gate_with_project_check(
+        request,
+        prior_candidate_gate_path,
+        writer_role,
+        tested_commit,
+        tester_binding,
+        run_project_check,
+    )
+}
+
+fn assess_candidate_gate_with_project_check(
+    request: CandidateGateRequest<'_>,
+    prior_candidate_gate_path: Option<&Path>,
+    writer_role: Option<&str>,
+    tested_commit: Option<&str>,
+    tester_binding: &mut Option<crate::work_model::ArtifactRef>,
+    project_check: impl FnOnce(&CandidateGateRequest<'_>, &str) -> Result<CandidateCheckEvidence>,
+) -> Result<CandidateGateEvidence> {
     let identity = check_candidate_identity(&request, prior_candidate_gate_path, writer_role)?;
     let mut checks = vec![
         identity.check,
@@ -269,10 +385,7 @@ fn assess_candidate_gate(
         tested_commit,
         tester_binding,
     )?);
-    checks.push(run_project_check(
-        &request,
-        &identity.effective_base_commit,
-    )?);
+    checks.push(project_check(&request, &identity.effective_base_commit)?);
 
     let disposition = if checks
         .iter()

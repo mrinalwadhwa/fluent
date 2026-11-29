@@ -313,6 +313,37 @@ pub(crate) fn verified_capture_draft(
         .context("decode the authenticated Learner draft")
 }
 
+pub(crate) fn authenticate_legacy_draft(
+    project_root: &Path,
+    work_item_id: &str,
+    attempt_id: &str,
+    run_dir: &str,
+) -> Result<(
+    crate::follow_up::LearnerDraftV1,
+    crate::work_model::ArtifactRef,
+)> {
+    let (binding, submitted) =
+        read_capture_draft_proof(project_root, &format!("{run_dir}/submitted-draft.json"))?;
+    let (_, staged) = read_capture_draft_proof(
+        project_root,
+        &format!("{run_dir}/staging/{}", crate::learner::DRAFT_FILE_NAME),
+    )?;
+    let (_, canonical) = read_capture_draft_proof(
+        project_root,
+        &crate::learner::draft_path_rel(work_item_id, attempt_id),
+    )?;
+    anyhow::ensure!(
+        submitted == staged && submitted == canonical,
+        "legacy Learner draft differs from the retained staged or published draft"
+    );
+    let draft = submitted
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()?
+        .unwrap_or_default();
+    Ok((draft, binding))
+}
+
 const RESERVATION_PREFIX: &str = "learner-headless-reserved-at:";
 
 pub(crate) fn headless_reservation(

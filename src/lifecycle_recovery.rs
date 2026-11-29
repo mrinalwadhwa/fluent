@@ -801,6 +801,7 @@ pub(crate) struct RetainedLearnerCapture {
     pub(crate) writer_index: usize,
     pub(crate) task_id: Option<String>,
     pub(crate) commit: String,
+    pub(crate) bindings: Vec<ArtifactRef>,
     pub(crate) handoff: crate::follow_up::LearnerHandoffV1,
 }
 
@@ -878,12 +879,18 @@ pub(crate) fn inspect_retained_learner_capture(
     );
     let (tester, _) = canonical.tester_evidence();
 
+    let legacy = !attempt.artifacts.iter().any(|artifact| {
+        crate::recovery_contracts::learner::is_capture_proof_binding(artifact)
+            || crate::recovery_contracts::learner::is_headless_reservation(artifact)
+    });
     let owner = crate::execution::AttemptExecutionOwner {
         project_root: project_root.to_path_buf(),
         work_item_id: item.id.clone(),
         attempt_id: attempt.id.clone(),
     };
-    let (run, task_id) = if attempt.terminal_mode == crate::work_model::TerminalMode::Native {
+    let (run, task_id, legacy_window) = if attempt.terminal_mode
+        == crate::work_model::TerminalMode::Native
+    {
         inspect_native_learner_history(project_root, attempt, attempt, learning, true)?;
         let task = attempt
             .tasks
@@ -895,7 +902,28 @@ pub(crate) fn inspect_retained_learner_capture(
             .strip_prefix(&format!("{}-learn-", attempt.id))
             .and_then(learner_invocation_number)
             .context("retained native Learner has an invalid invocation identity")?;
-        (run, Some(task.id.clone()))
+        let window = if legacy {
+            let area = task
+                .artifact_area
+                .as_ref()
+                .context("legacy Learn Task has no artifact area")?;
+            let record = read_learner_execution(
+                project_root,
+                &format!("{}/execution.json", area.path),
+                &owner,
+            )?;
+            Some((
+                settlement_time(&record)?,
+                ExecutionTime::parse_from_rfc3339(
+                    task.completed_at
+                        .as_deref()
+                        .context("legacy Learn Task was not published as complete")?,
+                )?,
+            ))
+        } else {
+            None
+        };
+        (run, Some(task.id.clone()), window)
     } else {
         anyhow::ensure!(
             !attempt
@@ -904,10 +932,17 @@ pub(crate) fn inspect_retained_learner_capture(
                 .any(|task| task.kind == TaskKind::Learn),
             "retained headless Learner has ambiguous logical run history"
         );
-        (
-            inspect_retained_headless_invocation(project_root, attempt, &owner, learning.runs)?,
-            None,
-        )
+        if legacy {
+            let (run, window) =
+                inspect_legacy_headless_capture(project_root, attempt, &owner, learning.runs)?;
+            (run, None, Some(window))
+        } else {
+            (
+                inspect_retained_headless_invocation(project_root, attempt, &owner, learning.runs)?,
+                None,
+                None,
+            )
+        }
     };
     let run_dir = format!(
         "{}/runs/run-{run}",
@@ -931,13 +966,50 @@ pub(crate) fn inspect_retained_learner_capture(
             && gate.tester_results_path.as_deref() == Some(tester.path.as_str()),
         "retained Learner gate does not match the reviewed Writer, exact successor, and Tester"
     );
-    crate::candidate_gate::verify_retained_learner_gate_binding(&attempt.artifacts, &gate_binding)?;
-    crate::candidate_gate::verify_learner_tester_binding(&attempt.artifacts, tester)?;
-    let draft = crate::recovery_contracts::learner::verified_capture_draft(
-        project_root,
-        attempt,
-        &run_dir,
-    )?;
+    let (draft, bindings) = if let Some((lower, upper)) = legacy_window {
+        verify_legacy_capture_reflog(&workspace, &output.commit, &head, lower, upper)?;
+        let bindings = crate::candidate_gate::authenticate_legacy_learner_gate(
+            crate::candidate_gate::CandidateGateRequest {
+                project_root,
+                workspace: &workspace,
+                work_item_id: &item.id,
+                attempt_id: &attempt.id,
+                task_id: Some(&writer.id),
+                phase: crate::candidate_gate::CandidateGatePhase::Learner,
+                base_commit: &output.commit,
+                candidate_commit: &head,
+                completion_contract: attempt.writer_completion_contract.as_ref(),
+                allow_tree_identical_metadata_rewrite: false,
+                metadata_rewrite_authorization: None,
+                tester_results_path: Some(&project_root.join(&tester.path)),
+                accepted_tester_commands: &[],
+                artifact_path: &project_root.join(&gate_path),
+            },
+            &gate_binding,
+            &gate_bytes,
+        )?;
+        let (draft, draft_binding) = crate::recovery_contracts::learner::authenticate_legacy_draft(
+            project_root,
+            &item.id,
+            &attempt.id,
+            &run_dir,
+        )?;
+        (draft, bindings.into_iter().chain([draft_binding]).collect())
+    } else {
+        crate::candidate_gate::verify_retained_learner_gate_binding(
+            &attempt.artifacts,
+            &gate_binding,
+        )?;
+        crate::candidate_gate::verify_learner_tester_binding(&attempt.artifacts, tester)?;
+        (
+            crate::recovery_contracts::learner::verified_capture_draft(
+                project_root,
+                attempt,
+                &run_dir,
+            )?,
+            Vec::new(),
+        )
+    };
     let handoff = crate::learner::stamp_handoff(
         draft,
         &item.id,
@@ -949,11 +1021,148 @@ pub(crate) fn inspect_retained_learner_capture(
         writer_index,
         task_id,
         commit: head,
+        bindings,
         handoff,
     }))
 }
 
 type ExecutionTime = chrono::DateTime<chrono::FixedOffset>;
+
+fn read_learner_execution(
+    project_root: &Path,
+    relative: &str,
+    owner: &crate::execution::AttemptExecutionOwner,
+) -> Result<crate::execution::ExecutionRecord> {
+    let path = crate::managed_artifact::validate_managed_file_path(project_root, relative)?;
+    crate::execution::verify_settled(&path, owner)
+}
+
+fn settlement_time(record: &crate::execution::ExecutionRecord) -> Result<ExecutionTime> {
+    Ok(ExecutionTime::parse_from_rfc3339(
+        record
+            .settled_at
+            .as_deref()
+            .context("Learner has no settlement time")?,
+    )?)
+}
+
+fn inspect_legacy_headless_capture(
+    project_root: &Path,
+    attempt: &Attempt,
+    owner: &crate::execution::AttemptExecutionOwner,
+    logical_runs: u32,
+) -> Result<(u64, (ExecutionTime, ExecutionTime))> {
+    anyhow::ensure!(
+        logical_runs == 1,
+        "legacy headless capture has ambiguous logical runs"
+    );
+    let mut records = std::collections::BTreeMap::new();
+    let mut generations = std::collections::BTreeSet::new();
+    for (reference, relative) in learner_run_execution_references(attempt) {
+        let run = relative
+            .strip_suffix("/execution.json")
+            .and_then(learner_invocation_number)
+            .context("invalid legacy Learner invocation reference")?;
+        let record = read_learner_execution(project_root, &reference.path, owner)?;
+        let start = ExecutionTime::parse_from_rfc3339(&record.started_at)?;
+        let end = settlement_time(&record)?;
+        anyhow::ensure!(
+            record.state == crate::execution::ExecutionState::Settled
+                && start <= end
+                && record
+                    .launch_generation
+                    .as_ref()
+                    .is_some_and(|generation| generations.insert(generation.clone()))
+                && records
+                    .insert(run, (reference, record, start, end))
+                    .is_none(),
+            "legacy headless Learner has ambiguous settled execution"
+        );
+    }
+    let (&run, (reference, record, launched, lower)) = records
+        .iter()
+        .rev()
+        .find(|(_, (_, record, _, _))| record.leader_pid > 0)
+        .context("legacy headless Learner did not settle a child invocation")?;
+    let upper = records
+        .iter()
+        .filter(|(number, (_, record, start, end))| {
+            **number > run && record.leader_pid == 0 && *start <= *lower && *lower < *end
+        })
+        .map(|(_, (_, _, _, end))| *end)
+        .min()
+        .context(
+            "legacy headless Learner has no settled repair reservation to bound publication",
+        )?;
+    anyhow::ensure!(
+        records.keys().copied().eq(1..=records.len() as u64)
+            && records.iter().all(|(number, (_, record, start, end))| {
+                if record.leader_pid == 0 {
+                    start <= launched && end > lower
+                } else {
+                    *number == run || (*number < run && end <= launched)
+                }
+            }),
+        "legacy headless Learner execution falls outside its single retained run"
+    );
+    let area = reference.path.strip_suffix("execution.json").unwrap();
+    let (_, bytes) = crate::managed_artifact::bound_recovery_artifact(
+        project_root,
+        &format!("{area}execution-receipt"),
+    )
+    .context("read legacy headless Learner child receipt")?;
+    crate::execution::verify_settled_child(record, &bytes, owner)?;
+    Ok((run, (*lower, upper)))
+}
+
+fn verify_legacy_capture_reflog(
+    workspace: &Path,
+    reviewed: &str,
+    successor: &str,
+    lower: ExecutionTime,
+    upper: ExecutionTime,
+) -> Result<()> {
+    anyhow::ensure!(
+        lower <= upper,
+        "legacy Learner publication predates child settlement"
+    );
+    let entries = crate::git::run_stdout(
+        workspace,
+        &[
+            "reflog",
+            "show",
+            "--format=%H%x09%gs%x09%gD",
+            "--date=unix",
+            "HEAD",
+        ],
+        "read legacy Learner checkout provenance",
+    )?;
+    let expected_reset = format!("reset: moving to {reviewed}");
+    let mut records = entries.lines().peekable();
+    let mut commits = Vec::new();
+    while let Some(line) = records.next() {
+        let fields: Vec<_> = line.split('\t').collect();
+        if let [commit, "commit: Update expertise", selector] = fields.as_slice()
+            && let Some(timestamp) = selector
+                .strip_prefix("HEAD@{")
+                .and_then(|value| value.strip_suffix('}'))
+                .and_then(|value| value.parse::<i64>().ok())
+            && (lower.timestamp()..=upper.timestamp()).contains(&timestamp)
+            && records.peek().is_some_and(|previous| {
+                let mut previous = previous.split('\t');
+                previous.next() == Some(reviewed)
+                    && previous.next() == Some(expected_reset.as_str())
+            })
+        {
+            commits.push(*commit);
+        }
+    }
+    anyhow::ensure!(
+        commits == [successor],
+        "legacy Learner reflog does not identify the exact successor within settled execution"
+    );
+    Ok(())
+}
 
 struct RunBatch {
     last_start: ExecutionTime,

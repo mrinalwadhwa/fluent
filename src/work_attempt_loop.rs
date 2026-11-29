@@ -4421,6 +4421,8 @@ fn run_learner_step(
             candidate,
         )? {
             let runs = attempt.learning.as_ref().unwrap().runs;
+            fresh.attempts[index].artifacts.extend(recovered.bindings);
+
             if let Some(task_id) = recovered.task_id {
                 let task = fresh.attempts[index]
                     .tasks
@@ -4555,6 +4557,14 @@ fn run_learner_step(
 /// Finish every unused reservation on success, skip, or failure, including a
 /// partially published set. Keep the Learner and provider leases in the caller.
 #[allow(clippy::too_many_arguments)]
+fn reproduce_legacy_capture_failure() -> bool {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("FLUENT_TEST_LEGACY_LEARNER_CAPTURE_FAILURE").is_some() {
+        return true;
+    }
+    false
+}
+
 fn run_prepared_learner_step(
     store: &WorkModelStore,
     project_root: &Path,
@@ -4620,7 +4630,8 @@ fn run_prepared_learner_step(
                 attempt.artifacts.push(interruption);
             }
 
-            let bind_headless_windows = mode.expertise_writable()
+            let bind_headless_windows = !reproduce_legacy_capture_failure()
+                && mode.expertise_writable()
                 && attempt.terminal_mode.is_headless()
                 && attempt
                     .latest_materialized_write_index()
@@ -6192,10 +6203,12 @@ fn run_pre_land_learner(
     let retains_corrections = attempt.corrections_bound_to(writer).next().is_some();
     if normalized.canonical_commit.is_some() && retains_corrections {
         verify_retired_correction_sources(project_root, item, attempt, writer)?;
-        proof_bindings.push(crate::recovery_contracts::learner::capture_draft_binding(
-            project_root,
-            &current_run_dir,
-        )?);
+        if !reproduce_legacy_capture_failure() {
+            proof_bindings.push(crate::recovery_contracts::learner::capture_draft_binding(
+                project_root,
+                &current_run_dir,
+            )?);
+        }
     }
     let attempt = &mut item.attempts[attempt_index];
     if (retains_corrections || attempt.terminal_mode == crate::work_model::TerminalMode::Native)
@@ -6215,6 +6228,13 @@ fn run_pre_land_learner(
             candidate_id,
             canonical,
         );
+    }
+    if reproduce_legacy_capture_failure() && retains_corrections {
+        item.attempts[attempt_index].tasks[write_task_index]
+            .output
+            .as_mut()
+            .unwrap()
+            .learner_canonicalization = None;
     }
     Ok(handoff)
 }

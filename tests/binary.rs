@@ -67728,6 +67728,18 @@ echo learned > .fluent/expertise/history.md
 #[test]
 #[serial]
 fn learner_retired_correction_retry_recovers_settled_native_task() {
+    check_retained_native_learner_capture(false);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+#[serial]
+fn learner_retired_correction_retry_recovers_legacy_native_task() {
+    check_retained_native_learner_capture(true);
+}
+
+#[cfg(feature = "test-support")]
+fn check_retained_native_learner_capture(legacy: bool) {
     use fluent::content::ContentResolver;
     use fluent::native_agent::claude::{ClaudeNativeTask, with_native_launcher_for_test};
     use fluent::terminal_sessions::TerminalSession;
@@ -67776,7 +67788,11 @@ esac
 "#,
     );
     let path = std::env::var_os("PATH").unwrap();
-    let interrupt = "FLUENT_TEST_INTERRUPT_LEARNER_CAPTURE_PUBLICATION";
+    let interrupt = if legacy {
+        "FLUENT_TEST_LEGACY_LEARNER_CAPTURE_FAILURE"
+    } else {
+        "FLUENT_TEST_INTERRUPT_LEARNER_CAPTURE_PUBLICATION"
+    };
     unsafe {
         std::env::set_var("PATH", mock_path(&fixture.bin));
         std::env::set_var(interrupt, "1");
@@ -67800,10 +67816,12 @@ esac
         std::env::set_var("PATH", path);
     }
     let error = first.unwrap_err();
-    assert!(
-        format!("{error:#}").contains("injected interruption before Learner publication"),
-        "{error:#}"
-    );
+    let diagnostic = if legacy {
+        "assignment source Task does not own the bound candidate"
+    } else {
+        "injected interruption before Learner publication"
+    };
+    assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
     let interrupted = fixture.item();
     let attempt = &interrupted.attempts[0];
     let task = attempt
@@ -67849,6 +67867,111 @@ esac
     ready.merge_candidates[0]
         .validate_advancement(&ready)
         .unwrap();
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn learner_retired_correction_retry_recovers_predecessor_capture() {
+    let fixture = VerificationRetirementFixture::new(true);
+    let work = VerificationRetirementFixture::WORK;
+    let reviewed = fixture.item().attempts[0]
+        .current_candidate_commit()
+        .unwrap()
+        .to_owned();
+    use std::os::unix::fs::PermissionsExt;
+    let hook = fixture.project.join(".fluent/hooks/check-pre-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nset -eu\ntest \"$(git rev-parse HEAD)\" = \"$FLUENT_CANDIDATE_COMMIT\"\nprintf '%s\\n' \"$FLUENT_CANDIDATE_COMMIT\"\n").unwrap();
+    fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.prepare_expertise_capture(&reviewed);
+    if let Some(binary) = std::env::var_os("FLUENT_CAPTURE_PREDECESSOR") {
+        assert!(
+            String::from_utf8(
+                std::process::Command::new(&binary)
+                    .arg("--version")
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .unwrap()
+            .contains("67ebfa20")
+        );
+        assert_cmd::Command::new(binary)
+            .current_dir(&fixture.project)
+            .env("PATH", mock_path(&fixture.bin))
+            .args(["attempt", "run", work, "attempt-1", "--no-sandbox"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "assignment source Task does not own the bound candidate",
+            ));
+    } else {
+        fixture
+            .command("run")
+            .arg("--no-sandbox")
+            .env("FLUENT_TEST_LEGACY_LEARNER_CAPTURE_FAILURE", "1")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "assignment source Task does not own the bound candidate",
+            ));
+    }
+    let before = fixture.item();
+    let attempt = &before.attempts[0];
+    assert!(attempt.learning.as_ref().unwrap().is_in_progress());
+    assert!(
+        attempt
+            .artifacts
+            .iter()
+            .all(|artifact| !artifact.producer_id.starts_with("learner-"))
+    );
+    assert_eq!(before.merge_candidates[0].candidate_commit, reviewed);
+    let successor = git_head(&fixture._workspace.workspace);
+    assert_ne!(successor, reviewed);
+    let retired = fixture.writer();
+    let gate = fixture.project.join(fluent::work_model::work_artifact_path(
+        work,
+        "attempt-1",
+        "learner/runs/run-1/candidate-gate.json",
+    ));
+    let proof = fs::read(&gate).unwrap();
+    let original_results = fs::read(&fixture.results).unwrap();
+    let execution = gate.with_file_name("execution.json");
+    let original_execution = fs::read(&execution).unwrap();
+
+    let mut tampered = proof.clone();
+    tampered.push(b'\n');
+    fs::write(&gate, tampered).unwrap();
+    write_mock_claude(&fixture.bin, "#!/bin/sh\nexit 93\n");
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "independently reconstructed passing gate",
+        ));
+    assert_eq!(fixture.item(), before);
+    fs::write(&gate, &proof).unwrap();
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("is ready"));
+    let ready = fixture.item();
+    assert_eq!(ready.merge_candidates[0].candidate_commit, successor);
+    assert_eq!(ready.attempts[0].learning.as_ref().unwrap().runs, 1);
+    assert_eq!(fixture.writer(), retired);
+    assert_eq!(fs::read(gate).unwrap(), proof);
+    assert_eq!(fs::read(execution).unwrap(), original_execution);
+    assert_eq!(fs::read(&fixture.results).unwrap(), original_results);
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .success();
+    assert_eq!(fixture.item(), ready);
 }
 
 #[cfg(feature = "test-support")]
@@ -67922,6 +68045,49 @@ fn learner_retired_correction_retry_reaches_landing() {
         "learner/runs/run-1/candidate-gate.json",
     ));
     let proof = fs::read(&gate).unwrap();
+    let tree = git::run_stdout(
+        workspace,
+        &["rev-parse", "HEAD^{tree}"],
+        "resolve expertise tree",
+    )
+    .unwrap();
+    let other = git::run_stdout(
+        workspace,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &reviewed,
+            "-m",
+            "Update expertise",
+            "-m",
+            "Independent clean successor",
+        ],
+        "create alternate successor",
+    )
+    .unwrap();
+    git::run(
+        workspace,
+        &["reset", "--hard", &other],
+        "select alternate successor",
+    )
+    .unwrap();
+    fixture
+        .command("run")
+        .arg("--no-sandbox")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("exact successor"));
+    assert_eq!(fixture.item(), interrupted);
+    assert!(fixture.item().merge_candidates[0].ready_at.is_none());
+    assert_eq!(fs::read(&gate).unwrap(), proof);
+    git::run(
+        workspace,
+        &["reset", "--hard", &successor],
+        "restore fixture successor",
+    )
+    .unwrap();
+
     let proof_edit = store.mutate_work_item(work, |item| {
         item.attempts[0]
             .artifacts
