@@ -28559,8 +28559,8 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
                 runs.join(format!("run-{}/submitted-draft.json", repairs + 1))
                     .is_file()
             );
-            // An already successful reservation must launch nothing and still
-            // finish any newly published execution reservations.
+            // A successful Learning record makes a later reservation a
+            // durable no-op, even if the new run already prepared its sandbox.
             let mut current = stored.clone();
             let mode = if no_expertise {
                 work_task_executor::LearnerExecutionMode::PreLandNoExpertise
@@ -28595,9 +28595,13 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
             )
             .unwrap();
             let skipped = store.read_work_item("work-1").unwrap();
-            assert_eq!(skipped.attempts[0].learning, stored.attempts[0].learning);
-            assert_eq!(skipped.merge_candidates, stored.merge_candidates);
-            assert_registered_learner_executions_settled(&project_root, &skipped, 6);
+            assert_eq!(skipped, stored);
+            assert_eq!(
+                skipped.storage_revision.get(),
+                stored.storage_revision.get()
+            );
+            assert!(prepared.launch_reservations.is_empty());
+            assert_registered_learner_executions_settled(&project_root, &skipped, 3);
             for (path, bytes) in evidence.borrow().iter() {
                 assert_eq!(fs::read(path).unwrap(), *bytes);
             }
@@ -28701,8 +28705,8 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
             None,
         )
         .unwrap();
-        // Fail the production split-record commit after every execution record
-        // exists. Reading the store recovers that journal, retaining its refs.
+        // Fail the split-record commit after every execution record exists.
+        // Reading the store recovers Learning and the references together.
         let _fault = crate::work_model::persist_fault::arm_split_write("work-1");
         let error = run_prepared_learner_step(
             &store,
@@ -28721,7 +28725,11 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
         .unwrap_err();
         assert!(format!("{error:#}").contains("injected split-record storage fault"));
         let stored = store.read_work_item("work-1").unwrap();
-        assert!(stored.attempts[0].learning.is_none());
+        assert_eq!(
+            stored.attempts[0].learning,
+            Some(AttemptLearning::in_progress(1))
+        );
+        assert_eq!(stored.attempts[0].tasks, item.attempts[0].tasks);
         assert_eq!(stored.merge_candidates[0].candidate_commit, base);
         assert_registered_learner_executions_settled(&project_root, &stored, 3);
     }
