@@ -65240,6 +65240,125 @@ fn reviewed_recheck_reader_uses_verified_bytes() {
     }
 }
 
+#[test]
+fn reviewed_recheck_reader_rejects_changed_bindings() {
+    use fluent::verification_assessment::assess_current_verification;
+
+    let tmp = TempDir::new().unwrap();
+    let (project, source, attempt) = accepted_legacy_recheck_fixture(&tmp);
+    let approved = assess_current_verification(&project, &attempt).unwrap();
+    let recovery = accepted_legacy_recheck(&attempt);
+    let target = &recovery.targets[0];
+    let review_task_id = target.review_task_id.as_deref().unwrap();
+    let review_task = attempt
+        .tasks
+        .iter()
+        .find(|task| task.id == review_task_id)
+        .unwrap();
+    let review = project
+        .join(&review_task.artifact_area.as_ref().unwrap().path)
+        .join("review.md");
+    assert!(
+        target.review_digest.is_some(),
+        "fixture must bind the passed Review bytes"
+    );
+    let recheck = attempt
+        .tasks
+        .iter()
+        .find(|task| task.is_failed_command_recheck())
+        .unwrap();
+    let area = project.join(&recheck.artifact_area.as_ref().unwrap().path);
+    let binding_path = project.join(&target.prior_review_artifact);
+    let assert_withheld = |attempt: &fluent::work_model::Attempt, label: &str| {
+        let view = assess_current_verification(&project, attempt).unwrap();
+        assert_eq!(view.commands[0].id, approved.commands[0].id, "{label}");
+        assert!(view.commands[0].satisfied, "{label}: {view:#?}");
+        assert_eq!(view.commands[1].id, approved.commands[1].id, "{label}");
+        assert!(!view.commands[1].satisfied, "{label}: {view:#?}");
+        assert!(
+            view.candidate_defects()
+                .iter()
+                .flat_map(|row| &row.diagnostics)
+                .any(|diagnostic| diagnostic.contains("command-1:false")),
+            "{label}: {view:#?}"
+        );
+    };
+    let assert_restored = || {
+        assert_eq!(
+            assess_current_verification(&project, &attempt).unwrap(),
+            approved
+        );
+    };
+
+    // Whitespace changes the digest without changing the JSON or Review verdict.
+    for (label, path) in [
+        ("recheck manifest", area.join("failed-command-recheck.json")),
+        ("recheck results", area.join("tester-results.json")),
+        ("recheck log", area.join("commands/0-stderr.log")),
+        ("source results", source),
+        (
+            "evidence snapshot",
+            project.join(&recovery.attachment.snapshot_path),
+        ),
+        ("passed Review", review),
+    ] {
+        let bytes = fs::read(&path).unwrap();
+        let mut changed = bytes.clone();
+        changed.push(b'\n');
+        fs::write(&path, changed).unwrap();
+        assert_withheld(&attempt, label);
+        fs::write(&path, bytes).unwrap();
+        assert_restored();
+    }
+
+    let results = area.join("tester-results.json");
+    let bytes = fs::read(&results).unwrap();
+    fs::remove_file(&results).unwrap();
+    assert_withheld(&attempt, "missing results");
+    fs::write(&results, &bytes).unwrap();
+    assert_restored();
+
+    #[cfg(unix)]
+    {
+        let foreign = tmp.path().join("outside-artifacts.json");
+        fs::write(&foreign, &bytes).unwrap();
+        fs::remove_file(&results).unwrap();
+        std::os::unix::fs::symlink(&foreign, &results).unwrap();
+        assert_withheld(&attempt, "results symlink with the original bytes");
+        fs::remove_file(&results).unwrap();
+        fs::write(&results, &bytes).unwrap();
+        assert_restored();
+    }
+
+    let mut changed = attempt.clone();
+    changed.evidence_recoveries[0].candidate_commit = "other-candidate".into();
+    assert_withheld(&changed, "candidate binding");
+
+    // Keep the snapshot address and Review context consistent so the reader
+    // reaches the changed command occurrence.
+    let mut binding = read_json_path(&binding_path);
+    assert_eq!(binding["command_index"], 1);
+    binding["command_index"] = serde_json::json!(0);
+    let bytes = serde_json::to_vec(&binding).unwrap();
+    let file = format!("{:x}.json", Sha256::digest(&bytes));
+    let relative = Path::new(&target.prior_review_artifact).with_file_name(file);
+    fs::write(project.join(&relative), bytes).unwrap();
+    let relative = relative.to_str().unwrap().to_owned();
+    let mut changed = attempt.clone();
+    changed.evidence_recoveries[0].targets[0].prior_review_artifact = relative.clone();
+    changed
+        .tasks
+        .iter_mut()
+        .find(|task| task.id == review_task_id)
+        .unwrap()
+        .evidence_review_context
+        .as_mut()
+        .unwrap()
+        .prior_review_artifact = relative;
+    assert_withheld(&changed, "command occurrence binding");
+    assert_restored();
+}
+
 fn canonical_tester_replacement_reaches_ready(extractor: Option<&str>) {
     let tmp = TempDir::new().unwrap();
     let work = "canonical-reuse";
