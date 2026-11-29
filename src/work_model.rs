@@ -11617,7 +11617,9 @@ impl WorkModelStore {
                 Some(prior) if target != *prior => {
                     append_transition_ledger(prior, &mut target, metadata);
                 }
-                None if create_new => append_durable_transitions(None, &mut target, metadata),
+                None if create_new => {
+                    append_durable_transitions(None, &mut target, metadata, &now_iso8601());
+                }
                 _ => {}
             }
         }
@@ -12626,6 +12628,10 @@ impl WorkModelStore {
                 "committed verification retirement target or immutable audit changed"
             );
         } else {
+            anyhow::ensure!(
+                current.transitions == base.transitions,
+                "published Work transitions differ from the retirement predecessor"
+            );
             self.validate_recovery_children(&current, base, target)?;
         }
         Ok(root_committed)
@@ -13007,7 +13013,9 @@ impl WorkModelStore {
         Ok(())
     }
 
-    fn plan_work_artifact_migrations(work_item: &mut WorkItem) -> Vec<WorkModelArtifactMigration> {
+    pub(crate) fn plan_work_artifact_migrations(
+        work_item: &mut WorkItem,
+    ) -> Vec<WorkModelArtifactMigration> {
         let mut migrations = Vec::new();
         let mut normalize = |work_item_id: &str, attempt_id: &str, path: &mut String| {
             if let Some(normalized) = namespace_legacy_artifact_path(work_item_id, attempt_id, path)
@@ -13114,6 +13122,16 @@ fn append_transition_ledger(
     work_item: &mut WorkItem,
     metadata: &DurableTransitionMetadata,
 ) {
+    append_transition_ledger_at(prior, work_item, metadata, &now_iso8601());
+}
+
+/// Derive the ledger for a publication at its original recorded time.
+pub(crate) fn append_transition_ledger_at(
+    prior: &WorkItem,
+    work_item: &mut WorkItem,
+    metadata: &DurableTransitionMetadata,
+    now: &str,
+) {
     if prior.transitions.is_empty() {
         let mut baseline = prior.clone();
         append_durable_transitions(
@@ -13124,11 +13142,12 @@ fn append_transition_ledger(
                 reason: None,
                 evidence_ref: None,
             },
+            now,
         );
         work_item.transitions.clone_from(&baseline.transitions);
-        append_durable_transitions(Some(&baseline), work_item, metadata);
+        append_durable_transitions(Some(&baseline), work_item, metadata, now);
     } else {
-        append_durable_transitions(Some(prior), work_item, metadata);
+        append_durable_transitions(Some(prior), work_item, metadata, now);
     }
 }
 
@@ -13142,6 +13161,7 @@ fn append_durable_transitions(
     prior: Option<&WorkItem>,
     work_item: &mut WorkItem,
     metadata: &DurableTransitionMetadata,
+    now: &str,
 ) {
     let metadata = DurableTransitionMetadata {
         origin: metadata.origin,
@@ -13175,8 +13195,7 @@ fn append_durable_transitions(
         .collect();
     // The aggregate already stores only emitted states. Record a fresh entry for
     // an object when its current state differs from its last durable state.
-    let now = now_iso8601();
-    let now_timestamp = chrono::DateTime::parse_from_rfc3339(&now).ok();
+    let now_timestamp = chrono::DateTime::parse_from_rfc3339(now).ok();
     for (object_kind, object_id, state, reason) in current {
         let key = format!("{object_kind}:{object_id}");
         let old_state = prior_states.get(&key).cloned();
@@ -13204,7 +13223,7 @@ fn append_durable_transitions(
             object_id,
             old_state,
             new_state: state,
-            occurred_at: now.clone(),
+            occurred_at: now.into(),
             elapsed_seconds,
             origin: metadata.origin,
             reason: metadata.reason.clone().or(reason),
@@ -13240,7 +13259,7 @@ fn append_durable_transitions(
                 object_id: attempt.id.clone(),
                 old_state: None,
                 new_state: "requested".into(),
-                occurred_at: now.clone(),
+                occurred_at: now.into(),
                 elapsed_seconds: None,
                 origin: metadata.origin,
                 reason: Some(cancellation_transition_reason(&stop.requested_at)),
@@ -13805,7 +13824,7 @@ fn work_item_children_digest(item: &WorkItem) -> Result<String, WorkModelStorage
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn aggregate_snapshot_matches(
+pub(crate) fn aggregate_snapshot_matches(
     left: &WorkItem,
     right: &WorkItem,
 ) -> Result<bool, WorkModelStorageError> {

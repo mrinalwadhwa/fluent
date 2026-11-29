@@ -507,6 +507,14 @@ pub(crate) fn resume_ready(project: &Path, item: &WorkItem, id: &str) -> Result<
     Ok(inspect(project, item, id, requested_at, &now_iso8601())?.is_some())
 }
 
+fn transition_metadata(audit: &ArtifactRef) -> DurableTransitionMetadata {
+    DurableTransitionMetadata {
+        origin: DurableTransitionOrigin::AttemptExecutor,
+        reason: Some("retire resolved canceled verification Writers".into()),
+        evidence_ref: Some(audit.path.clone()),
+    }
+}
+
 pub(crate) fn resume(
     project: &Path,
     store: &WorkModelStore,
@@ -524,11 +532,7 @@ pub(crate) fn resume(
     let artifact = audit.artifact();
     let file = ManagedWorkItemFile::new(&artifact.path, serde_json::to_vec_pretty(&audit)?);
     let request = audit.request(&file.digest);
-    let metadata = DurableTransitionMetadata {
-        origin: DurableTransitionOrigin::AttemptExecutor,
-        reason: Some("retire resolved canceled verification Writers".into()),
-        evidence_ref: Some(artifact.path.clone()),
-    };
+    let metadata = transition_metadata(&artifact);
     store.mutate_work_item_with_transition_and_files(work, &metadata, &[file], |fresh| {
         let invalid = |reason| WorkModelError::AttemptResumeIneligible {
             attempt_id: id.into(),
@@ -592,10 +596,13 @@ pub(crate) fn validate_publication(
                 .input_digest
                 .as_deref()
                 .context("retirement has no audit digest")?;
-            let file = files
-                .iter()
-                .find(|file| file.digest == digest)
-                .context("retirement journal lost its audit bytes")?;
+            let [file] = files else {
+                anyhow::bail!("retirement journal must publish only its audit");
+            };
+            ensure!(
+                file.digest == digest,
+                "retirement journal lost its audit bytes"
+            );
             let audit: RetirementAudit = serde_json::from_slice(&file.bytes)?;
             ensure!(
                 audit.schema_version == 1
@@ -630,37 +637,26 @@ pub(crate) fn validate_publication(
                     }),
                 "retirement journal no longer matches authorized inputs"
             );
-            let mut expected = attempt_in(base, &attempt.id)?.clone();
+            let mut expected = base.clone();
+            let expected_attempt = expected
+                .attempts
+                .iter_mut()
+                .find(|record| record.id == attempt.id)
+                .context("retirement predecessor Attempt is missing")?;
             ensure!(
-                expected.cancellation.as_ref() == Some(&audit.stop)
+                expected_attempt.cancellation.as_ref() == Some(&audit.stop)
                     && audit
                         .writers
                         .iter()
-                        .all(|writer| expected.tasks.contains(&writer.before)),
+                        .all(|writer| expected_attempt.tasks.contains(&writer.before)),
                 "retirement audit no longer matches the recorded predecessor"
             );
-            apply(&audit, &mut expected);
-            ensure!(
-                target.transitions.starts_with(&base.transitions)
-                    && audit.writers.iter().all(|writer| {
-                        target.transitions[base.transitions.len()..]
-                            .iter()
-                            .any(|transition| {
-                                transition.object_kind == "task"
-                                    && transition.object_id == writer.before.id
-                                    && transition.origin == DurableTransitionOrigin::AttemptExecutor
-                                    && transition.new_state == "superseded"
-                                    && transition.evidence_ref.as_deref()
-                                        == Some(file.path.as_str())
-                            })
-                    }),
-                "retirement journal lost its audited Superseded transitions"
-            );
+            apply(&audit, expected_attempt);
             // Replay the reducer. The journal supplies only the timestamps
             // that the operation recorder originally generated.
             let mut recorded = crate::work_model::RecoveryOperationRecord::from_request(
                 &audit.request(digest),
-                &expected,
+                expected_attempt,
                 None,
             );
             ensure!(
@@ -670,29 +666,45 @@ pub(crate) fn validate_publication(
             );
             recorded.created_at.clone_from(&operation.created_at);
             recorded.completed_at.clone_from(&operation.completed_at);
-            expected.recovery_operations.push(recorded);
-            if !root_committed {
-                let previous_pause = expected.pause_record.clone();
-                expected.synchronize_pause_record(project);
-                if expected.pause_record != previous_pause
-                    && let (Some(derived), Some(saved)) =
-                        (&mut expected.pause_record, &attempt.pause_record)
+            expected_attempt.recovery_operations.push(recorded);
+            WorkModelStore::plan_work_artifact_migrations(&mut expected);
+            for (derived, saved) in expected.attempts.iter_mut().zip(&target.attempts) {
+                if root_committed {
+                    // The store verifies these projections against the
+                    // committed children without deriving live guidance.
+                    derived.pause_record.clone_from(&saved.pause_record);
+                    continue;
+                }
+                let previous_pause = derived.pause_record.clone();
+                derived.synchronize_pause_record(project);
+                if derived.pause_record != previous_pause
+                    && let (Some(projection), Some(persisted)) =
+                        (&mut derived.pause_record, &saved.pause_record)
                 {
                     if previous_pause.is_none() {
-                        derived.created_at.clone_from(&saved.created_at);
+                        projection.created_at.clone_from(&persisted.created_at);
                     }
-                    derived.updated_at.clone_from(&saved.updated_at);
+                    projection.updated_at.clone_from(&persisted.updated_at);
                 }
-            } else if expected.status == AttemptStatus::NeedsUser {
-                // The root and children are already durable. The store
-                // checks the saved projection against the committed target.
-                expected.pause_record.clone_from(&attempt.pause_record);
-            } else {
-                expected.pause_record = None;
             }
+            let occurred_at = &target
+                .transitions
+                .get(base.transitions.len())
+                .context("retirement journal lost its audited Superseded transitions")?
+                .occurred_at;
             ensure!(
-                *attempt == expected,
-                "retirement journal changed unrelated Task or recovery history"
+                timestamp(occurred_at)? >= timestamp(&operation.completed_at)?,
+                "retirement journal transition precedes the operation"
+            );
+            crate::work_model::append_transition_ledger_at(
+                base,
+                &mut expected,
+                &transition_metadata(&reference),
+                occurred_at,
+            );
+            ensure!(
+                crate::work_model::aggregate_snapshot_matches(&expected, target)?,
+                "retirement journal changed unrelated Work, Task, or recovery history"
             );
         }
     }

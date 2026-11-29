@@ -1253,7 +1253,8 @@ the published authority or replay an interrupted transaction.
 
 Journal the full predecessor only when a transaction introduces a retirement
 operation. While the root is unpublished, replay checks live eligibility and
-compares the full resulting Attempt with the authorized change, including its
-accepted evidence records. Once the root commits, verify the stored root,
+compares the full resulting Work Item with the authorized change and the
+transitions it should record. This includes accepted evidence records and
+history from other Attempts. Once the root commits, verify the stored root,
 children, and immutable audit to finish journal cleanup. Later lifecycle
 operations continue through their normal qualification checks.

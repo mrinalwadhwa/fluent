@@ -68121,21 +68121,41 @@ fn verification_retirement_replays_predecessor_history() {
         );
         let journal = root.join("transactions").join(format!("{work}.json"));
         let journal_bytes = fs::read(&journal).unwrap();
-        let mut target: serde_json::Value = serde_json::from_slice(&journal_bytes).unwrap();
-        let digest = &mut target["work_item"]["attempts"][0]["evidence_recoveries"][0]["targets"]
-            [0]["review_digest"];
-        assert!(digest.is_string());
-        *digest = format!("sha256:{}", "0".repeat(64)).into();
-        fs::write(&journal, serde_json::to_vec(&target).unwrap()).unwrap();
-        let before = snapshot_tree(&root);
-        fixture
-            .command("run")
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains(
-                "retirement journal changed unrelated",
-            ));
-        assert_eq!(snapshot_tree(&root), before);
+        for tampering in ["root title", "extra transition", "accepted Review digest"] {
+            let mut journal_value: serde_json::Value =
+                serde_json::from_slice(&journal_bytes).unwrap();
+            let target = &mut journal_value["work_item"];
+            match tampering {
+                "root title" => target["title"] = "Unauthorized retirement title".into(),
+                "extra transition" => {
+                    let transitions = target["transitions"].as_array_mut().unwrap();
+                    let mut extra = transitions.last().unwrap().clone();
+                    extra["sequence"] = (extra["sequence"].as_u64().unwrap() + 1).into();
+                    transitions.push(extra);
+                }
+                "accepted Review digest" => {
+                    let digest = &mut target["attempts"][0]["evidence_recoveries"][0]["targets"][0]
+                        ["review_digest"];
+                    assert!(digest.is_string());
+                    *digest = format!("sha256:{}", "0".repeat(64)).into();
+                }
+                _ => unreachable!(),
+            }
+            fs::write(&journal, serde_json::to_vec(&journal_value).unwrap()).unwrap();
+            let before = snapshot_tree(&root);
+            fixture
+                .command("run")
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "retirement journal changed unrelated",
+                ));
+            assert_eq!(
+                snapshot_tree(&root),
+                before,
+                "{tampering} scope at {interruption}"
+            );
+        }
         fs::write(&journal, journal_bytes).unwrap();
         let audit_bytes = fs::read(&audit).unwrap();
         let published_audit: serde_json::Value = serde_json::from_slice(&audit_bytes).unwrap();
