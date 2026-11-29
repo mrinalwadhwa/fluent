@@ -2200,13 +2200,17 @@ inputs, and live task owners remain ineligible.
 For a failed-command recheck, `fluent attempt evidence attach` accepts
 `--recheck-artifact` instead of `--review-artifact`. Fluent accepts a passing
 document only when its `check` names the exact failed command from the
-candidate root, and revalidates every bound byte before Learning. If an
-authorized host can run only a related direct command, it may attach a failing
-document as diagnostic evidence. Fluent records that command separately from
-the immutable recheck command and sends it to a targeted Tests Review; it can
-never satisfy the recheck or make the candidate landable by itself. When this
-narrow route is not eligible, the immutable recheck artifacts remain a valid
-frontier for an explicit Writer extension.
+candidate root. Before Learning, Fluent checks the bound artifact digests and
+interprets the manifest and results from the verified bytes it already holds.
+The accepted proof applies to the whole command. Partial native results from
+an unbound recheck leave the original obligations outstanding.
+
+If an authorized host can run only a related direct command, it may attach a
+failing document as diagnostic evidence. Fluent records that command
+separately from the immutable recheck command and sends it to a targeted Tests
+Review; it can never satisfy the recheck or make the candidate landable by
+itself. When this narrow route is not eligible, the immutable recheck
+artifacts remain a valid frontier for an explicit Writer extension.
 
 If the Writer-completion gate pauses because a required Plan row is an
 authorized-host check, the row is a different evidence frontier: completing it

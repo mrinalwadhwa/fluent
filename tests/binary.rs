@@ -65062,10 +65062,10 @@ fn canonical_tester_recovery_reuses_other_passing_results() {
 
 #[test]
 fn canonical_tester_replacement_covers_attributed_failure() {
-    canonical_tester_replacement_reaches_ready(Some(
-        "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"command-1:false\",\"test_harness\":\"shell-harness\",\"status\":\"fail\"}]'\n",
-    ));
+    canonical_tester_replacement_reaches_ready(Some(ATTRIBUTED_CANONICAL_FAILURE));
 }
+
+const ATTRIBUTED_CANONICAL_FAILURE: &str = "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"command-1:false\",\"test_harness\":\"shell-harness\",\"status\":\"fail\"}]'\n";
 
 const RECHECK_NO_CHANGE_WRITER: &str = r#"#!/bin/bash
 python3 - <<'PY'
@@ -65093,6 +65093,20 @@ for command in results['commands']:
 PY
 "#;
 
+fn run_fixture_no_change_recheck(project: &Path, source: &Path, bin: &Path, work: &str) {
+    write_mock_claude(bin, RECHECK_NO_CHANGE_WRITER);
+    fluent_cmd()
+        .current_dir(project)
+        .env("PATH", mock_path(bin))
+        .env("FIXTURE_PROJECT", project)
+        .env("FIXTURE_RESULTS", source)
+        .env("FIXTURE_VERIFICATION", "true")
+        .env("FLUENT_MAX_TOTAL_WRITE_ROUNDS", "2")
+        .args(["attempt", "run", work, "attempt-1", "--no-sandbox"])
+        .assert()
+        .success();
+}
+
 fn accepted_legacy_recheck_fixture(
     tmp: &TempDir,
 ) -> (PathBuf, PathBuf, fluent::work_model::Attempt) {
@@ -65115,17 +65129,7 @@ PYTHON
         Some(extractor),
     );
     let bin = tmp.path().join("bin");
-    write_mock_claude(&bin, RECHECK_NO_CHANGE_WRITER);
-    fluent_cmd()
-        .current_dir(&project)
-        .env("PATH", mock_path(&bin))
-        .env("FIXTURE_PROJECT", &project)
-        .env("FIXTURE_RESULTS", &source)
-        .env("FIXTURE_VERIFICATION", "true")
-        .env("FLUENT_MAX_TOTAL_WRITE_ROUNDS", "2")
-        .args(["attempt", "run", work, "attempt-1", "--no-sandbox"])
-        .assert()
-        .success();
+    run_fixture_no_change_recheck(&project, &source, &bin, work);
     let store = WorkModelStore::new(&project);
     let pending = store.read_work_item(work).unwrap();
     let recheck = pending.attempts[0]
@@ -65357,6 +65361,98 @@ fn reviewed_recheck_reader_rejects_changed_bindings() {
         .prior_review_artifact = relative;
     assert_withheld(&changed, "command occurrence binding");
     assert_restored();
+}
+
+#[test]
+fn reviewed_recheck_reader_preserves_existing_workflows() {
+    use fluent::verification_assessment::assess_current_verification;
+
+    let tmp = TempDir::new().unwrap();
+    accepted_legacy_recheck_fixture(&tmp);
+    canonical_tester_replacement_reaches_ready(Some(ATTRIBUTED_CANONICAL_FAILURE));
+    established_canonical_defect_correction();
+
+    let tmp = TempDir::new().unwrap();
+    let work = "unbound-recheck-pass";
+    let marker = tmp.path().join("command-ran");
+    let command = format!(
+        "if test -f '{0}'; then echo recovered; else touch '{0}'; fi; false",
+        marker.display()
+    );
+    let extractor = r#"#!/bin/sh
+python3 - "$1" <<'PYTHON'
+import json, pathlib, sys
+area = pathlib.Path(sys.argv[1])
+[command] = json.loads((area / 'commands.json').read_text())
+recovered = 'recovered' in (area / command['stdout_log']).read_text()
+print(json.dumps([
+    {'id':'partial-native-result','test_harness':'shell-harness','status':'pass' if recovered else 'fail'},
+    {'id':'remaining-native-failure','test_harness':'shell-harness','status':'fail'}
+]))
+PYTHON
+"#;
+    let (project, _, source) = canonical_evidence_fixture_with_extractor(
+        &tmp,
+        work,
+        &[&command],
+        serde_json::json!({}),
+        Some(extractor),
+    );
+    let original = fs::read(&source).unwrap();
+    let bin = tmp.path().join("bin");
+    let store = WorkModelStore::new(&project);
+    let initial = store.read_work_item(work).unwrap();
+    let before = assess_current_verification(&project, &initial.attempts[0]).unwrap();
+    assert!(!before.commands[0].satisfied);
+    let defects = before.candidate_defects();
+    assert_eq!(defects.len(), 2, "{before:#?}");
+    assert!(
+        defects
+            .iter()
+            .flat_map(|row| &row.diagnostics)
+            .any(|diagnostic| diagnostic.contains("partial-native-result"))
+    );
+
+    run_fixture_no_change_recheck(&project, &source, &bin, work);
+    let pending = store.read_work_item(work).unwrap();
+    let attempt = &pending.attempts[0];
+    assert!(attempt.evidence_recoveries.is_empty());
+    let recheck = attempt
+        .tasks
+        .iter()
+        .find(|task| task.is_failed_command_recheck())
+        .unwrap();
+    let results = read_json_path(
+        &project
+            .join(&recheck.artifact_area.as_ref().unwrap().path)
+            .join("tester-results.json"),
+    );
+    assert_ne!(results["commands"][0]["exit_code"], 0);
+    assert!(
+        results["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|test| { test["id"] == "partial-native-result" && test["status"] == "pass" }),
+        "{results:#?}"
+    );
+    let after = assess_current_verification(&project, attempt).unwrap();
+    assert_eq!(after.commands[0], before.commands[0]);
+    assert_eq!(after.candidate_defects(), defects);
+
+    fluent_cmd()
+        .current_dir(&project)
+        .args(["attempt", "cancel", work, "attempt-1"])
+        .assert()
+        .success();
+    let stopped = store.read_work_item(work).unwrap();
+    let attempt = &stopped.attempts[0];
+    assert!(attempt.cancellation.as_ref().unwrap().resumed_at.is_none());
+    assert_eq!(
+        assess_current_verification(&project, attempt).unwrap(),
+        after
+    );
+    assert_eq!(fs::read(source).unwrap(), original);
 }
 
 fn canonical_tester_replacement_reaches_ready(extractor: Option<&str>) {
@@ -67469,6 +67565,10 @@ fn evidence_recovery_receipt_cannot_clear_intervening_stop() {
 
 #[test]
 fn established_canonical_defects_grant_writer_exact_inputs() {
+    established_canonical_defect_correction();
+}
+
+fn established_canonical_defect_correction() {
     use fluent::work_model::TaskKind;
     for extractor in [
         "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"new-source-assertion\",\"test_harness\":\"shell-harness\",\"status\":\"fail\"}]'\n",
