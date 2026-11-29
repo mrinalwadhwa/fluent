@@ -66018,6 +66018,40 @@ fn native_recheck_proof_rejects_invalid_bindings() {
 }
 
 #[test]
+fn native_recheck_proof_preserves_applicable_history() {
+    for (phase, revokes_credit) in [
+        ("contradict", true),
+        ("skipped-first", true),
+        ("not-run-last", true),
+        ("conflicting", true),
+        ("conflicting-reversed", true),
+        ("no-verdict", false),
+        ("duplicate-pass", false),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let fixture =
+            NativeRecheckFixture::with_mode(&tmp, None, CanonicalEvidenceMode::RustHistory);
+        let (_, first) = fixture.run(&fixture.source, "partial");
+        let (_, second) = fixture.run(&first.join("tester-results.json"), "unrelated");
+        assert_eq!(fixture.defects(&fixture.attempt()), ["c"]);
+        fixture.run(&second.join("tester-results.json"), phase);
+        let expected = if revokes_credit {
+            &["a", "c"][..]
+        } else {
+            &["c"][..]
+        };
+        assert_eq!(fixture.defects(&fixture.attempt()), expected, "{phase}");
+
+        if phase == "conflicting" {
+            fixture.run(&fixture.source, "duplicate-pass");
+            assert_eq!(fixture.defects(&fixture.attempt()), ["a", "c"]);
+            fixture.run(&fixture.source, "restore-credit");
+            assert_eq!(fixture.defects(&fixture.attempt()), ["c"]);
+        }
+    }
+}
+
+#[test]
 #[cfg(feature = "test-support")]
 fn native_recheck_proof_retries_after_result_write_failure() {
     let tmp = TempDir::new().unwrap();
@@ -66100,6 +66134,174 @@ fn native_recheck_proof_assesses_large_settled_results() {
     let mut file = fs::OpenOptions::new().append(true).open(output).unwrap();
     std::io::Write::write_all(&mut file, b"\n").unwrap();
     assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
+}
+
+#[test]
+fn native_recheck_proof_preserves_legacy_workflows() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = NativeRecheckFixture::new(&tmp);
+    let (id, area) = fixture.run(&fixture.source, "partial");
+    assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+    let mut legacy = fixture.attempt();
+    legacy.artifacts.retain(|artifact| {
+        !(artifact.producer_id == id && artifact.path.contains("/native-recheck-proofs/"))
+    });
+    assert!(area.join("failed-command-recheck.json").is_file());
+    assert_eq!(fixture.defects(&legacy), ["a", "b", "c"]);
+
+    {
+        let tmp = TempDir::new().unwrap();
+        let fixture = NativeRecheckFixture::new(&tmp);
+        let (id, large) = fixture.run(&fixture.source, "large");
+        fixture.proof(&id);
+        let results = read_json_path(&large.join("tester-results.json"));
+        assert_eq!(results["commands"][0]["exit_code"], 0);
+        assert_eq!(results["tests"][0]["status"], "pass");
+        assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+        let path = large.join("commands/0-stderr.log");
+        assert_eq!(fs::metadata(&path).unwrap().len(), 16 * 1024 * 1024 + 10);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"changed").unwrap();
+        assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
+    }
+
+    use fluent::work_model::{
+        ArtifactRef, AttemptReviewState, EvidenceRecoveryState, TaskKind, TaskStatus,
+    };
+    let tmp = TempDir::new().unwrap();
+    let work = LEGACY_RECHECK_WORK;
+    let (project, candidate, canonical) = canonical_evidence_fixture(&tmp, work, &["false"]);
+    let store = WorkModelStore::new(&project);
+    let source = ArtifactRef {
+        producer_id: canonical
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into(),
+        path: canonical
+            .strip_prefix(&project)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into(),
+    };
+    let id = store
+        .mutate_work_item(work, |item| {
+            item.add_failed_command_recheck_task("attempt-1", source)
+        })
+        .unwrap();
+    fluent_cmd()
+        .current_dir(&project)
+        .args(["task", "run", work, "attempt-1", &id, "--no-sandbox"])
+        .assert()
+        .success();
+    let area = fluent::work_model::work_artifact_path(work, "attempt-1", &id);
+    let manifest = format!("{area}/failed-command-recheck.json");
+    let bytes = fs::read(project.join(&manifest)).unwrap();
+    let source_bytes = fs::read(&canonical).unwrap();
+    // Import the supported historical terminal state before entering public recovery.
+    store
+        .mutate_work_item(work, |item| {
+            item.attempts[0].review_state = Some(AttemptReviewState::Failed);
+            Ok(())
+        })
+        .unwrap();
+    let evidence = tmp.path().join("legacy-host.json");
+    write_json_path(
+        &evidence,
+        &serde_json::json!({
+            "schema_version": 1, "producer": "fixture host", "check": "false",
+            "working_directory": ".", "result": "pass", "output": "authorized check passed",
+            "run_at": "2026-11-28T15:00:00Z"
+        }),
+    );
+    fluent_cmd()
+        .current_dir(&project)
+        .args([
+            "attempt",
+            "evidence",
+            "attach",
+            work,
+            "attempt-1",
+            "--candidate",
+            &candidate,
+            "--evidence-file",
+            evidence.to_str().unwrap(),
+            "--recheck-artifact",
+            &manifest,
+        ])
+        .assert()
+        .success();
+    let awaiting = store.read_work_item(work).unwrap();
+    assert!(awaiting.merge_candidates.is_empty());
+    assert!(awaiting.attempts[0].tasks.iter().any(|task| {
+        task.evidence_review_context.is_some() && task.status == TaskStatus::Planned
+    }));
+    let view = fluent::verification_assessment::assess_current_verification(
+        &project,
+        &awaiting.attempts[0],
+    )
+    .unwrap();
+    assert!(
+        view.commands
+            .iter()
+            .any(|row| row.check.is_some() && !row.satisfied)
+    );
+    let bin = tmp.path().join("bin");
+    write_mock_claude(
+        &bin,
+        &learner_mock_script(r#"{"schema_version":1,"observations":[],"work_items":[]}"#),
+    );
+    fluent_cmd()
+        .current_dir(&project)
+        .env("PATH", mock_path(&bin))
+        .args(["attempt", "run", work, "attempt-1", "--no-sandbox"])
+        .assert()
+        .success();
+    let reviewed = store.read_work_item(work).unwrap();
+    assert!(
+        reviewed
+            .merge_candidates
+            .iter()
+            .any(|candidate| candidate.ready_at.is_some())
+    );
+    let attempt = &reviewed.attempts[0];
+    assert_eq!(
+        attempt.evidence_recoveries[0].state,
+        EvidenceRecoveryState::Complete
+    );
+    assert!(
+        attempt
+            .tasks
+            .iter()
+            .any(|task| task.evidence_review_context.is_some()
+                && task.status == TaskStatus::Complete)
+    );
+    let view =
+        fluent::verification_assessment::assess_current_verification(&project, attempt).unwrap();
+    assert!(
+        view.commands
+            .iter()
+            .any(|row| row.check.is_some() && row.satisfied)
+    );
+    for role in fluent::review::REVIEWERS {
+        assert!(
+            attempt
+                .tasks
+                .iter()
+                .any(|task| task.kind == TaskKind::Review
+                    && task.role == *role
+                    && task.evidence_review_context.is_none()
+                    && task.status == TaskStatus::Complete)
+        );
+    }
+    let run = read_json_path(&canonical.with_file_name("canonical-run.json"));
+    assert_eq!(run["full_run"], true);
+    assert_eq!(fs::read(canonical).unwrap(), source_bytes);
+    assert_eq!(fs::read(project.join(manifest)).unwrap(), bytes);
 }
 
 #[test]
