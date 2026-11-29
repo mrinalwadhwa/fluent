@@ -2374,6 +2374,16 @@ fn settle_native_learner_invocations<'a>(
             .iter_mut()
             .find(|a| a.id == attempt_id)
             .expect("Learner Attempt remains persisted");
+        // Keep the gate digest with the staged candidate pointer and the
+        // Learning transition that will publish both.
+        for binding in pending.artifacts.iter().filter(|artifact| {
+            crate::candidate_gate::is_learner_gate_binding(artifact)
+                && !original.artifacts.contains(artifact)
+        }) {
+            if !persisted.artifacts.contains(binding) {
+                persisted.artifacts.push(binding.clone());
+            }
+        }
         for task in pending
             .tasks
             .iter()
@@ -5997,7 +6007,7 @@ fn run_pre_land_learner(
         .canonical_commit
         .as_deref()
         .unwrap_or(write_output.commit.as_str());
-    run_learner_candidate_gate(
+    let gate_binding = run_learner_candidate_gate(
         project_root,
         item,
         attempt_index,
@@ -6020,6 +6030,12 @@ fn run_pre_land_learner(
         candidate_id,
         normalized.expertise,
     )?;
+    let attempt = &mut item.attempts[attempt_index];
+    if attempt.terminal_mode == crate::work_model::TerminalMode::Native
+        && (normalized.canonical_commit.is_some() || ctx.verified_tester_commit.is_some())
+    {
+        attempt.artifacts.push(gate_binding);
+    }
     if let Some(canonical) = normalized.canonical_commit {
         let learner_canonicalization = if write_output.no_change.is_some() {
             let from_commit = write_output.base_commit.clone().ok_or_else(|| {
@@ -6059,7 +6075,7 @@ fn run_learner_candidate_gate(
     candidate_commit: &str,
     run_dir: &Path,
     verified_tester_commit: Option<&str>,
-) -> Result<()> {
+) -> Result<crate::work_model::ArtifactRef> {
     let attempt = &item.attempts[attempt_index];
     let task_id = attempt
         .tasks
@@ -6070,7 +6086,7 @@ fn run_learner_candidate_gate(
     let artifact_path = run_dir.join(crate::candidate_gate::CANDIDATE_GATE_FILE);
     let tester_results = latest_tester_results_path(project_root, attempt);
     let accepted_tester_commands = accepted_external_tester_commands(project_root, attempt);
-    let evidence = crate::candidate_gate::run_learner_gate_with_verified_tester(
+    let (evidence, binding) = crate::candidate_gate::run_learner_gate_with_verified_tester(
         crate::candidate_gate::CandidateGateRequest {
             project_root,
             workspace,
@@ -6090,7 +6106,7 @@ fn run_learner_candidate_gate(
         verified_tester_commit,
     )?;
     match evidence.disposition {
-        crate::candidate_gate::CandidateGateDisposition::Passed => Ok(()),
+        crate::candidate_gate::CandidateGateDisposition::Passed => Ok(binding),
         crate::candidate_gate::CandidateGateDisposition::Rejected => bail!(
             "Learner candidate gate rejected {candidate_commit}; evidence: {}",
             artifact_path.display()

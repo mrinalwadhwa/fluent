@@ -169,18 +169,26 @@ pub(crate) fn run_candidate_gate_with_prior_and_role(
     writer_role: Option<&str>,
 ) -> Result<CandidateGateEvidence> {
     run_candidate_gate_with_proof(request, prior_candidate_gate_path, writer_role, None)
+        .map(|(evidence, _)| evidence)
 }
 
 /// Revalidate original Tester proof carried by a verified capture publication retry.
 pub(crate) fn run_learner_gate_with_verified_tester(
     request: CandidateGateRequest<'_>,
     tested_commit: Option<&str>,
-) -> Result<CandidateGateEvidence> {
+) -> Result<(CandidateGateEvidence, crate::work_model::ArtifactRef)> {
     anyhow::ensure!(
         request.phase == CandidateGatePhase::Learner,
         "retry proof belongs to a Learner gate"
     );
-    run_candidate_gate_with_proof(request, None, None, tested_commit)
+    let path = evidence_path(request.project_root, request.artifact_path);
+    let (evidence, bytes) = run_candidate_gate_with_proof(request, None, None, tested_commit)?;
+    let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+    let binding = crate::work_model::ArtifactRef {
+        path,
+        producer_id: format!("{LEARNER_GATE_BINDING_PREFIX}{digest}"),
+    };
+    Ok((evidence, binding))
 }
 
 fn run_candidate_gate_with_proof(
@@ -188,7 +196,7 @@ fn run_candidate_gate_with_proof(
     prior_candidate_gate_path: Option<&Path>,
     writer_role: Option<&str>,
     tested_commit: Option<&str>,
-) -> Result<CandidateGateEvidence> {
+) -> Result<(CandidateGateEvidence, Vec<u8>)> {
     let evidence = assess_candidate_gate(
         CandidateGateRequest { ..request },
         prior_candidate_gate_path,
@@ -212,7 +220,7 @@ fn run_candidate_gate_with_proof(
             request.artifact_path.display()
         )
     })?;
-    Ok(evidence)
+    Ok((evidence, serialized))
 }
 
 /// Apply the Writer gate policy without publishing canonical gate evidence.
@@ -581,6 +589,34 @@ fn is_ancestor(workspace: &Path, base: &str, candidate: &str) -> Result<bool> {
     )
 }
 
+// Keep the evidence digest in the existing host-owned artifact reference.
+const LEARNER_GATE_BINDING_PREFIX: &str = "learner-candidate-gate:";
+
+pub(crate) fn is_learner_gate_binding(artifact: &crate::work_model::ArtifactRef) -> bool {
+    artifact
+        .producer_id
+        .starts_with(LEARNER_GATE_BINDING_PREFIX)
+}
+
+pub(crate) fn verify_retained_learner_gate_binding(
+    artifacts: &[crate::work_model::ArtifactRef],
+    actual: &crate::work_model::BoundRecheckArtifact,
+) -> Result<()> {
+    let mut bindings = artifacts
+        .iter()
+        .filter(|artifact| artifact.path == actual.path && is_learner_gate_binding(artifact));
+    let recorded = bindings
+        .next()
+        .context("missing host-recorded Learner gate digest")?;
+    anyhow::ensure!(
+        bindings.next().is_none()
+            && recorded.producer_id == format!("{LEARNER_GATE_BINDING_PREFIX}{}", actual.digest),
+        "retained Learner gate differs from its recorded digest: {}",
+        actual.path
+    );
+    Ok(())
+}
+
 /// Check the recorded shape of a passing Learner gate before reusing its evidence.
 pub(crate) fn validate_retained_learner_gate(gate: &CandidateGateEvidence) -> Result<()> {
     let expected_checks = [
@@ -604,9 +640,13 @@ pub(crate) fn validate_retained_learner_gate(gate: &CandidateGateEvidence) -> Re
                     .count()
                     == 1
             })
-            && gate.checks.iter().any(|check| {
-                check.name == "candidate-identity" && check.status == CandidateCheckStatus::Passed
-            })
+            && ["candidate-identity", "whitespace", "commit-metadata"]
+                .iter()
+                .all(|name| {
+                    gate.checks.iter().any(|check| {
+                        check.name == *name && check.status == CandidateCheckStatus::Passed
+                    })
+                })
             && gate.checks.iter().all(|check| {
                 matches!(
                     check.status,
@@ -631,7 +671,18 @@ pub(crate) fn read_prior_writer_gate(
     }
     let bytes =
         fs::read(path).map_err(|error| format!("prior candidate gate cannot be read: {error}"))?;
-    serde_json::from_slice(&bytes)
+    decode_candidate_gate(&bytes)
+}
+
+pub(crate) fn decode_candidate_gate(
+    bytes: &[u8],
+) -> std::result::Result<CandidateGateEvidence, String> {
+    if bytes.len() as u64 > CANDIDATE_GATE_MAX_BYTES {
+        return Err(format!(
+            "candidate gate exceeds {CANDIDATE_GATE_MAX_BYTES} bytes"
+        ));
+    }
+    serde_json::from_slice(bytes)
         .map_err(|error| format!("prior candidate gate is malformed: {error}"))
 }
 

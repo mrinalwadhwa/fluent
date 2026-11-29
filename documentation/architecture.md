@@ -5076,7 +5076,10 @@ dispatch and all Task and execution records. The Attempt repeats admission
 before reserving a new run and executes only the Learner. For a typed handoff
 publication failure that retains a verified expertise-only successor, the
 Learner candidate gates and Git history must lead back to the original passing
-review and canonical Tester evidence.
+review and canonical Tester evidence. When Fluent accepts an expertise
+successor, it records the gate's digest in the Attempt alongside the candidate
+pointer. Retry requires the retained gate bytes to match the recorded digest
+before it can reuse that gate.
 
 Use foreground `fluent attempt run <work-item-id> <attempt-id>` when a native
 Learner was interrupted with Learning still in progress. After proving that

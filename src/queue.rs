@@ -3417,6 +3417,57 @@ mod tests {
         reject_unchanged("read retained Learner candidate gate");
         fs::write(&gate_path, &gate_bytes).unwrap();
 
+        for altered_status in [true, false] {
+            let mut altered = gate.clone();
+            let whitespace = altered
+                .checks
+                .iter_mut()
+                .find(|check| check.name == "whitespace")
+                .unwrap();
+            assert_eq!(
+                whitespace.status,
+                crate::candidate_gate::CandidateCheckStatus::Passed
+            );
+            if altered_status {
+                whitespace.status = crate::candidate_gate::CandidateCheckStatus::Skipped;
+            } else {
+                whitespace
+                    .diagnostics
+                    .push("replacement diagnostics".into());
+            }
+            fs::write(&gate_path, serde_json::to_vec_pretty(&altered).unwrap()).unwrap();
+            reject_unchanged(if altered_status {
+                "malformed checks"
+            } else {
+                "differs from its recorded digest"
+            });
+        }
+        fs::write(&gate_path, &gate_bytes).unwrap();
+
+        let gate_relative = gate_path.strip_prefix(&project).unwrap().to_str().unwrap();
+        let binding_index = attempt
+            .artifacts
+            .iter()
+            .position(|artifact| {
+                artifact.path == gate_relative
+                    && crate::candidate_gate::is_learner_gate_binding(artifact)
+            })
+            .unwrap();
+        let binding = attempt.artifacts[binding_index].clone();
+        store
+            .mutate_work_item("wi-1", |item| {
+                item.attempts[0].artifacts.remove(binding_index);
+                Ok(())
+            })
+            .unwrap();
+        reject_unchanged("missing host-recorded Learner gate digest");
+        store
+            .mutate_work_item("wi-1", |item| {
+                item.attempts[0].artifacts.insert(binding_index, binding);
+                Ok(())
+            })
+            .unwrap();
+
         let mut changed_gate = gate.clone();
         changed_gate.tester_results_path = Some("wrong-results.json".into());
         fs::write(&gate_path, serde_json::to_vec(&changed_gate).unwrap()).unwrap();

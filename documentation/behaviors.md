@@ -9954,6 +9954,7 @@ review and canonical Tester evidence before retrying from that successor.
 Test: tests/binary.rs (learner_terminal_history_foreground_retries_only_learner)
 Test: tests/binary.rs (attempt_run_retries_only_failed_learner)
 Test: src/queue.rs (learner_retry_foreground_rechecks_and_runs_only_the_learner)
+Test: src/queue.rs (learner_retry_preserves_verified_expertise_after_handoff_failure)
 
 ### B11b
 

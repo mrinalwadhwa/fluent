@@ -797,11 +797,11 @@ pub(crate) fn learner_retry_proof_attempt<'a>(
             "{run_root}/runs/{run}/{}",
             crate::candidate_gate::CANDIDATE_GATE_FILE
         );
-        let path =
-            crate::managed_artifact::validate_managed_file_path(project_root, &relative_gate)
+        let (binding, bytes) =
+            crate::managed_artifact::bound_recovery_artifact(project_root, &relative_gate)
                 .context("read retained Learner candidate gate")?;
         let gate =
-            crate::candidate_gate::read_prior_writer_gate(&path).map_err(anyhow::Error::msg)?;
+            crate::candidate_gate::decode_candidate_gate(&bytes).map_err(anyhow::Error::msg)?;
         crate::candidate_gate::validate_retained_learner_gate(&gate)?;
         anyhow::ensure!(
             gate.candidate_commit == successor,
@@ -830,6 +830,7 @@ pub(crate) fn learner_retry_proof_attempt<'a>(
                 "Learner candidate gate successor changes paths outside expertise or has no expertise change"
             );
         }
+        crate::candidate_gate::verify_retained_learner_gate_binding(&attempt.artifacts, &binding)?;
         successor = gate.base_commit;
         if successor == *tested {
             break;
