@@ -5088,9 +5088,11 @@ the Attempt alongside the candidate pointer. Retry compares the retained
 gate and Tester result bytes with those digests before reusing the evidence.
 
 Use foreground `fluent attempt run <work-item-id> <attempt-id>` when a native
-Learner was interrupted with Learning still in progress. After proving that
-the invocation has settled, Fluent records its execution with the next
-reservation and preserves the original Task.
+Learner was interrupted with Learning still in progress. Queue resume and
+claim require a failed Learning record even when a resume dispatch already
+exists. Once Fluent proves in the foreground that the invocation has settled,
+it records the execution with the next reservation and preserves the original
+Task.
 
 Fluent holds the Learner lease across a logical run, including schema repairs.
 It reserves the initial invocation and every possible repair slot before

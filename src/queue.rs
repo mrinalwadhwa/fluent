@@ -820,6 +820,7 @@ fn resume_checked(
     let reconciled_candidate_metadata_repair =
         crate::candidate_metadata_recovery::is_resume_ready(project_root, &item, attempt_id)?;
     let learner_retry = crate::lifecycle_recovery::is_learner_retry_recovery(&item, attempt_id);
+    let learner_interruption = has_pending_learner_interruption(&item, attempt_id);
     let pending_evidence_review = item
         .attempts
         .iter()
@@ -853,7 +854,7 @@ fn resume_checked(
             active.intent == DispatchIntent::ResumeAttempt
                 && active.bound_attempt_id.as_deref() == Some(attempt_id)
         });
-        if already_queued && !learner_retry {
+        if already_queued && !learner_retry && !learner_interruption {
             if let Some(attempt) = item
                 .attempts
                 .iter()
@@ -864,25 +865,6 @@ fn resume_checked(
                     &item,
                     attempt,
                 )?;
-                // A foreground run can advance Learning without claiming
-                // this dispatch. Keep Learner admission in force for it.
-                if attempt.status == AttemptStatus::Complete
-                    && attempt.review_state == Some(AttemptReviewState::Passed)
-                    && attempt
-                        .learning
-                        .as_ref()
-                        .is_some_and(|learning| learning.is_in_progress())
-                    && item.merge_candidates.iter().any(|candidate| {
-                        candidate.attempt_id == attempt_id
-                            && candidate.merge_state.status == MergeCandidateMergeStatus::Pending
-                    })
-                {
-                    crate::lifecycle_recovery::inspect_learner_retry_recovery(
-                        project_root,
-                        &item,
-                        attempt_id,
-                    )?;
-                }
             }
         } else {
             ensure_tester_no_sandbox_eligible(&item, id, attempt_id, tester_no_sandbox)?;
@@ -1348,6 +1330,21 @@ fn ensure_writer_assignment_resume_ready(
     Ok(())
 }
 
+fn has_pending_learner_interruption(item: &WorkItem, attempt_id: &str) -> bool {
+    item.attempts.iter().any(|attempt| {
+        attempt.id == attempt_id
+            && attempt.status == AttemptStatus::Complete
+            && attempt.review_state == Some(AttemptReviewState::Passed)
+            && attempt
+                .learning
+                .as_ref()
+                .is_some_and(|learning| learning.is_in_progress())
+    }) && item.merge_candidates.iter().any(|candidate| {
+        candidate.attempt_id == attempt_id
+            && candidate.merge_state.status == MergeCandidateMergeStatus::Pending
+    })
+}
+
 fn ensure_resume_eligible(
     project_root: &Path,
     item: &WorkItem,
@@ -1365,6 +1362,19 @@ fn ensure_resume_eligible(
         .iter()
         .find(|attempt| attempt.id == attempt_id)
         .ok_or_else(|| anyhow::anyhow!("Work Item {id:?} has no Attempt to resume"))?;
+    // Foreground can settle an interrupted Learner without claiming its dispatch.
+    // Queue admission requires a failed Learning record even on a duplicate resume.
+    if has_pending_learner_interruption(item, attempt_id) {
+        anyhow::ensure!(
+            !crate::lease::is_leased(&crate::lease::learner_lock_path(
+                project_root,
+                id,
+                attempt_id
+            )),
+            "Attempt {attempt_id:?} already has a live Learner run"
+        );
+        bail!("Attempt {attempt_id:?} has interrupted Learning; use foreground attempt run");
+    }
     if let Some(task) = attempt
         .tasks
         .last()
@@ -3757,6 +3767,8 @@ mod tests {
         setup_project(&project);
         write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
         let store = WorkModelStore::new(&project);
+        resume(&project, "wi-1", "attempt-1", None).unwrap();
+        let queued = fs::read(queue_file(&project, "wi-1")).unwrap();
         let run_area = format!(
             "{}/runs/run-3",
             crate::learner::handoff_dir_rel("wi-1", "attempt-1")
@@ -3803,6 +3815,16 @@ mod tests {
             })
             .unwrap();
         let before = store.read_work_item("wi-1").unwrap();
+        let resumed = resume(&project, "wi-1", "attempt-1", Some(10));
+        let claimed = claim(&project, "wi-1", "attempt-1");
+        assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), queued);
+        assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+        let rejection = format!("{:#}", resumed.unwrap_err());
+        assert!(
+            rejection.contains("use foreground attempt run"),
+            "{rejection}"
+        );
+        assert_eq!(rejection, format!("{:#}", claimed.unwrap_err()));
         let native_bytes = fs::read(&native).unwrap();
         let mut record: crate::execution::ExecutionRecord =
             serde_json::from_slice(&native_bytes).unwrap();
@@ -3919,7 +3941,7 @@ mod tests {
 
         assert_eq!(
             resume(&project, "wi-1", "attempt-1", None).unwrap(),
-            ResumeDispatchOutcome::Created
+            ResumeDispatchOutcome::ExistingMatching
         );
         assert!(claim(&project, "wi-1", "attempt-1").unwrap().is_some());
         let result = run().unwrap();
