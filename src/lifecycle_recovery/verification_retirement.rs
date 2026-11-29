@@ -243,9 +243,7 @@ fn canceled_writer(
         (latest, None)
     };
     ensure!(
-        settlement.origin == DurableTransitionOrigin::AttemptExecutor
-            && settlement.old_state.as_deref() == Some("executing")
-            && settlement.new_state == "needsuser",
+        is_canceled_writer_settlement(settlement),
         "verification Writer did not settle from canceled execution"
     );
     let cancellation = item
@@ -298,46 +296,85 @@ fn is_native_verification_writer(task: &Task) -> bool {
         && task.role == "author"
         && task.output.is_none()
         && task.started_at.is_some()
-        && task
-            .writer_correction_assignment
-            .as_ref()
-            .is_some_and(|assignment| {
-                !assignment.findings.is_empty()
-                    && assignment.findings.iter().all(|finding| {
-                        finding.role == "verification"
-                            && finding
-                                .id
-                                .starts_with("finding:verification:tester-failure:")
-                    })
-            })
+        && has_native_verification_assignment(task)
+}
+
+fn has_native_verification_assignment(task: &Task) -> bool {
+    task.writer_correction_assignment
+        .as_ref()
+        .is_some_and(|assignment| {
+            !assignment.findings.is_empty()
+                && assignment.findings.iter().all(|finding| {
+                    finding.role == "verification"
+                        && finding
+                            .id
+                            .starts_with("finding:verification:tester-failure:")
+                })
+        })
+}
+
+fn is_canceled_writer_settlement(transition: &DurableWorkTransition) -> bool {
+    transition.origin == DurableTransitionOrigin::AttemptExecutor
+        && transition.old_state.as_deref() == Some("executing")
+        && transition.new_state == "needsuser"
 }
 
 /// Require a new verification Writer supersession to enter audited replay.
 pub(crate) fn validate_known_writer_supersessions(
+    published: &WorkItem,
     target: &WorkItem,
-    published: &[DurableWorkTransition],
 ) -> Result<()> {
-    for task in target
-        .attempts
-        .iter()
-        .flat_map(|attempt| &attempt.tasks)
-        .filter(|task| task.status == TaskStatus::Superseded && is_native_verification_writer(task))
-    {
-        let prior = published
+    // A child may already contain the superseded state. Its assignment is
+    // preserved across publication, and the root ledger supplies its predecessor.
+    for attempt in &published.attempts {
+        for task in attempt
+            .tasks
             .iter()
-            .rev()
-            .find(|transition| transition.object_kind == "task" && transition.object_id == task.id);
-        if let Some(prior) = prior
-            .filter(|transition| matches!(transition.new_state.as_str(), "planned" | "needsuser"))
+            .filter(|task| has_native_verification_assignment(task))
         {
+            let mut history = transitions_for(published, "task", &task.id).rev();
+            let Some(prior) = history.next() else {
+                continue;
+            };
+            let settlement = match prior.new_state.as_str() {
+                "needsuser" => Some(prior),
+                "planned"
+                    if prior.origin == DurableTransitionOrigin::AttemptExecutor
+                        && prior.old_state.as_deref() == Some("needsuser") =>
+                {
+                    history.next()
+                }
+                _ => None,
+            };
+            if !settlement.is_some_and(|settlement| {
+                is_canceled_writer_settlement(settlement)
+                    && published.transitions.iter().any(|transition| {
+                        transition.sequence < settlement.sequence
+                            && transition.origin == DurableTransitionOrigin::AttemptExecutor
+                            && stop_transition(transition, &attempt.id)
+                    })
+            }) {
+                continue;
+            }
+            let proposed = transitions_for(target, "task", &task.id).next_back();
+            let target_supersedes = target.attempts.iter().any(|target_attempt| {
+                target_attempt.id == attempt.id
+                    && target_attempt.tasks.iter().any(|target_task| {
+                        target_task.id == task.id && target_task.status == TaskStatus::Superseded
+                    })
+            });
+            if task.status != TaskStatus::Superseded
+                && !target_supersedes
+                && !proposed.is_some_and(|transition| transition.new_state == "superseded")
+            {
+                continue;
+            }
             ensure!(
-                transitions_for(target, "task", &task.id)
-                    .next_back()
-                    .is_some_and(|transition| {
-                        transition.sequence > prior.sequence
-                            && transition.new_state == "superseded"
-                            && is_retirement_transition(transition)
-                    }),
+                proposed.is_some_and(|transition| {
+                    transition.sequence > prior.sequence
+                        && transition.new_state == "superseded"
+                        && is_retirement_transition(transition)
+                }),
                 "pending verification Writer supersession has no retirement transition"
             );
         }

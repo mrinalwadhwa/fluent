@@ -68174,11 +68174,12 @@ fn verification_retirement_replays_predecessor_history() {
                 "{tampering} scope at {interruption}"
             );
         }
-        for (remove_payload, remove_operation, retain_transition) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (true, true, true),
+        for (remove_payload, remove_operation, retain_transition, strip_task_start) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (true, true, true, false),
+            (true, true, true, true),
         ] {
             let mut pending: serde_json::Value = serde_json::from_slice(&journal_bytes).unwrap();
             assert!(
@@ -68191,6 +68192,17 @@ fn verification_retirement_replays_predecessor_history() {
             let target = &mut pending["work_item"];
             target["title"] = "Unauthorized retirement title".into();
             let attempt = &mut target["attempts"][0];
+            if strip_task_start {
+                let writer = attempt["tasks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|task| task["id"] == fixture.writer_id)
+                    .unwrap();
+                assert!(writer["writer_correction_assignment"].is_object());
+                assert!(writer["started_at"].is_string());
+                writer.as_object_mut().unwrap().remove("started_at");
+            }
             let artifacts = attempt["artifacts"].as_array_mut().unwrap();
             let old_len = artifacts.len();
             artifacts
@@ -68240,7 +68252,7 @@ fn verification_retirement_replays_predecessor_history() {
             assert_eq!(
                 snapshot_tree(&root),
                 before,
-                "stripped retirement metadata (remove payload {remove_payload}, remove operation {remove_operation}, retain transition {retain_transition}) at {interruption}"
+                "stripped retirement metadata (remove payload {remove_payload}, remove operation {remove_operation}, retain transition {retain_transition}, strip Task start {strip_task_start}) at {interruption}"
             );
         }
         fs::write(&journal, journal_bytes).unwrap();

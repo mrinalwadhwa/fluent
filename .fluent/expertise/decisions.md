@@ -1253,12 +1253,13 @@ the published authority or replay an interrupted transaction.
 
 Journal the full predecessor only when a transaction introduces a retirement
 operation. Before replaying an ordinary journal, match its retirement
-operations and audit files to the published Superseded transitions. A new
-verification Writer supersession must retain a transition attributed to
-retirement so replay validates its audit before publishing. While a
-retirement root is unpublished, replay checks live eligibility and
-compares the full resulting Work Item with the authorized change and the
-transitions it should record. This includes accepted evidence records and
+operations and audit files to the published Superseded transitions. Identify
+new verification Writer supersessions from the saved assignment and the
+published cancellation ledger, including when the Task child has already been
+written. Require a transition attributed to retirement so replay validates its
+audit before publishing. While a retirement root is unpublished, replay checks
+live eligibility and compares the full resulting Work Item with the authorized
+change and its expected transitions. This includes accepted evidence records and
 history from other Attempts. Once the root commits, verify the stored root,
 children, and immutable audit to finish journal cleanup. Later lifecycle
 operations continue through their normal qualification checks.

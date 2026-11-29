@@ -12401,8 +12401,15 @@ impl WorkModelStore {
             });
         }
 
+        let current = current_root
+            .as_ref()
+            .map(|_| self.read_work_item_file_unlocked(&path, false))
+            .transpose()?;
         let committed_retirement = self
-            .validate_verification_retirement_transaction(transaction, current_root.as_ref())
+            .validate_verification_retirement_transaction(
+                transaction,
+                current_root.as_ref().zip(current.as_ref()),
+            )
             .map_err(|error| WorkModelStorageError::InvalidModel {
                 path: path.clone(),
                 source: WorkModelError::InvalidRecoveryOperation {
@@ -12414,12 +12421,11 @@ impl WorkModelStore {
             return self.remove_work_item_transaction(&transaction.id);
         }
 
-        if path.exists() {
-            let current = self.read_work_item_file_unlocked(&path, false)?;
+        if let Some(current) = &current {
             if let Some(base) = &transaction.context_retry_base
                 && !transaction.context_retry_publications.is_empty()
             {
-                self.validate_recovery_children(&current, base, &transaction.work_item)
+                self.validate_recovery_children(current, base, &transaction.work_item)
                     .map_err(|error| WorkModelStorageError::InvalidModel {
                         path: path.clone(),
                         source: WorkModelError::InvalidRecoveryOperation {
@@ -12429,7 +12435,7 @@ impl WorkModelStore {
                     })?;
             }
             if let Some(base) = &transaction.assignment_context_base {
-                self.validate_assignment_context_publication(transaction, &current, base)
+                self.validate_assignment_context_publication(transaction, current, base)
                     .map_err(|error| WorkModelStorageError::InvalidModel {
                         path: path.clone(),
                         source: WorkModelError::InvalidRecoveryOperation {
@@ -12440,7 +12446,7 @@ impl WorkModelStore {
             } else {
                 reject_writer_correction_assignment_change(
                     &self.project_root,
-                    &current,
+                    current,
                     &transaction.work_item,
                     &path,
                 )?;
@@ -12549,10 +12555,14 @@ impl WorkModelStore {
     fn validate_verification_retirement_transaction(
         &self,
         transaction: &WorkItemTransaction,
-        current_root: Option<&WorkItemRecord>,
+        current: Option<(&WorkItemRecord, &WorkItem)>,
     ) -> anyhow::Result<bool> {
         use crate::lifecycle_recovery::verification_retirement as retirement;
         let target = &transaction.work_item;
+        let current_root = current.map(|(root, _)| root);
+        if let Some((_, current)) = current {
+            retirement::validate_known_writer_supersessions(current, target)?;
+        }
         let fenced = transaction.schema_version
             == WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION;
         let published = current_root
@@ -12570,9 +12580,6 @@ impl WorkModelStore {
             .iter()
             .any(|file| retirement::is_audit_path(&file.path));
         let base = transaction.verification_retirement_base.as_ref();
-        if let Some(root) = current_root {
-            retirement::validate_known_writer_supersessions(target, &root.transitions)?;
-        }
         anyhow::ensure!(
             has_verification_retirement(target) == fenced,
             "verification retirement journal lost its authority or version fence"
@@ -12590,7 +12597,7 @@ impl WorkModelStore {
             );
             return Ok(false);
         }
-        let root = current_root
+        let (root, current) = current
             .ok_or_else(|| anyhow::anyhow!("retirement history requires a published Work root"))?;
         let root_committed = root.storage_revision == transaction.target_revision;
         // Managed audit bytes and the durable ledger are independent signals.
@@ -12625,7 +12632,6 @@ impl WorkModelStore {
                 return Ok(false);
             }
         }
-        let current = self.assemble_split_work_item(root.clone(), false)?;
         if root_committed {
             let mut expected_root = WorkItemRecord::from(target);
             expected_root.storage_revision = transaction.target_revision;
@@ -12641,7 +12647,7 @@ impl WorkModelStore {
                 current.transitions == base.transitions,
                 "published Work transitions differ from the retirement predecessor"
             );
-            self.validate_recovery_children(&current, base, target)?;
+            self.validate_recovery_children(current, base, target)?;
         }
         Ok(root_committed)
     }
