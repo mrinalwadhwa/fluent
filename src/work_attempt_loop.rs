@@ -6072,10 +6072,13 @@ fn run_pre_land_learner(
     transaction.capture_return(workspace_path)?;
     coder_result?;
 
-    publish_pre_land_draft(project_root, work_item_id, attempt_id, ctx.handoff_dir)?;
-    record_submitted_draft(project_root, work_item_id, attempt_id, &ctx.run_dir)?;
-
-    let draft = crate::learner::read_draft(project_root, work_item_id, attempt_id)?;
+    let draft = read_capture_submission(
+        project_root,
+        work_item_id,
+        attempt_id,
+        ctx.handoff_dir,
+        &ctx.run_dir,
+    )?;
     let (draft, normalizations) = crate::learner::normalize_draft(draft);
     record_run_normalizations(&ctx.run_dir, &normalizations)?;
 
@@ -6132,10 +6135,13 @@ fn run_pre_land_learner(
                 transaction.capture_return(workspace_path)?;
                 repair_result?;
 
-                publish_pre_land_draft(project_root, work_item_id, attempt_id, &repair_staging)?;
-                record_submitted_draft(project_root, work_item_id, attempt_id, &repair_run_dir)?;
-
-                let repaired = crate::learner::read_draft(project_root, work_item_id, attempt_id)?;
+                let repaired = read_capture_submission(
+                    project_root,
+                    work_item_id,
+                    attempt_id,
+                    repair_staging,
+                    &repair_run_dir,
+                )?;
                 if let Err(reject) = crate::learner::accept_schema_repair(&prior, &repaired) {
                     record_run_rejection(&repair_run_dir, &reject)?;
                     return Err(reject);
@@ -7171,19 +7177,19 @@ fn allocate_learner_run_dir(runs_dir: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Publish a pre-land Learner's staged draft to the canonical managed handoff
-/// path. The staged draft is read through symlink/size confinement so the coder
-/// cannot redirect the host to an arbitrary file. A Learner that wrote no draft
-/// still succeeds: `read_draft` then yields an empty draft.
+/// Publish the current invocation's staged draft through the managed handoff
+/// path. Preserve earlier drafts when this invocation submitted nothing.
 fn publish_pre_land_draft(
     project_root: &Path,
     work_item_id: &str,
     attempt_id: &str,
     staging_dir: &Path,
-) -> Result<()> {
+) -> Result<Option<Vec<u8>>> {
     let source = staging_dir.join(crate::learner::DRAFT_FILE_NAME);
-    if !source.exists() {
-        return Ok(());
+    match fs::symlink_metadata(&source) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect the staged Learner draft"),
     }
     let bytes = read_confined_regular_file(
         staging_dir,
@@ -7193,7 +7199,22 @@ fn publish_pre_land_draft(
     )?;
     let relative = crate::learner::draft_path_rel(work_item_id, attempt_id);
     atomic_write_confined(project_root, Path::new(&relative), &bytes)?;
-    Ok(())
+    Ok(Some(bytes))
+}
+
+fn read_capture_submission(
+    project_root: &Path,
+    work_item_id: &str,
+    attempt_id: &str,
+    staging_dir: &Path,
+    run_dir: &Path,
+) -> Result<crate::follow_up::LearnerDraftV1> {
+    let Some(bytes) = publish_pre_land_draft(project_root, work_item_id, attempt_id, staging_dir)?
+    else {
+        return Ok(crate::follow_up::LearnerDraftV1::default());
+    };
+    write_submitted_draft_snapshot(run_dir, &bytes)?;
+    serde_json::from_slice(&bytes).context("decode the current Learner draft")
 }
 
 /// Snapshot the canonical published draft as immutable submitted-draft evidence
@@ -7215,13 +7236,17 @@ fn record_submitted_draft(
                 .with_context(|| format!("read published draft at {}", canonical.display()));
         }
     };
+    write_submitted_draft_snapshot(run_dir, &bytes)
+}
+
+fn write_submitted_draft_snapshot(run_dir: &Path, bytes: &[u8]) -> Result<()> {
     let evidence = run_dir.join("submitted-draft.json");
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&evidence)
         .with_context(|| format!("record submitted draft evidence at {}", evidence.display()))?;
-    file.write_all(&bytes)
+    file.write_all(bytes)
         .with_context(|| format!("write submitted draft evidence at {}", evidence.display()))?;
     Ok(())
 }

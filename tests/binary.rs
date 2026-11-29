@@ -67670,6 +67670,12 @@ fn learner_retired_correction_retry_recovers_later_headless_run_without_draft() 
             .unwrap()
             .is_failed()
     );
+    let earlier_draft = fixture.project.join(fluent::learner::draft_path_rel(
+        VerificationRetirementFixture::WORK,
+        "attempt-1",
+    ));
+    let stale_bytes = br#"{"learning_summary":"Earlier invocation","follow_ups":[]}"#;
+    fs::write(&earlier_draft, stale_bytes).unwrap();
     write_mock_claude(
         &fixture.bin,
         r#"#!/bin/sh
@@ -67712,6 +67718,8 @@ echo learned > .fluent/expertise/history.md
         .unwrap();
     let handoff: fluent::follow_up::LearnerHandoffV1 =
         serde_json::from_slice(&fs::read(fixture.project.join(&handoff.path)).unwrap()).unwrap();
+    assert!(handoff.learning.summary.is_empty());
+    assert_eq!(fs::read(earlier_draft).unwrap(), stale_bytes);
     assert!(handoff.follow_ups.is_empty());
     assert_eq!(handoff.learning.expertise.len(), 1);
 }
