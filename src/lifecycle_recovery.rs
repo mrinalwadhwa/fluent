@@ -890,23 +890,7 @@ fn learner_candidate_proof_attempt<'a>(
             "Learner candidate gate names different Tester evidence"
         );
         if gate.base_commit != successor {
-            crate::work_attempt_loop::verify_canonical_expertise_commit(
-                &workspace,
-                &gate.base_commit,
-                &successor,
-            )?;
-            let paths = crate::review_invalidation::changed_paths_between(
-                &workspace,
-                &gate.base_commit,
-                &successor,
-            )?;
-            anyhow::ensure!(
-                !paths.is_empty()
-                    && paths
-                        .iter()
-                        .all(|path| crate::work_attempt_loop::is_learner_path_in_bounds(path)),
-                "Learner candidate gate successor changes paths outside expertise or has no expertise change"
-            );
+            verify_expertise_successor(&workspace, &gate.base_commit, &successor)?;
         }
         // A capture that neither changed the candidate nor reused an earlier
         // Tester identity does not record a gate digest.
@@ -1273,6 +1257,110 @@ pub(crate) fn inspect_learner_terminal_history(
         );
     }
     validate_superseded_learner_history(project_root, attempt, work_item_id)
+}
+
+pub(crate) fn verify_retired_correction_sources(
+    project_root: &Path,
+    item: &WorkItem,
+    attempt: &Attempt,
+    writer: &Task,
+) -> Result<()> {
+    let published = item.transitions.iter()
+        .filter(|transition| verification_retirement::is_retirement_transition(transition))
+        .collect::<Vec<_>>();
+    verification_retirement::validate_published_history(project_root, item, &published)?;
+    let retired = verification_retirement::terminal_tasks(project_root, attempt)?;
+    anyhow::ensure!(
+        attempt.corrections_bound_to(writer).all(|task| retired.contains(&task.id)),
+        "Learner advancement requires audited retirement of corrections bound to the Writer"
+    );
+    validate_superseded_learner_history(Some(project_root), attempt, &item.id)
+}
+
+/// Verify a capture transition using the original Tester identity and the
+/// host-bound gates. The landing caller may supply a separately authenticated
+/// pre-rebase tip after landing has advanced the current candidate pointer.
+pub(crate) fn verify_historical_learner_bindings(
+    project_root: &Path,
+    item: &WorkItem,
+    attempt: &Attempt,
+    pre_rebase_tip: Option<&str>,
+) -> Result<()> {
+    let Some(writer_index) = attempt.latest_materialized_write_index() else {
+        return Ok(());
+    };
+    let writer = &attempt.tasks[writer_index];
+    let Some(output) = writer.output.as_ref() else {
+        return Ok(());
+    };
+    let Some(transition) = &output.learner_canonicalization else {
+        return Ok(());
+    };
+    if attempt.corrections_bound_to(writer).next().is_none() {
+        return Ok(());
+    }
+    verify_retired_correction_sources(project_root, item, attempt, writer)?;
+    let mut tested_attempt = attempt.clone();
+    let tested_output = tested_attempt.tasks[writer_index].output.as_mut().unwrap();
+    tested_output.commit.clone_from(&transition.from_commit);
+    tested_output.learner_canonicalization = None;
+    let canonical = crate::recovery_contracts::assess_canonical_checks(project_root, &tested_attempt)?;
+    anyhow::ensure!(canonical.is_satisfied(), "Learner has unresolved canonical Tester checks");
+    let (tester, _) = canonical.tester_evidence();
+    crate::candidate_gate::verify_learner_tester_binding(&attempt.artifacts, tester)?;
+
+    let prefix = format!("{}/runs/", crate::learner::handoff_dir_rel(&item.id, &attempt.id));
+    let mut gates = std::collections::BTreeMap::new();
+    for artifact in attempt.artifacts.iter().filter(|artifact| {
+        crate::candidate_gate::is_learner_gate_binding(artifact)
+    }) {
+        let run = artifact.path.strip_prefix(&prefix)
+            .and_then(|path| path.strip_suffix("/candidate-gate.json"))
+            .and_then(learner_invocation_number)
+            .context("Learner gate is outside its managed invocation")?;
+        let (binding, bytes) = crate::managed_artifact::bound_recovery_artifact(
+            project_root, &artifact.path,
+        )?;
+        crate::candidate_gate::verify_retained_learner_gate_binding(&attempt.artifacts, &binding)?;
+        let gate = crate::candidate_gate::decode_candidate_gate(&bytes).map_err(anyhow::Error::msg)?;
+        crate::candidate_gate::validate_retained_learner_gate(&gate)?;
+        anyhow::ensure!(
+            gate.tester_results_path.as_deref() == Some(tester.path.as_str())
+                && gates.insert(run, gate).is_none(),
+            "Learner gate changed its invocation or canonical Tester binding"
+        );
+    }
+    let mut successor = pre_rebase_tip.unwrap_or(&transition.to_commit);
+    anyhow::ensure!(successor != transition.from_commit, "Learner successor matches the reviewed Writer");
+    for gate in gates.values().rev() {
+        anyhow::ensure!(
+            gate.candidate_commit == successor,
+            "Learner gate names a different historical successor"
+        );
+        if gate.base_commit != successor {
+            let repository = crate::verification_assessment::committed_object_repository(
+                project_root, &output.workspace_path, &[&gate.base_commit, successor],
+            )?;
+            verify_expertise_successor(&repository, &gate.base_commit, successor)?;
+        }
+        successor = &gate.base_commit;
+    }
+    anyhow::ensure!(
+        successor == transition.from_commit,
+        "Learner gates do not lead back to the retired corrections' reviewed Writer"
+    );
+    Ok(())
+}
+
+fn verify_expertise_successor(workspace: &Path, base: &str, successor: &str) -> Result<()> {
+    crate::work_attempt_loop::verify_canonical_expertise_commit(workspace, base, successor)?;
+    let paths = crate::review_invalidation::changed_paths_between(workspace, base, successor)?;
+    anyhow::ensure!(
+        !paths.is_empty()
+            && paths.iter().all(|path| crate::work_attempt_loop::is_learner_path_in_bounds(path)),
+        "Learner candidate gate successor changes paths outside expertise or has no expertise change"
+    );
+    Ok(())
 }
 
 fn validate_superseded_learner_history(

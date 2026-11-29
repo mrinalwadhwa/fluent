@@ -67481,6 +67481,44 @@ fn resolved_verification_writers_retire_via_public_resume() {
 }
 
 #[cfg(feature = "test-support")]
+#[test]
+fn capture_advances_audited_verification_retirement() {
+    use fluent::work_model::{LearnerMode, WorkModelStore};
+
+    let fixture = VerificationRetirementFixture::new(true);
+    let work = VerificationRetirementFixture::WORK;
+    let store = WorkModelStore::new(&fixture.project);
+    let before = fixture.item();
+    let reviewed = before.attempts[0].current_candidate_commit().unwrap();
+    let assignment = fixture.writer().writer_correction_assignment;
+    store
+        .mutate_work_item(work, |item| {
+            item.learner_mode = LearnerMode::Capture;
+            Ok(())
+        })
+        .unwrap();
+    let script = learner_mock_script(r#"{"learning_summary":"Retain evidence","follow_ups":[]}"#);
+    let script = script.replace(
+        "    mkdir -p ",
+        "    mkdir -p .fluent/expertise
+    echo learned > .fluent/expertise/history.md
+    mkdir -p ",
+    );
+    write_mock_claude(&fixture.bin, &script);
+    attach_canonical_fixture_result(
+        &fixture._temp, &fixture.project, work, reviewed, 1, "exit 4",
+    );
+
+    fixture.command("run").args(["--no-sandbox"]).assert().success()
+        .stdout(predicate::str::contains("is ready"));
+    let ready = fixture.item();
+    assert_eq!(fixture.writer().writer_correction_assignment, assignment);
+    assert!(ready.attempts[0].learning.as_ref().unwrap().is_succeeded());
+    assert_ne!(ready.merge_candidates[0].candidate_commit, reviewed);
+    ready.merge_candidates[0].validate_advancement(&ready).unwrap();
+}
+
+#[cfg(feature = "test-support")]
 fn check_retirement_reaches_readiness_with_independent_evidence() {
     use fluent::work_model::*;
     let fixture = VerificationRetirementFixture::new(true);

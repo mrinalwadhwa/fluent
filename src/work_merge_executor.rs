@@ -4070,24 +4070,22 @@ fn regenerate_provenance(
     enum NoChangeAdvance {
         None,
         Unchanged,
+        HistoricalLearner,
         Rebased { from_commit: String },
         Appended,
     }
 
-    let latest_output = item
-        .attempts
-        .iter()
-        .find(|attempt| attempt.id == attempt_id)
-        .and_then(|attempt| {
-            attempt
-                .tasks
-                .iter()
-                .rev()
-                .find(|task| task.kind == TaskKind::Write && task.status == TaskStatus::Complete)
-        })
-        .and_then(|task| task.output.as_ref())
-        .ok_or_else(|| anyhow::anyhow!("Attempt {attempt_id:?} has no completed Writer output"))?;
-    let no_change_advance = if latest_output.no_change.is_none() {
+    let attempt = item.attempts.iter().find(|attempt| attempt.id == attempt_id)
+        .context("landing Attempt is missing")?;
+    let writer_index = attempt.latest_materialized_write_index()
+        .context("landing Attempt has no completed Writer")?;
+    let writer = &attempt.tasks[writer_index];
+    let latest_output = writer.output.as_ref().context("landing Writer has no output")?;
+    let no_change_advance = if latest_output.learner_canonicalization.is_some()
+        && attempt.corrections_bound_to(writer).next().is_some()
+    {
+        NoChangeAdvance::HistoricalLearner
+    } else if latest_output.no_change.is_none() {
         NoChangeAdvance::None
     } else if latest_output.commit == new_tip {
         NoChangeAdvance::Unchanged
@@ -4137,7 +4135,7 @@ fn regenerate_provenance(
     };
     let artifact_rewrite = match &no_change_advance {
         NoChangeAdvance::None => Some((latest_output.commit.clone(), new_tip.to_string())),
-        NoChangeAdvance::Unchanged => None,
+        NoChangeAdvance::Unchanged | NoChangeAdvance::HistoricalLearner => None,
         NoChangeAdvance::Rebased { from_commit } => Some((
             latest_output
                 .learner_canonicalization
@@ -4186,6 +4184,13 @@ fn regenerate_provenance(
                     output.commit = new_tip.to_string();
                 }
                 NoChangeAdvance::Unchanged => {}
+                NoChangeAdvance::HistoricalLearner => {
+                    if output.no_change.is_none() {
+                        output.base_commit = Some(accepted_base.to_string());
+                    }
+                    output.commit = new_tip.to_string();
+                    output.learner_canonicalization.as_mut().unwrap().to_commit = new_tip.to_string();
+                }
                 NoChangeAdvance::Rebased { from_commit } => {
                     output.base_commit = Some(from_commit.clone());
                     output.commit = new_tip.to_string();

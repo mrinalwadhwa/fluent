@@ -318,6 +318,9 @@ pub(crate) fn ensure_landing_review_bindings(
         .map(|context| context.candidate_commit.as_str());
     let rebased_from = authenticate_rebase_history(project_root, attempt, candidate)?
         .map(|history| history.origin);
+    crate::lifecycle_recovery::verify_historical_learner_bindings(
+        project_root, item, attempt, rebased_from,
+    )?;
     // Rebase and capture Learning may move the final Writer's output pointer.
     // Normalize only proven commit transitions in this temporary selection view;
     // never rewrite saved contexts or turn an unknown commit into coverage.

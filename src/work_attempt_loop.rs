@@ -6042,8 +6042,16 @@ fn run_pre_land_learner(
         candidate_id,
         normalized.expertise,
     )?;
+    let attempt = &item.attempts[attempt_index];
+    let writer = &attempt.tasks[write_task_index];
+    let retains_corrections = attempt.corrections_bound_to(writer).next().is_some();
+    if normalized.canonical_commit.is_some() && retains_corrections {
+        crate::lifecycle_recovery::verify_retired_correction_sources(
+            project_root, item, attempt, writer,
+        )?;
+    }
     let attempt = &mut item.attempts[attempt_index];
-    if attempt.terminal_mode == crate::work_model::TerminalMode::Native
+    if (retains_corrections || attempt.terminal_mode == crate::work_model::TerminalMode::Native)
         && (normalized.canonical_commit.is_some() || ctx.verified_tester_commit.is_some())
     {
         for binding in proof_bindings {
@@ -6053,33 +6061,37 @@ fn run_pre_land_learner(
         }
     }
     if let Some(canonical) = normalized.canonical_commit {
-        let learner_canonicalization = if write_output.no_change.is_some() {
-            let from_commit = write_output.base_commit.clone().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no-change Writer output is missing its verified base commit before Learning"
-                )
-            })?;
-            Some(LearnerCommitCanonicalization {
-                from_commit,
-                to_commit: canonical.clone(),
-            })
-        } else {
-            None
-        };
-        item.attempts[attempt_index].tasks[write_task_index].output = Some(TaskOutput {
-            commit: canonical.clone(),
-            learner_canonicalization,
-            ..write_output.clone()
-        });
-        if let Some(candidate) = item
-            .merge_candidates
-            .iter_mut()
-            .find(|candidate| candidate.id == candidate_id)
-        {
-            candidate.candidate_commit = canonical;
-        }
+        publish_learner_successor(item, attempt_index, write_task_index, candidate_id, canonical);
     }
     Ok(handoff)
+}
+
+fn publish_learner_successor(
+    item: &mut WorkItem,
+    attempt_index: usize,
+    writer_index: usize,
+    candidate_id: &str,
+    canonical: String,
+) {
+    let attempt = &mut item.attempts[attempt_index];
+    let writer = &attempt.tasks[writer_index];
+    let output = writer.output.as_ref().expect("completed Writer output");
+    let retains_reviewed_commit =
+        output.no_change.is_some() || attempt.corrections_bound_to(writer).next().is_some();
+    let output = attempt.tasks[writer_index].output.as_mut().unwrap();
+    if retains_reviewed_commit {
+        let from_commit = output.learner_canonicalization.as_ref()
+            .map_or_else(|| output.commit.clone(), |transition| transition.from_commit.clone());
+        output.learner_canonicalization = Some(LearnerCommitCanonicalization {
+            from_commit,
+            to_commit: canonical.clone(),
+        });
+    }
+    output.commit.clone_from(&canonical);
+    item.merge_candidates.iter_mut()
+        .find(|candidate| candidate.id == candidate_id)
+        .expect("Learner Merge Candidate")
+        .candidate_commit = canonical;
 }
 
 fn run_learner_candidate_gate(
@@ -31551,6 +31563,56 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
                 .join(crate::candidate_gate::CANDIDATE_GATE_FILE)
                 .is_file()
         }));
+    }
+
+    #[test]
+    fn learner_successor_preserves_retired_correction_bindings() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (store, project, _, reviewed) = make_learner_passing_fixture(tmp.path(), 1);
+        let outcome = run_pre_land_learner_outcome(&project, &store, &|request| {
+            write_valid_learner_draft(request);
+            Ok(())
+        });
+        assert!(matches!(outcome, WorkAttemptRunOutcome::MergeCandidateReady { .. }));
+        let mut item = store.read_work_item("work-1").unwrap();
+        let candidate = item.merge_candidates.pop().unwrap();
+        let candidate_id = candidate.id.clone();
+        let task_id = item.add_next_write_round("attempt-1", vec![]).unwrap();
+        item.merge_candidates.push(candidate);
+        let attempt = &mut item.attempts[0];
+        let writer_id = attempt.tasks[0].id.clone();
+        let correction = attempt.tasks.last_mut().unwrap();
+        correction.status = TaskStatus::Superseded;
+        correction.writer_correction_assignment = Some(crate::work_model::WriterCorrectionAssignment {
+            schema_version: crate::work_model::WRITER_CORRECTION_ASSIGNMENT_SCHEMA_VERSION,
+            work_item_id: "work-1".into(),
+            attempt_id: "attempt-1".into(),
+            writer_task_id: task_id,
+            source_task_id: writer_id,
+            source_candidate_commit: reviewed.clone(),
+            source_task_inputs: Vec::new(),
+            evidence: Vec::new(),
+            findings: Vec::new(),
+            origin: crate::work_model::WriterCorrectionAssignmentOrigin::Captured,
+        });
+        let retired = correction.clone();
+        let mut original_writer = attempt.tasks[0].clone();
+
+        publish_learner_successor(&mut item, 0, 0, &candidate_id, "expertise".into());
+
+        let attempt = &item.attempts[0];
+        assert_eq!(attempt.tasks.last().unwrap(), &retired);
+        let output = attempt.tasks[0].output.as_ref().unwrap();
+        assert_eq!(
+            output.learner_canonicalization,
+            Some(LearnerCommitCanonicalization {
+                from_commit: reviewed,
+                to_commit: "expertise".into(),
+            }),
+        );
+        original_writer.output = Some(output.clone());
+        assert_eq!(attempt.tasks[0], original_writer);
+        assert_eq!(item.merge_candidates[0].candidate_commit, output.commit);
     }
 
     #[test]

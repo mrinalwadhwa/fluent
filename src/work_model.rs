@@ -2187,6 +2187,8 @@ impl WorkItem {
                                     == Some(LearningFailureStage::HandoffPublication))
                         })
                         && latest_completed_writer == Some(task_index)
+                        && (task.output.as_ref().is_some_and(|output| output.no_change.is_some())
+                            || attempt.corrections_bound_to(task).next().is_some())
                         && candidate.is_some_and(|candidate| {
                             candidate.candidate_commit == transition.to_commit
                         })
@@ -5986,6 +5988,18 @@ impl Attempt {
 
     /// Return the latest completed Writer commit that this Attempt currently
     /// treats as its candidate.
+    /// Corrections retain the Writer identity they received when assigned.
+    pub(crate) fn corrections_bound_to<'a>(
+        &'a self,
+        writer: &'a Task,
+    ) -> impl Iterator<Item = &'a Task> {
+        self.tasks.iter().filter(move |task| {
+            task.writer_correction_assignment
+                .as_ref()
+                .is_some_and(|assignment| assignment.source_task_id == writer.id)
+        })
+    }
+
     pub fn current_candidate_commit(&self) -> Option<&str> {
         self.tasks
             .iter()
@@ -7134,9 +7148,20 @@ impl Attempt {
                     reason: "assignment source Task has no completed candidate output".into(),
                 });
             };
+            let matches_historical_commit = output.learner_canonicalization.as_ref()
+                .is_some_and(|transition| {
+                    transition.from_commit == assignment.source_candidate_commit
+                        && task.status == TaskStatus::Superseded
+                        && crate::lifecycle_recovery::verification_retirement::has_authority(self)
+                        && self.artifacts.iter().any(crate::candidate_gate::is_learner_gate_binding)
+                });
+            let matches_candidate = match &output.learner_canonicalization {
+                Some(_) => matches_historical_commit,
+                None => output.commit == assignment.source_candidate_commit,
+            };
             if source.kind != TaskKind::Write
                 || source.status != TaskStatus::Complete
-                || output.commit != assignment.source_candidate_commit
+                || !matches_candidate
             {
                 return Err(WorkModelError::InvalidWriterCorrectionAssignment {
                     task_id: task.id.clone(),
@@ -8122,10 +8147,13 @@ impl Task {
                     task_id: self.id.clone(),
                 });
             }
-        } else if self
-            .output
-            .as_ref()
-            .is_some_and(|output| output.learner_canonicalization.is_some())
+        }
+        if let Some(output) = &self.output
+            && let Some(transition) = &output.learner_canonicalization
+            && (self.kind != TaskKind::Write
+                || transition.from_commit.trim().is_empty()
+                || transition.from_commit == transition.to_commit
+                || transition.to_commit != output.commit)
         {
             return Err(WorkModelError::InvalidTaskNoChangeOutput {
                 task_id: self.id.clone(),
@@ -8493,8 +8521,8 @@ pub struct TaskOutput {
     /// intentionally preserved it instead of producing another commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_change: Option<NoChangeOutput>,
-    /// The host-owned capture Learner transition from the commit verified by a
-    /// no-change Writer to the current canonical candidate commit.
+    /// The host-owned capture Learner transition from the Writer commit retained
+    /// by no-change evidence or retired corrections to the current candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learner_canonicalization: Option<LearnerCommitCanonicalization>,
 }
@@ -11703,6 +11731,37 @@ impl WorkModelStore {
         self.write_work_item_file_unchecked_with_options(work_item, false, true, &[])
     }
 
+    fn validate_historical_learner_publication(
+        &self,
+        item: &WorkItem,
+    ) -> anyhow::Result<()> {
+        for candidate in &item.merge_candidates {
+            if candidate.merge_state.status == MergeCandidateMergeStatus::Merged {
+                continue;
+            }
+            let attempt = item.attempts.iter()
+                .find(|attempt| attempt.id == candidate.attempt_id)
+                .expect("validated Merge Candidate Attempt");
+            let has_historical_transition = attempt.latest_materialized_write_index()
+                .is_some_and(|index| {
+                    let writer = &attempt.tasks[index];
+                    writer.output.as_ref().is_some_and(|output| {
+                        output.learner_canonicalization.is_some()
+                            && attempt.corrections_bound_to(writer).next().is_some()
+                    })
+                });
+            if has_historical_transition {
+                let rebased_from = crate::recovery_contracts::review_coverage::authenticate_rebase_history(
+                    &self.project_root, attempt, candidate,
+                )?.map(|history| history.origin);
+                crate::lifecycle_recovery::verify_historical_learner_bindings(
+                    &self.project_root, item, attempt, rebased_from,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn write_work_item_file_unchecked_with_options(
         &self,
         work_item: &WorkItem,
@@ -11829,6 +11888,14 @@ impl WorkModelStore {
             })?,
             None => 0,
         };
+        self.validate_historical_learner_publication(work_item)
+            .map_err(|error| WorkModelStorageError::InvalidModel {
+                path: path.clone(),
+                source: WorkModelError::InvalidRecoveryOperation {
+                    attempt_id: work_item.id.clone(),
+                    reason: format!("unverified Learner historical bindings: {error:#}"),
+                },
+            })?;
         self.validate_managed_files(managed_files)?;
         let transaction = WorkItemTransaction {
             schema_version: if has_verification_retirement(work_item) {
@@ -12558,6 +12625,7 @@ impl WorkModelStore {
         current: Option<(&WorkItemRecord, &WorkItem)>,
     ) -> anyhow::Result<bool> {
         use crate::lifecycle_recovery::verification_retirement as retirement;
+        self.validate_historical_learner_publication(&transaction.work_item)?;
         let target = &transaction.work_item;
         let current_root = current.map(|(root, _)| root);
         if let Some((_, current)) = current {
