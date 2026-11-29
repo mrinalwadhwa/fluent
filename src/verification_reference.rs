@@ -659,7 +659,7 @@ impl TestReference {
 }
 
 /// Native identity kept beside the unchanged producer id and status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum NativeTestIdentity {
     WholeScript {

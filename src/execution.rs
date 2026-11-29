@@ -661,6 +661,13 @@ fn owned_transcript(transcript: &Path) -> PathBuf {
 /// Serialize the stop check, child creation, and child identity publication.
 /// Cancellation observes either a stopped launch or the fully registered child.
 pub fn spawn(command: &mut Command, transcript: &Path) -> Result<std::process::Child> {
+    spawn_recorded(command, transcript).map(|(child, _)| child)
+}
+
+fn spawn_recorded(
+    command: &mut Command,
+    transcript: &Path,
+) -> Result<(std::process::Child, ExecutionRecord)> {
     use std::os::unix::process::CommandExt;
     let owned = owned_transcript(transcript);
     let transcript = owned.as_path();
@@ -785,17 +792,17 @@ pub fn spawn(command: &mut Command, transcript: &Path) -> Result<std::process::C
         std::fs::write(&barrier, b"spawned")?;
         std::process::abort();
     }
-    let publication = write_running_record(&path, child.id());
+    let publication = publish_running_record(&path, reservation.record, child.id());
     // Worker execution and failed-launch settlement must not hold the model lock.
     drop(_lock);
     drop(model_lock);
-    if let Err(error) = publication {
-        return match settle_failed_launch(child, transcript) {
+    match publication {
+        Ok(record) => Ok((child, record)),
+        Err(error) => match settle_failed_launch(child, transcript) {
             Ok(()) => Err(error),
             Err(cleanup) => Err(error.context(format!("launch cleanup failed: {cleanup:#}"))),
-        };
+        },
     }
-    Ok(child)
 }
 
 /// Sweep and reap a spawned child when setup fails before normal supervision.
@@ -829,31 +836,70 @@ pub(crate) fn output_with_launch_guard<G>(
     transcript: &Path,
     admit: impl FnOnce() -> Result<G>,
 ) -> Result<std::process::Output> {
+    capture_output(command, transcript, admit, false).map(|(output, _)| output)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SettledChild {
+    pub record: ExecutionRecord,
+    pub receipt: String,
+}
+
+/// Return the supervisor's settled identity alongside the exact output pipes.
+pub(crate) fn capture_output<G>(
+    command: &mut Command,
+    transcript: &Path,
+    admit: impl FnOnce() -> Result<G>,
+    retain_child: bool,
+) -> Result<(std::process::Output, Option<SettledChild>)> {
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let guard = admit()?;
-    let child = spawn(command, transcript)?;
+    let (child, launched) = spawn_recorded(command, transcript)?;
     drop(guard);
     let result = child.wait_with_output();
     let path = record_path_for_transcript(&owned_transcript(transcript));
     if result.is_err() {
         cancel(&path)?;
     }
+    let mut settled = None;
     if !identity_is_held(&path)? {
-        mutate_record(&path, |record| {
+        settled = mutate_record(&path, |record| {
+            if retain_child {
+                anyhow::ensure!(
+                    *record == launched,
+                    "native recheck child identity changed before settlement"
+                );
+            }
             if record.state == ExecutionState::Running {
                 record.state = ExecutionState::Settled;
                 record.settled_at = Some(crate::work_model::now_iso8601());
             }
-            Ok(())
+            if !retain_child {
+                return Ok(None);
+            }
+            let receipt = std::fs::read_to_string(receipt_path(&path))?;
+            let owner = launched
+                .attempt_owner
+                .as_ref()
+                .context("native recheck child has no owner")?;
+            verify_settled_child(record, receipt.as_bytes(), owner)?;
+            Ok(Some(SettledChild {
+                record: record.clone(),
+                receipt,
+            }))
         })?;
     }
-    result.context("capture local Task command")
+    anyhow::ensure!(
+        !retain_child || settled.is_some(),
+        "native recheck child did not settle"
+    );
+    Ok((result.context("capture local Task command")?, settled))
 }
 
 fn write_running_record(path: &Path, leader_pid: u32) -> Result<()> {
-    let mut record: ExecutionRecord = match std::fs::read(path) {
+    let record: ExecutionRecord = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ExecutionRecord {
             schema_version: 1,
@@ -869,6 +915,14 @@ fn write_running_record(path: &Path, leader_pid: u32) -> Result<()> {
         },
         Err(error) => return Err(error.into()),
     };
+    publish_running_record(path, record, leader_pid).map(|_| ())
+}
+
+fn publish_running_record(
+    path: &Path,
+    mut record: ExecutionRecord,
+    leader_pid: u32,
+) -> Result<ExecutionRecord> {
     check_protocol(&record)?;
     anyhow::ensure!(
         record.schema_version == 1
@@ -884,7 +938,7 @@ fn write_running_record(path: &Path, leader_pid: u32) -> Result<()> {
     record.heartbeat_at = now;
     record.settled_at = None;
     crate::atomic_write::atomic_write(path, &serde_json::to_vec_pretty(&record)?)?;
-    Ok(())
+    Ok(record)
 }
 
 impl ExecutionHeartbeat {
@@ -963,6 +1017,31 @@ pub(crate) fn verify_settled(path: &Path, owner: &AttemptExecutionOwner) -> Resu
             && !identity_is_held(path)?,
         "execution is unsettled, live, or belongs to another Attempt: {}",
         path.display()
+    );
+    Ok(())
+}
+
+/// Validate the exact record and receipt bytes retained by a settled native run.
+pub(crate) fn verify_settled_child(
+    record: &ExecutionRecord,
+    receipt: &[u8],
+    owner: &AttemptExecutionOwner,
+) -> Result<()> {
+    check_protocol(record)?;
+    let generation = record
+        .launch_generation
+        .as_deref()
+        .context("missing child generation")?;
+    anyhow::ensure!(
+        record.schema_version == LAUNCH_PROTOCOL_VERSION
+            && valid_launch_generation(generation)
+            && record.state == ExecutionState::Settled
+            && record.settled_at.is_some()
+            && record.attempt_owner.as_ref() == Some(owner)
+            && record.leader_pid > 0
+            && record.leader_pid == record.process_group_id
+            && receipt == format!("2 {generation} {:010}\n", record.leader_pid).as_bytes(),
+        "native recheck has no matching settled child receipt"
     );
     Ok(())
 }

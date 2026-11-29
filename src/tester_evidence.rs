@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use crate::managed_artifact::read_bound_tester_results;
 use crate::work_model::{Attempt, EvidenceRecovery, RequiredCheckSource, work_artifact_path};
 
 /// Reviewed host passes can cover their exact canonical command failures after
@@ -165,8 +166,7 @@ pub(crate) fn reviewed_host_proof_covers_expertise_only_merge_from(
         {
             return Ok(false);
         }
-        let (actual, source_bytes) =
-            crate::verification_assessment::bound_recovery_artifact(project_root, &results.path)?;
+        let (actual, source_bytes) = read_bound_tester_results(project_root, &results.path)?;
         if actual != *results {
             return Ok(false);
         }
@@ -1085,6 +1085,7 @@ mod reviewed_host_proof_tests {
             tests: failures
                 .iter()
                 .map(|(id, harness)| TestResult {
+                    command_index: None,
                     identity: None,
                     id: (*id).into(),
                     test_harness: (*harness).into(),

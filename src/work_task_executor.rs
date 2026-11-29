@@ -2789,7 +2789,7 @@ fn run_tester_task(config: WorkTaskRunConfig<'_>) -> Result<WorkTaskRunResult> {
 
 fn run_tester_task_with_settlement_preparer(
     config: WorkTaskRunConfig<'_>,
-    prepare_settlement: impl FnOnce(
+    mut prepare_settlement: impl FnMut(
         &Path,
         &crate::tester::TesterPlan,
     ) -> Result<crate::tester::TesterSettlement>,
@@ -2838,7 +2838,9 @@ fn run_tester_task_with_settlement_preparer(
     let candidate_workspace = resolve_workspace_path(
         config.project_root,
         &review_context.candidate_workspace_path,
-    );
+    )
+    .canonicalize()
+    .context("resolve canonical Tester candidate checkout")?;
     let candidate_guard = TesterCandidateGuard::begin(
         candidate_workspace.clone(),
         &review_context.candidate_commit,
@@ -2859,6 +2861,17 @@ fn run_tester_task_with_settlement_preparer(
         Some(recheck) => recheck.plan.clone(),
         None => crate::tester::plan(&candidate_workspace)?,
     };
+    let recheck_manifest = recheck
+        .as_ref()
+        .map(|recheck| {
+            serde_json::to_vec_pretty(&crate::tester::FailedCommandRecheckManifest {
+                schema_version: crate::tester::FAILED_COMMAND_RECHECK_SCHEMA_VERSION,
+                candidate_commit: review_context.candidate_commit.clone(),
+                source_results: recheck.source_results.path.clone(),
+                failed_command_indexes: recheck.failed_command_indexes.clone(),
+            })
+        })
+        .transpose()?;
     // Use the rebuildable dependency boundary shared by Writer rounds and the
     // final Tester. Resolve the exact Attempt path before reservation;
     // preparation happens below only after the Task has durably reserved
@@ -2886,6 +2899,15 @@ fn run_tester_task_with_settlement_preparer(
         )?,
     )?;
 
+    let protect_recheck = recheck.is_some() && !config.no_sandbox;
+    let mut prepare_tester_settlement = || {
+        let mut settlement = prepare_settlement(&artifact_dir, &tester_plan)?;
+        if protect_recheck {
+            settlement.protect_recheck_inputs(config.project_root, &artifact_dir)?;
+        }
+        Ok(settlement)
+    };
+
     // Create and canonicalize every guarded settlement directory only after the
     // durable reservation succeeds. A filesystem setup failure CAS-reverts the
     // reservation so this Task remains recoverable.
@@ -2896,24 +2918,26 @@ fn run_tester_task_with_settlement_preparer(
         config.task_id,
         &reservation.receipt,
         || {
+            if recheck.is_some() {
+                anyhow::ensure!(
+                    reservation.task.review_context == plan.task.review_context
+                        && reservation.task.artifact_area == plan.task.artifact_area
+                        && reservation.task.input_artifacts == plan.task.input_artifacts
+                        && reservation.task.depends_on == plan.task.depends_on,
+                    "native recheck inputs changed before launch"
+                );
+            }
             fs::create_dir_all(&artifact_dir)?;
-            let settlement = prepare_settlement(&artifact_dir, &tester_plan)?;
+            let settlement = prepare_tester_settlement()?;
             crate::writer_cache::prepare_writer_dependency_cache_for_launch(
                 &tester_cache,
                 config.store,
                 crate::writer_cache::canonical_cargo_home_from_env().as_deref(),
             )?;
-            if let Some(recheck) = &recheck {
-                let manifest = crate::tester::FailedCommandRecheckManifest {
-                    schema_version: crate::tester::FAILED_COMMAND_RECHECK_SCHEMA_VERSION,
-                    candidate_commit: review_context.candidate_commit.clone(),
-                    source_results: recheck.source_results.clone(),
-                    failed_command_indexes: recheck.failed_command_indexes.clone(),
-                };
-                let bytes = serde_json::to_vec_pretty(&manifest)?;
-                crate::atomic_write::atomic_write(
+            if let Some(bytes) = &recheck_manifest {
+                crate::tester_permissions::write_command_artifact(
                     &artifact_dir.join("failed-command-recheck.json"),
-                    &bytes,
+                    bytes,
                 )?;
             }
             Ok(settlement)
@@ -2941,14 +2965,17 @@ fn run_tester_task_with_settlement_preparer(
     // A sandbox render or host preflight failure is a recoverable Tester harness
     // failure after reservation: do not launch a command or fall back to an
     // unsandboxed boundary.
-    let tester_sandbox = match crate::tester::render_sandbox_profile_with_cache(
-        &candidate_workspace,
-        &artifact_dir,
-        config.no_sandbox,
-        config.resolver,
-        tester_settlement,
-        Some(&tester_cache),
-    ) {
+    let render_sandbox = |settlement| {
+        crate::tester::render_sandbox_profile_with_cache(
+            &candidate_workspace,
+            &artifact_dir,
+            config.no_sandbox,
+            config.resolver,
+            settlement,
+            Some(&tester_cache),
+        )
+    };
+    let mut tester_sandbox = match render_sandbox(tester_settlement) {
         Ok(sandbox) => sandbox,
         Err(error) => {
             settle_tester_harness_failure(&config, TesterHarnessFailureKind::Environment)?;
@@ -2956,6 +2983,7 @@ fn run_tester_task_with_settlement_preparer(
         }
     };
 
+    let capture_candidate = &review_context.candidate_commit;
     let item = read_work_item_or_not_found(config.store, config.work_item_id)?;
     let (attempt_index, task_index) =
         find_attempt_task_indexes(&item, config.attempt_id, config.task_id)
@@ -2977,8 +3005,24 @@ fn run_tester_task_with_settlement_preparer(
 
     let results_path = artifact_dir.join("tester-results.json");
 
-    let mut tester_result =
-        run_tester_with_candidate_guard(&candidate_guard, &artifact_dir, &tester_sandbox);
+    let run = |sandbox: &crate::tester::TesterSandbox| {
+        let mut capture =
+            sandbox
+                .recheck_snapshot()
+                .map(|snapshot| crate::tester::RecheckCapture {
+                    project_root: config.project_root,
+                    candidate_commit: capture_candidate,
+                    artifact_area: &artifact_area,
+                    original_command_indexes: tester_plan.original_indexes(),
+                    snapshot: snapshot.to_path_buf(),
+                    command_children: Vec::new(),
+                    extractor_child: None,
+                    artifacts: Vec::new(),
+                });
+        let result = run_guarded_tester(&candidate_guard, &artifact_dir, sandbox, capture.as_mut());
+        (result, capture)
+    };
+    let (mut tester_result, mut capture) = run(&tester_sandbox);
     let mut retries = 0;
     while tester_result.is_err() && retries < max_task_retries() {
         retries += 1;
@@ -2987,8 +3031,17 @@ fn run_tester_task_with_settlement_preparer(
             retries + 1,
             max_task_retries() + 1
         );
-        tester_result =
-            run_tester_with_candidate_guard(&candidate_guard, &artifact_dir, &tester_sandbox);
+        if protect_recheck {
+            // Each retry stages its own inputs under profiles that protect that snapshot.
+            match prepare_tester_settlement().and_then(render_sandbox) {
+                Ok(sandbox) => tester_sandbox = sandbox,
+                Err(error) => {
+                    tester_result = Err(error);
+                    continue;
+                }
+            }
+        }
+        (tester_result, capture) = run(&tester_sandbox);
     }
 
     match tester_result {
@@ -3015,13 +3068,14 @@ fn run_tester_task_with_settlement_preparer(
         }
     }
 
-    if let Err(error) =
-        crate::tester::bind_candidate_commit(&artifact_dir, &review_context.candidate_commit)
-    {
-        settle_tester_harness_failure(&config, TesterHarnessFailureKind::Environment)?;
-        return Err(error);
+    if capture.is_none() {
+        if let Err(error) =
+            crate::tester::bind_candidate_commit(&artifact_dir, &review_context.candidate_commit)
+        {
+            settle_tester_harness_failure(&config, TesterHarnessFailureKind::Environment)?;
+            return Err(error);
+        }
     }
-
     if recheck.is_none() {
         if let Err(error) = crate::baseline_cache::record_final_tester_seed(
             &candidate_workspace,
@@ -3044,7 +3098,23 @@ fn run_tester_task_with_settlement_preparer(
     // Route every post-reservation completion failure through one durable terminal
     // boundary; the helper takes and releases the store lock itself, so
     // terminalization on failure never deadlocks.
-    match complete_tester_task(&config, &results_path) {
+    let completion = (|| {
+        let publication = if let (Some(recheck), Some(manifest), Some(mut capture)) =
+            (recheck, recheck_manifest, capture)
+        {
+            capture.record("failed-command-recheck.json", &manifest);
+            Some(prepare_native_recheck_proof(
+                &config,
+                &reservation.task,
+                recheck,
+                capture,
+            )?)
+        } else {
+            None
+        };
+        complete_tester_task(&config, &results_path, &reservation.receipt, publication)
+    })();
+    match completion {
         Ok(result) => Ok(result),
         Err(error) => {
             settle_tester_harness_failure(&config, TesterHarnessFailureKind::Environment)?;
@@ -3143,8 +3213,18 @@ pub(crate) fn run_tester_with_candidate_guard(
     artifact_dir: &Path,
     sandbox: &crate::tester::TesterSandbox,
 ) -> Result<crate::tester::TesterOutcome> {
+    run_guarded_tester(guard, artifact_dir, sandbox, None)
+}
+
+fn run_guarded_tester(
+    guard: &TesterCandidateGuard,
+    artifact_dir: &Path,
+    sandbox: &crate::tester::TesterSandbox,
+    capture: Option<&mut crate::tester::RecheckCapture<'_>>,
+) -> Result<crate::tester::TesterOutcome> {
     guard.prepare_run()?;
-    let tester_result = crate::tester::run_with_sandbox_profile(&guard.path, artifact_dir, sandbox);
+    let tester_result =
+        crate::tester::run_with_recheck_capture(&guard.path, artifact_dir, sandbox, capture);
     let restore_result = guard.restore_after_run(artifact_dir);
     match (tester_result, restore_result) {
         (Ok(outcome), Ok(())) => Ok(outcome),
@@ -3230,7 +3310,7 @@ pub(crate) fn recover_completed_tester_candidate_mutation(
 
 struct FailedCommandRecheckPlan {
     plan: crate::tester::TesterPlan,
-    source_results: String,
+    source_results: crate::work_model::BoundRecheckArtifact,
     failed_command_indexes: Vec<usize>,
 }
 
@@ -3296,20 +3376,11 @@ fn plan_failed_command_recheck(
             task.id
         );
     }
-    let source_path = resolve_input_artifact_path(project_root, &source.path)?;
-    let bytes = fs::read(&source_path).with_context(|| {
-        format!(
-            "read failed-command recheck source {}",
-            source_path.display()
-        )
-    })?;
-    let results: crate::tester::TesterResults =
-        serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "parse failed-command recheck source {}",
-                source_path.display()
-            )
-        })?;
+    let (source_results, bytes) =
+        crate::managed_artifact::read_bound_tester_results(project_root, &source.path)
+            .with_context(|| format!("read failed-command recheck source {}", source.path))?;
+    let results: crate::tester::TesterResults = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse failed-command recheck source {}", source.path))?;
     if results.candidate_commit.as_deref() != Some(review_context.candidate_commit.as_str()) {
         bail!(
             "failed-command recheck source is not bound to candidate {}",
@@ -3317,13 +3388,23 @@ fn plan_failed_command_recheck(
         );
     }
     let (plan, failed_command_indexes) = if source_task.is_failed_command_recheck() {
-        crate::tester::plan_chained_failed_commands(candidate_workspace, &results)?
+        let indexes = crate::verification_assessment::registered_native_recheck_indexes(
+            project_root,
+            attempt,
+            source_task,
+            &source_results,
+        );
+        crate::tester::plan_chained_failed_commands(
+            candidate_workspace,
+            &results,
+            indexes.as_deref(),
+        )?
     } else {
         crate::tester::plan_failed_commands(candidate_workspace, &results)?
     };
     Ok(Some(FailedCommandRecheckPlan {
         plan,
-        source_results: source.path.clone(),
+        source_results,
         failed_command_indexes,
     }))
 }
@@ -3384,50 +3465,124 @@ fn settle_tester_harness_failure_with_notify(
     Ok(())
 }
 
-/// Persist a Tester Task's successful completion under the store lock, returning
-/// through the caller's terminal boundary on any failure.
+/// Prepare the immutable proof before the Task completion transaction.
+fn prepare_native_recheck_proof(
+    config: &WorkTaskRunConfig<'_>,
+    task: &Task,
+    recheck: FailedCommandRecheckPlan,
+    mut capture: crate::tester::RecheckCapture<'_>,
+) -> Result<crate::work_model::ManagedWorkItemFile> {
+    let extractor_child = capture
+        .extractor_child
+        .take()
+        .context("missing settled extractor identity")?;
+    capture.record(
+        "execution.json",
+        &serde_json::to_vec_pretty(&extractor_child.record)?,
+    );
+    capture.record("execution-receipt", extractor_child.receipt.as_bytes());
+    let proof = crate::tester::NativeRecheckProof {
+        schema_version: crate::tester::NativeRecheckProof::SCHEMA_VERSION,
+        work_item_id: config.work_item_id.into(),
+        attempt_id: config.attempt_id.into(),
+        task_id: task.id.clone(),
+        started_at: task
+            .started_at
+            .clone()
+            .context("native recheck missing Task start")?,
+        candidate_commit: capture.candidate_commit.into(),
+        source_task_id: task
+            .depends_on
+            .clone()
+            .context("native recheck missing source")?,
+        source_results: recheck.source_results,
+        original_command_indexes: recheck.plan.original_indexes().to_vec(),
+        command_children: capture.command_children,
+        extractor_child,
+        artifacts: capture.artifacts,
+    };
+    let bytes = serde_json::to_vec_pretty(&proof)?;
+    let path = format!(
+        "{}/{:x}.json",
+        crate::tester::NativeRecheckProof::directory(config.work_item_id, config.attempt_id),
+        Sha256::digest(&bytes),
+    );
+    Ok(crate::work_model::ManagedWorkItemFile::new(path, bytes))
+}
+
+/// Commit the Task result and its proof under the same model lock.
 fn complete_tester_task(
     config: &WorkTaskRunConfig<'_>,
     results_path: &Path,
+    reservation: &ReservationReceipt,
+    publication: Option<crate::work_model::ManagedWorkItemFile>,
 ) -> Result<WorkTaskRunResult> {
-    {
-        let _lock = config
-            .store_lock
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut completed_item = read_work_item_or_not_found(config.store, config.work_item_id)?;
-        let (attempt_index, task_index) =
-            find_attempt_task_indexes(&completed_item, config.attempt_id, config.task_id)
-                .ok_or_else(|| anyhow::anyhow!("Task {:?} not found", config.task_id))?;
-        crate::work_model::set_task_terminal(
-            &mut completed_item.attempts[attempt_index].tasks[task_index],
-            TaskStatus::Complete,
-        );
-        completed_item.attempts[attempt_index]
-            .artifacts
-            .push(ArtifactRef {
-                producer_id: config.task_id.to_string(),
-                path: path_for_model(config.project_root, results_path),
+    let output = path_for_model(config.project_root, results_path);
+    let _lock = config
+        .store_lock
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    config.store.mutate_work_item_with_transition_and_files(
+        config.work_item_id,
+        &task_executor_transition(),
+        publication.as_slice(),
+        |item| {
+            let (attempt_index, task_index) =
+                find_attempt_task_indexes(item, config.attempt_id, config.task_id).ok_or_else(
+                    || WorkModelError::TaskNotFound {
+                        id: config.task_id.into(),
+                    },
+                )?;
+            let attempt = &mut item.attempts[attempt_index];
+            attempt.ensure_not_canceled()?;
+            if attempt.tasks[task_index] != reservation.written_task
+                || attempt.status != reservation.written_attempt_status
+                || attempt.pause_kind != reservation.written_attempt_pause
+                || attempt.completed_at != reservation.written_attempt_completed_at
+            {
+                return Err(WorkModelError::AttemptResumeIneligible {
+                    attempt_id: config.attempt_id.into(),
+                    reason: "Tester Task reservation changed before settlement".into(),
+                });
+            }
+            if publication.is_some()
+                && attempt.current_candidate_commit()
+                    != reservation
+                        .written_task
+                        .review_context
+                        .as_ref()
+                        .map(|context| context.candidate_commit.as_str())
+            {
+                return Err(WorkModelError::AttemptResumeIneligible {
+                    attempt_id: config.attempt_id.into(),
+                    reason: "native recheck candidate changed before settlement".into(),
+                });
+            }
+            crate::work_model::set_task_terminal(
+                &mut attempt.tasks[task_index],
+                TaskStatus::Complete,
+            );
+            attempt.artifacts.push(ArtifactRef {
+                producer_id: config.task_id.into(),
+                path: output.clone(),
             });
-        let all_complete =
-            completed_item.attempts[attempt_index].all_tasks_complete_or_approach_superseded();
-        let next_status = if all_complete {
-            AttemptStatus::Complete
-        } else {
-            AttemptStatus::Reviewing
-        };
-        // Advance only through the precedence boundary so a tester finishing after
-        // a peer took the Attempt terminal cannot overwrite it.
-        crate::work_model::transition_attempt(
-            &mut completed_item.attempts[attempt_index],
-            next_status,
-            None,
-        );
-        write_task_work_item(config.store, &completed_item)?;
-    }
-
+            if let Some(file) = &publication {
+                attempt.artifacts.push(ArtifactRef {
+                    producer_id: config.task_id.into(),
+                    path: file.path.clone(),
+                });
+            }
+            let next_status = if attempt.all_tasks_complete_or_approach_superseded() {
+                AttemptStatus::Complete
+            } else {
+                AttemptStatus::Reviewing
+            };
+            crate::work_model::transition_attempt(attempt, next_status, None);
+            Ok(())
+        },
+    )?;
     Ok(WorkTaskRunResult {
-        task_id: config.task_id.to_string(),
-        output: path_for_model(config.project_root, results_path),
+        task_id: config.task_id.into(),
+        output,
     })
 }
 

@@ -64741,7 +64741,36 @@ fn canonical_evidence_fixture_with_sources(
     extractor: Option<&str>,
     sources: &[(&str, &str)],
 ) -> (PathBuf, String, PathBuf) {
+    configured_canonical_evidence_fixture(
+        tmp,
+        work,
+        commands,
+        applicability,
+        extractor,
+        sources,
+        CanonicalEvidenceMode::Serial,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanonicalEvidenceMode {
+    Serial,
+    Permission,
+    Parallel,
+    RustHistory,
+}
+
+fn configured_canonical_evidence_fixture(
+    tmp: &TempDir,
+    work: &str,
+    commands: &[&str],
+    applicability: serde_json::Value,
+    extractor: Option<&str>,
+    sources: &[(&str, &str)],
+    mode: CanonicalEvidenceMode,
+) -> (PathBuf, String, PathBuf) {
     use fluent::work_model::{TaskKind, TaskOutput, TaskStatus, WorkItem};
+    let permission = mode == CanonicalEvidenceMode::Permission;
     let project = setup_git_project(tmp);
     for (path, source) in sources {
         fs::create_dir_all(project.join(path).parent().unwrap()).unwrap();
@@ -64755,14 +64784,22 @@ fn canonical_evidence_fixture_with_sources(
         .iter()
         .enumerate()
         .map(|(index, command)| {
-            serde_json::json!({
+            let mut definition = serde_json::json!({
                 "command": command, "test_harness": "shell-harness", "applicability": if applicability.is_array() { &applicability[index] } else { &applicability }
-            })
+            });
+            if permission && index == 0 {
+                definition["permissions"] = serde_json::json!(["process-table-read"]);
+            }
+            definition
         })
         .collect::<Vec<_>>();
     fs::write(
         project.join(".fluent/tester.yaml"),
-        serde_json::to_vec(&serde_json::json!({"commands": definitions})).unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "commands": definitions,
+            "parallel_commands": mode == CanonicalEvidenceMode::Parallel,
+        }))
+        .unwrap(),
     )
     .unwrap();
     git::run(
@@ -64800,6 +64837,41 @@ fn canonical_evidence_fixture_with_sources(
         "create candidate workspace",
     )
     .unwrap();
+    if permission {
+        let checkout = project.join(&workspace.path).canonicalize().unwrap();
+        let shown = fluent_cmd()
+            .current_dir(&checkout)
+            .args([
+                "tester",
+                "permissions",
+                "show",
+                "--candidate",
+                &candidate,
+                "--command-index",
+                "0",
+            ])
+            .assert()
+            .success();
+        let request: serde_json::Value =
+            serde_json::from_slice(&shown.get_output().stdout).unwrap();
+        fluent_cmd()
+            .current_dir(&checkout)
+            .args([
+                "tester",
+                "permissions",
+                "approve",
+                "--candidate",
+                &candidate,
+                "--command-index",
+                "0",
+                "--capability",
+                "process-table-read",
+                "--request-digest",
+                request["request_digest"].as_str().unwrap(),
+            ])
+            .assert()
+            .success();
+    }
     writer.status = TaskStatus::Complete;
     writer.output = Some(TaskOutput {
         workspace_id: workspace.id,
@@ -64816,24 +64888,72 @@ fn canonical_evidence_fixture_with_sources(
     // A canonical Tester starts only after every ordinary domain passes.
     item.add_next_review_tasks("attempt-1", fluent::review::REVIEWERS)
         .unwrap();
-    for review in item.attempts[0]
-        .tasks
-        .iter_mut()
-        .filter(|task| task.kind == TaskKind::Review)
-    {
-        review.status = TaskStatus::Complete;
-        let path = project
-            .join(&review.artifact_area.as_ref().unwrap().path)
-            .join("review.md");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, "Verdict: pass\n\n## Findings\n").unwrap();
-    }
-    let tester = item.add_final_tester_task("attempt-1").unwrap();
-    store.create_work_item(&item).unwrap();
-    let execution = fluent_cmd()
+    let tester = if work == LEGACY_RECHECK_WORK {
+        let reviews: Vec<_> = item.attempts[0]
+            .tasks
+            .iter()
+            .filter(|task| task.kind == TaskKind::Review)
+            .map(|task| task.id.clone())
+            .collect();
+        assert!(
+            !item.attempts[0]
+                .tasks
+                .iter()
+                .any(|task| task.kind == TaskKind::Tester)
+        );
+        assert!(item.merge_candidates.is_empty());
+        store.create_work_item(&item).unwrap();
+        let bin = tmp.path().join("ordinary-review-bin");
+        write_mock_claude(
+            &bin,
+            "#!/bin/sh\nprintf 'Verdict: pass\n\n## Findings\n' > review.md\n",
+        );
+        for review in &reviews {
+            fluent_cmd()
+                .current_dir(&project)
+                .env("PATH", mock_path(&bin))
+                .args(["task", "run", work, "attempt-1", review, "--no-sandbox"])
+                .assert()
+                .success();
+        }
+        let reviewed = store.read_work_item(work).unwrap();
+        assert!(reviewed.merge_candidates.is_empty());
+        assert!(reviews.iter().all(|review| {
+            reviewed.attempts[0]
+                .tasks
+                .iter()
+                .any(|task| &task.id == review && task.status == TaskStatus::Complete)
+        }));
+        store
+            .mutate_work_item(work, |item| item.add_final_tester_task("attempt-1"))
+            .unwrap()
+    } else {
+        for review in item.attempts[0]
+            .tasks
+            .iter_mut()
+            .filter(|task| task.kind == TaskKind::Review)
+        {
+            review.status = TaskStatus::Complete;
+            let path = project
+                .join(&review.artifact_area.as_ref().unwrap().path)
+                .join("review.md");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "Verdict: pass\n\n## Findings\n").unwrap();
+        }
+        let tester = item.add_final_tester_task("attempt-1").unwrap();
+        store.create_work_item(&item).unwrap();
+        tester
+    };
+    let mut command = fluent_cmd();
+    command
         .current_dir(&project)
-        .args(["task", "run", work, "attempt-1", &tester, "--no-sandbox"])
-        .assert();
+        .args(["task", "run", work, "attempt-1", &tester]);
+    if permission {
+        configure_native_permission_launcher(&mut command);
+    } else {
+        command.arg("--no-sandbox");
+    }
+    let execution = command.assert();
     if extractor.is_some_and(|source| source.contains("invalid extractor output")) {
         execution.failure().stderr(predicate::str::contains(
             "Tester harness could not produce trustworthy evidence",
@@ -64869,6 +64989,518 @@ fn canonical_evidence_fixture_with_sources(
     assert_eq!(value["commands"].as_array().unwrap().len(), commands.len());
     assert_eq!(value["candidate_commit"], candidate);
     (project, candidate, result)
+}
+
+const LEGACY_RECHECK_WORK: &str = "legacy-recheck-reviewed";
+const NATIVE_RECHECK_WORK: &str = "native-recheck-proof";
+
+#[cfg(feature = "test-support")]
+fn write_recheck_profile_launcher(launcher: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        launcher,
+        r#"#!/bin/sh
+case "$3" in
+    */fluent-recheck-inputs-*/extract-tester-results)
+        test "$(dirname "$2")" = "$4" || exit 7
+        test "$(tail -n 1 "$2")" = "(deny file-write* (subpath \"$4\"))" || exit 8 ;;
+esac
+shift 2
+exec "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn configure_native_permission_launcher(command: &mut LoggedCommand) {
+    command.env("FLUENT_TEST_HOST_SANDBOX_PREFLIGHT", "render-pass");
+}
+
+struct NativeRecheckFixture {
+    project: PathBuf,
+    source: PathBuf,
+    phase: PathBuf,
+}
+
+impl NativeRecheckFixture {
+    fn new(tmp: &TempDir) -> Self {
+        Self::with_repeated_harness(tmp, None)
+    }
+
+    fn with_repeated_harness(tmp: &TempDir, explicit: Option<bool>) -> Self {
+        Self::configured(tmp, explicit, false)
+    }
+
+    fn configured(tmp: &TempDir, explicit: Option<bool>, permission: bool) -> Self {
+        let mode = if permission {
+            CanonicalEvidenceMode::Permission
+        } else {
+            CanonicalEvidenceMode::Serial
+        };
+        Self::with_mode(tmp, explicit, mode)
+    }
+
+    fn with_mode(tmp: &TempDir, explicit: Option<bool>, mode: CanonicalEvidenceMode) -> Self {
+        Self::with_initial_phase(tmp, explicit, mode, "initial")
+    }
+
+    fn with_initial_phase(
+        tmp: &TempDir,
+        explicit: Option<bool>,
+        mode: CanonicalEvidenceMode,
+        initial_phase: &str,
+    ) -> Self {
+        let phase = tmp.path().join("phase");
+        fs::write(&phase, initial_phase).unwrap();
+        let command = format!(
+            r#"case "$(cat '{}')" in
+                initial) printf '%s\n' 'not ok tests/proof.sh::a' 'not ok tests/proof.sh::b' 'not ok tests/proof.sh::c' ;;
+                initial-large)
+                    printf '%s\n' 'not ok tests/proof.sh::a LARGE_RESULTS' 'not ok tests/proof.sh::b' 'not ok tests/proof.sh::c'
+                    ;;
+                initial-skipped-alias)
+                    printf '%s\n' 'skipped pkg::suite module::a' 'not ok tests/proof.sh::a' 'not ok tests/proof.sh::b' 'not ok tests/proof.sh::c'
+                    ;;
+                initial-unrun-alias)
+                    printf '%s\n' 'not ok tests/proof.sh::a' 'not_run pkg::suite module::a' 'not ok tests/proof.sh::b' 'not ok tests/proof.sh::c'
+                    ;;
+                partial) printf '%s\n' 'ok tests/proof.sh::a' 'not ok tests/proof.sh::b' ;;
+                invalid-index) printf '%s\n' 'ok tests/proof.sh::a' 'not ok tests/proof.sh::b INVALID' ;;
+                unrelated) printf '%s\n' 'ok tests/proof.sh::b' ;;
+                contradict)
+                    printf '%s\n' 'not ok tests/proof.sh::a' 'not ok pkg::suite module::a'
+                    ;;
+                skipped-first)
+                    printf '%s\n' 'skipped pkg::suite module::a' 'not ok tests/proof.sh::a'
+                    ;;
+                not-run-last)
+                    printf '%s\n' 'not ok tests/proof.sh::a' 'not_run pkg::suite module::a'
+                    ;;
+                conflicting)
+                    printf '%s\n' 'ok tests/proof.sh::a' 'not ok pkg::suite module::a'
+                    ;;
+                conflicting-reversed)
+                    printf '%s\n' 'not ok tests/proof.sh::a' 'ok pkg::suite module::a'
+                    ;;
+                no-verdict)
+                    printf '%s\n' 'skipped tests/proof.sh::a' 'not_run pkg::suite module::a'
+                    ;;
+                duplicate-pass)
+                    printf '%s\n' 'ok tests/proof.sh::a' 'ok pkg::suite module::a'
+                    ;;
+                restore-credit) printf '%s\n' 'ok tests/proof.sh::a' ;;
+                pass-with-skipped-alias)
+                    printf '%s\n' 'skipped pkg::suite module::a' 'ok tests/proof.sh::a' 'not ok tests/proof.sh::b'
+                    ;;
+                pass-with-unrun-alias)
+                    printf '%s\n' 'ok tests/proof.sh::a' 'not_run pkg::suite module::a' 'not ok tests/proof.sh::b'
+                    ;;
+                large-results)
+                    printf '%s\n' 'ok tests/proof.sh::a LARGE_RESULTS' 'not ok tests/proof.sh::b'
+                    ;;
+                large)
+                    python3 -c 'import sys; sys.stderr.buffer.write(b"x" * (16 * 1024 * 1024) + b"end-of-log")'
+                    printf '%s\n' 'ok tests/proof.sh::a LARGE'
+                    exit 0
+                    ;;
+            esac
+            exit 1"#,
+            phase.display()
+        );
+        let extractor = r#"#!/bin/sh
+python3 - "$1" "$0" <<'PY'
+import json, os, pathlib, sys, time
+def wait(path):
+    deadline = time.monotonic() + 12
+    while not path.exists():
+        assert time.monotonic() < deadline, path
+        time.sleep(.01)
+area = pathlib.Path(sys.argv[1])
+retry_result = os.environ.get('FIXTURE_RETRY_RESULT')
+if retry_result:
+    result = pathlib.Path(retry_result)
+    with result.with_suffix('.snapshots').open('a') as attempts:
+        print(area, file=attempts)
+    if result.is_dir():
+        result.rmdir()
+    else:
+        result.mkdir()
+barrier = os.environ.get('FIXTURE_EXTRACT_BARRIER')
+if barrier:
+    barrier = pathlib.Path(barrier)
+    barrier.with_suffix('.ready').write_text(sys.argv[2])
+    wait(barrier.with_suffix('.read'))
+tests = []
+for index, command in enumerate(json.loads((area / 'commands.json').read_text())):
+    for line in (area / command['stdout_log']).read_text().splitlines():
+        invalid = line.endswith(' INVALID')
+        if line.endswith(' LARGE_RESULTS'):
+            line = line.removesuffix(' LARGE_RESULTS')
+            for ordinal in range(16384):
+                tests.append({'id':'tests/proof.sh::' + ('x' * 1024) + str(ordinal),
+                              'test_harness':command['test_harness'], 'status':'pass'})
+        if line.endswith(' LARGE'):
+            with (area / command['stderr_log']).open('rb') as log:
+                log.seek(16 * 1024 * 1024)
+                assert log.read() == b'end-of-log'
+            line = line.removesuffix(' LARGE')
+        line = line.removesuffix(' INVALID')
+        verdict, name = line.split(' ', 1)
+        status = {'ok': 'pass', 'not': 'fail'}.get(verdict, verdict)
+        if verdict == 'not':
+            name = name.removeprefix('ok ')
+        tests.append({'id':name, 'test_harness':command['test_harness'], 'command_index':99 if invalid else index,
+                      'status':status})
+if barrier:
+    barrier.with_suffix('.consumed').touch()
+    wait(barrier.with_suffix('.finish'))
+print(json.dumps(tests))
+PY
+"#;
+        let extractor = if explicit == Some(true) {
+            extractor.to_owned()
+        } else {
+            extractor.replace(" 'command_index':99 if invalid else index,", "")
+        };
+        let mut command = command;
+        let mut other = None;
+        if mode == CanonicalEvidenceMode::RustHistory {
+            command = command.replace("tests/proof.sh::", "pkg::suite$module::");
+        }
+        if mode == CanonicalEvidenceMode::Parallel {
+            other = Some(format!(
+                "if test \"$(cat '{}')\" = initial; then printf '%s\\n' 'not ok tests/proof.sh::a'; exit 1; fi\nprintf '%s\\n' 'ok tests/proof.sh::a'",
+                phase.display()
+            ));
+            command = "printf '%s\\n' 'not ok tests/proof.sh::b'; exit 1".into();
+        }
+        let mut commands = vec![command.as_str()];
+        if let Some(other) = &other {
+            commands.insert(0, other);
+        } else if explicit.is_some() {
+            commands.insert(0, "true");
+        }
+        let mut sources = vec![("tests/proof.sh", "#!/bin/sh\n")];
+        if mode == CanonicalEvidenceMode::RustHistory {
+            sources.push((
+                "tests/suite.rs",
+                "mod module { #[test] fn a() {} #[test] fn b() {} #[test] fn c() {} }\n",
+            ));
+        }
+        let (project, _, source) = configured_canonical_evidence_fixture(
+            tmp,
+            NATIVE_RECHECK_WORK,
+            &commands,
+            serde_json::json!({}),
+            Some(&extractor),
+            &sources,
+            mode,
+        );
+        Self {
+            project,
+            source,
+            phase,
+        }
+    }
+
+    fn attempt(&self) -> fluent::work_model::Attempt {
+        WorkModelStore::new(&self.project)
+            .read_work_item(NATIVE_RECHECK_WORK)
+            .unwrap()
+            .attempts
+            .remove(0)
+    }
+
+    fn plan(&self, source: &Path) -> String {
+        let producer_id = source
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        WorkModelStore::new(&self.project)
+            .mutate_work_item(NATIVE_RECHECK_WORK, |item| {
+                item.add_failed_command_recheck_task(
+                    "attempt-1",
+                    fluent::work_model::ArtifactRef {
+                        producer_id: producer_id.into(),
+                        path: source
+                            .strip_prefix(&self.project)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .into(),
+                    },
+                )
+            })
+            .unwrap()
+    }
+
+    fn run(&self, source: &Path, phase: &str) -> (String, PathBuf) {
+        fs::write(&self.phase, phase).unwrap();
+        let id = self.plan(source);
+        let mut command = fluent_cmd();
+        command.current_dir(&self.project).args([
+            "task",
+            "run",
+            NATIVE_RECHECK_WORK,
+            "attempt-1",
+            &id,
+        ]);
+        if std::env::var_os("FIXTURE_PROOF_PERMISSION_JOURNEY").is_some() {
+            configure_native_permission_launcher(&mut command);
+        }
+        command.assert().success();
+        let area = self.project.join(fluent::work_model::work_artifact_path(
+            NATIVE_RECHECK_WORK,
+            "attempt-1",
+            &id,
+        ));
+        (id, area)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn paused_recheck(&self, phase: &str, barrier: &Path) -> (String, OwnedFixtureProcess) {
+        fs::write(&self.phase, phase).unwrap();
+        let id = self.plan(&self.source);
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("fluent"));
+        command
+            .current_dir(&self.project)
+            .env("FLUENT_NO_UPDATE_CHECK", "1")
+            .env("FLUENT_TEST_HOST_SANDBOX_PREFLIGHT", "pass")
+            .env("FLUENT_TEST_TESTER_SETTLED_BARRIER", barrier)
+            .args(["task", "run", NATIVE_RECHECK_WORK, "attempt-1", &id]);
+        let mut process = OwnedFixtureProcess::spawn_with_output(&mut command);
+        if !poll_until(std::time::Duration::from_secs(10), || {
+            barrier.with_extension("ready").is_file()
+        }) {
+            process.terminate_and_wait();
+            panic!("native recheck did not reach the settled command barrier");
+        }
+        (id, process)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn extracting_recheck(&self, barrier: &Path) -> (String, PathBuf, OwnedFixtureProcess) {
+        fs::write(&self.phase, "partial").unwrap();
+        let id = self.plan(&self.source);
+        let area = self.project.join(fluent::work_model::work_artifact_path(
+            NATIVE_RECHECK_WORK,
+            "attempt-1",
+            &id,
+        ));
+        let launcher = barrier.with_extension("launcher");
+        write_recheck_profile_launcher(&launcher);
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("fluent"));
+        command
+            .current_dir(&self.project)
+            .env("FLUENT_NO_UPDATE_CHECK", "1")
+            .env("FLUENT_TEST_HOST_SANDBOX_PREFLIGHT", "render-pass")
+            .env("FLUENT_TEST_FOCUSED_EVIDENCE_SANDBOX_EXEC", launcher)
+            .env("FIXTURE_EXTRACT_BARRIER", barrier)
+            .args(["task", "run", NATIVE_RECHECK_WORK, "attempt-1", &id]);
+        let process = OwnedFixtureProcess::spawn_with_output(&mut command);
+        assert!(poll_until(std::time::Duration::from_secs(10), || barrier
+            .with_extension("ready")
+            .is_file()));
+        (id, area, process)
+    }
+
+    fn proof(&self, id: &str) -> PathBuf {
+        let attempt = self.attempt();
+        let receipts: Vec<_> = attempt
+            .artifacts
+            .iter()
+            .filter(|artifact| {
+                artifact.producer_id == id && artifact.path.contains("/native-recheck-proofs/")
+            })
+            .collect();
+        let [receipt] = receipts.as_slice() else {
+            panic!("expected one registered native proof for {id}: {receipts:?}");
+        };
+        self.project.join(&receipt.path)
+    }
+
+    fn defects(&self, attempt: &fluent::work_model::Attempt) -> Vec<String> {
+        let view =
+            fluent::verification_assessment::assess_current_verification(&self.project, attempt)
+                .unwrap();
+        assert!(
+            view.commands
+                .iter()
+                .any(|row| row.check.is_some() && !row.satisfied),
+            "the canonical command still requires complete evidence: {view:#?}"
+        );
+        let mut defects: Vec<_> = view
+            .candidate_defects()
+            .iter()
+            .map(|row| row.diagnostics[0].rsplit("::").next().unwrap().to_owned())
+            .collect();
+        defects.sort();
+        defects
+    }
+}
+
+#[test]
+fn native_recheck_proof_binds_executed_bytes() {
+    #[cfg(feature = "test-support")]
+    {
+        let tmp = TempDir::new().unwrap();
+        let fixture = NativeRecheckFixture::new(&tmp);
+        let barrier = tmp.path().join("extract");
+        let (_, area, mut process) = fixture.extracting_recheck(&barrier);
+        let attempt = fixture.attempt();
+        let writer = attempt
+            .tasks
+            .iter()
+            .find_map(|task| task.output.as_ref())
+            .unwrap();
+        let checkout_extractor = fixture
+            .project
+            .join(&writer.workspace_path)
+            .join(".fluent/extract-tester-results");
+        let launched = PathBuf::from(fs::read_to_string(barrier.with_extension("ready")).unwrap());
+        let extractor_bytes = fs::read(&checkout_extractor).unwrap();
+        let log = area.join("commands/0-stdout.log");
+        let original = fs::read(&log).unwrap();
+        fs::write(&log, b"not ok tests/proof.sh::a\nok tests/proof.sh::b\n").unwrap();
+        fs::write(&checkout_extractor, b"#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(barrier.with_extension("read"), b"").unwrap();
+        assert!(poll_until(std::time::Duration::from_secs(10), || barrier
+            .with_extension("consumed")
+            .is_file()));
+        fs::write(&checkout_extractor, &extractor_bytes).unwrap();
+        fs::write(&log, original).unwrap();
+        fs::write(barrier.with_extension("finish"), b"").unwrap();
+        let output = process.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fixture.defects(&fixture.attempt()), ["b", "c"]);
+        assert!(!launched.starts_with(checkout_extractor.canonicalize().unwrap()));
+        assert!(launched.file_name().unwrap() == "extract-tester-results");
+    }
+    use sha2::{Digest, Sha256};
+    let tmp = TempDir::new().unwrap();
+    let fixture = NativeRecheckFixture::new(&tmp);
+    let source_bytes = fs::read(&fixture.source).unwrap();
+    let (id, area) = fixture.run(&fixture.source, "partial");
+    let path = fixture.proof(&id);
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(
+        path.file_stem().unwrap().to_str().unwrap(),
+        format!("{:x}", Sha256::digest(&bytes))
+    );
+    let proof: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        proof["source_results"]["digest"],
+        format!("sha256:{:x}", Sha256::digest(source_bytes))
+    );
+    assert!(
+        proof["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|artifact| {
+                artifact["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/tester-results.json")
+                    && artifact["digest"]
+                        == format!(
+                            "sha256:{:x}",
+                            Sha256::digest(fs::read(area.join("tester-results.json")).unwrap())
+                        )
+            })
+    );
+
+    #[cfg(feature = "test-support")]
+    {
+        let barrier = tmp.path().join("mutate-source");
+        let (second, mut process) = fixture.paused_recheck("unrelated", &barrier);
+        let area = fixture.project.join(fluent::work_model::work_artifact_path(
+            NATIVE_RECHECK_WORK,
+            "attempt-1",
+            &second,
+        ));
+        let record_path = area.join("execution.json");
+        let mut record = read_json_path(&record_path);
+        let generation = record["launch_generation"].clone();
+        let substitute = "0123456789abcdef0123456789abcdef";
+        record["launch_generation"] = serde_json::json!(substitute);
+        write_json_path(&record_path, &record);
+        fs::write(
+            area.join("execution-receipt"),
+            format!(
+                "2 {substitute} {:010}\n",
+                record["leader_pid"].as_u64().unwrap()
+            ),
+        )
+        .unwrap();
+        let original = fs::read(&fixture.source).unwrap();
+        let mut changed = original.clone();
+        changed.push(b' ');
+        fs::write(&fixture.source, changed).unwrap();
+        fs::write(barrier, b"release").unwrap();
+        let output = process.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let retained = read_json_path(&fixture.proof(&second));
+        assert_eq!(
+            retained["command_children"][0]["child"]["record"]["launch_generation"],
+            generation,
+        );
+        assert_ne!(
+            retained["extractor_child"]["record"]["launch_generation"],
+            generation,
+        );
+        assert_eq!(retained["source_results"], proof["source_results"]);
+        assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b", "c"]);
+        fs::write(&fixture.source, original).unwrap();
+        assert_eq!(fixture.defects(&fixture.attempt()), ["c"]);
+    }
+}
+
+#[test]
+fn native_recheck_proof_binds_parallel_supervisor_positions() {
+    let tmp = TempDir::new().unwrap();
+    let fixture =
+        NativeRecheckFixture::with_mode(&tmp, Some(true), CanonicalEvidenceMode::Parallel);
+    assert_eq!(fixture.defects(&fixture.attempt()), ["a", "b"]);
+    let (id, area) = fixture.run(&fixture.source, "partial");
+    let proof = read_json_path(&fixture.proof(&id));
+    assert_eq!(proof["original_command_indexes"], serde_json::json!([0, 1]));
+    let [supervisor] = proof["command_children"].as_array().unwrap().as_slice() else {
+        panic!("expected one supervisor settlement: {proof}");
+    };
+    assert_eq!(supervisor["positions"], serde_json::json!([0, 1]));
+    assert_ne!(
+        supervisor["child"]["record"]["launch_generation"],
+        proof["extractor_child"]["record"]["launch_generation"]
+    );
+    let results = read_json_path(&area.join("tester-results.json"));
+    assert_eq!(results["commands"][0]["exit_code"], 0);
+    assert_eq!(results["commands"][1]["exit_code"], 1);
+    let attempt = fixture.attempt();
+    assert_eq!(fixture.defects(&attempt), ["b"]);
+    let view =
+        fluent::verification_assessment::assess_current_verification(&fixture.project, &attempt)
+            .unwrap();
+    let passing_command = results["commands"][0]["command"].as_str().unwrap();
+    assert!(view.commands.iter().any(|row| {
+        !row.satisfied
+            && row
+                .check
+                .as_ref()
+                .is_some_and(|check| check.command == passing_command)
+    }));
 }
 
 #[test]

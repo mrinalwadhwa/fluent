@@ -46,6 +46,38 @@ pub struct FailedCommandRecheckManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeRecheckProof {
+    pub schema_version: u32,
+    pub work_item_id: String,
+    pub attempt_id: String,
+    pub task_id: String,
+    pub started_at: String,
+    pub candidate_commit: String,
+    pub source_task_id: String,
+    pub source_results: crate::work_model::BoundRecheckArtifact,
+    pub original_command_indexes: Vec<usize>,
+    pub command_children: Vec<RecheckCommandChild>,
+    pub extractor_child: crate::execution::SettledChild,
+    pub artifacts: Vec<crate::work_model::BoundRecheckArtifact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecheckCommandChild {
+    pub positions: Vec<usize>,
+    pub child: crate::execution::SettledChild,
+}
+
+impl NativeRecheckProof {
+    pub(crate) const SCHEMA_VERSION: u32 = 2;
+
+    pub(crate) fn directory(work: &str, attempt: &str) -> String {
+        crate::work_model::work_artifact_path(work, attempt, "native-recheck-proofs")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_cause: Option<CommandFailureCause>,
@@ -91,6 +123,9 @@ pub struct ProcessLeak {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestResult {
+    /// Index in this execution's ordered command results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_index: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<crate::verification_reference::NativeTestIdentity>,
     pub id: String,
@@ -232,6 +267,12 @@ pub struct TesterPlan {
     original_indexes: Vec<usize>,
 }
 
+impl TesterPlan {
+    pub(crate) fn original_indexes(&self) -> &[usize] {
+        &self.original_indexes
+    }
+}
+
 /// Read Tester configuration without creating an artifact or settlement path.
 pub fn plan(candidate_workspace: &Path) -> Result<TesterPlan> {
     let config = read_tester_config(&candidate_workspace.join(TESTER_YAML_PATH))?;
@@ -245,6 +286,7 @@ pub fn plan(candidate_workspace: &Path) -> Result<TesterPlan> {
 
 /// The sandbox profile and host-owned settlement paths prepared for one Tester run.
 pub struct TesterSandbox {
+    recheck_snapshot: Option<tempfile::TempDir>,
     parallel_commands: bool,
     profile: Option<os::SandboxProfile>,
     command_profiles: Vec<Option<os::SandboxProfile>>,
@@ -257,13 +299,57 @@ pub struct TesterSandbox {
 
 /// Canonical settlement paths created for an authorized Tester Task.
 pub struct TesterSettlement {
+    recheck: Option<TesterRecheckBoundary>,
     parallel_commands: bool,
     settlement_directories: Vec<Option<PathBuf>>,
     commands: Vec<TesterCommand>,
     original_indexes: Vec<usize>,
 }
 
+struct TesterRecheckBoundary {
+    work: PathBuf,
+    raw: PathBuf,
+    snapshot: tempfile::TempDir,
+}
+
+impl TesterSettlement {
+    pub(crate) fn protect_recheck_inputs(
+        &mut self,
+        project_root: &Path,
+        artifact_dir: &Path,
+    ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let relative = artifact_dir.strip_prefix(project_root)?;
+        let project = fs::canonicalize(project_root)?;
+        let raw = fs::canonicalize(artifact_dir)?;
+        anyhow::ensure!(
+            relative.starts_with(crate::work_model::WORK_ARTIFACTS_DIR)
+                && raw == project.join(relative),
+            "native recheck requires a canonical Work artifact directory"
+        );
+        // Keep the snapshot beside the raw Task artifacts, outside their
+        // writable subtree and the candidate workspace.
+        let parent = raw.parent().context("Tester artifacts have no parent")?;
+        let snapshot = tempfile::Builder::new()
+            .prefix("fluent-recheck-inputs-")
+            .tempdir_in(parent)?;
+        fs::set_permissions(snapshot.path(), fs::Permissions::from_mode(0o700))?;
+        self.recheck = Some(TesterRecheckBoundary {
+            work: project.join(crate::work_model::WORK_MODEL_DIR),
+            raw,
+            snapshot,
+        });
+        Ok(())
+    }
+}
+
 impl TesterSandbox {
+    pub(crate) fn recheck_snapshot(&self) -> Option<&Path> {
+        self.recheck_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.path())
+    }
+
     pub(crate) fn profile(&self) -> Option<&os::SandboxProfile> {
         self.profile.as_ref()
     }
@@ -323,12 +409,12 @@ pub fn plan_failed_commands(
 ///
 /// A recheck result contains only the commands selected from its source
 /// Tester, so its local indexes no longer refer to the full current Tester
-/// configuration. Match each failed command by its exact command text and
-/// harness, using each configured entry at most once. The ordinary
-/// `plan_failed_commands` path remains index-strict for the first recheck.
+/// configuration. Use the recorded occurrence mapping when available.
+/// Legacy sources require a unique command and harness match for each failure.
 pub(crate) fn plan_chained_failed_commands(
     candidate_workspace: &Path,
     source_results: &TesterResults,
+    source_indexes: Option<&[usize]>,
 ) -> Result<(TesterPlan, Vec<usize>)> {
     let current = read_tester_config(&candidate_workspace.join(TESTER_YAML_PATH))?;
     let failed_indexes = source_results
@@ -352,6 +438,8 @@ pub(crate) fn plan_chained_failed_commands(
             .enumerate()
             .filter(|(configured_index, configured)| {
                 !used.contains(configured_index)
+                    && source_indexes
+                        .is_none_or(|indexes| indexes.get(*index) == Some(configured_index))
                     && configured.command == source.command
                     && configured.test_harness == source.test_harness
             })
@@ -624,6 +712,7 @@ fn prepare_settlement_directories_with(
         }
     }
     Ok(TesterSettlement {
+        recheck: None,
         parallel_commands: plan.parallel_commands,
         settlement_directories,
         commands: plan.commands.clone(),
@@ -705,6 +794,7 @@ fn render_sandbox_profile_with_cache_inner(
         std::env::var_os("PATH").as_deref(),
     )?;
     let TesterSettlement {
+        recheck,
         parallel_commands,
         settlement_directories,
         commands,
@@ -734,6 +824,7 @@ fn render_sandbox_profile_with_cache_inner(
         .unwrap_or_default();
     if no_sandbox {
         return Ok(TesterSandbox {
+            recheck_snapshot: recheck.map(|boundary| boundary.snapshot),
             parallel_commands,
             profile: None,
             command_profiles: Vec::new(),
@@ -755,6 +846,7 @@ fn render_sandbox_profile_with_cache_inner(
             == Some("pass")
     {
         return Ok(TesterSandbox {
+            recheck_snapshot: recheck.map(|boundary| boundary.snapshot),
             parallel_commands,
             profile: None,
             command_profiles: Vec::new(),
@@ -828,6 +920,20 @@ fn render_sandbox_profile_with_cache_inner(
             }
         }
     }
+    if let Some(boundary) = &recheck {
+        anyhow::ensure!(
+            artifact_abs == boundary.raw,
+            "native recheck artifact directory changed before sandbox rendering"
+        );
+        for root in &writable_roots {
+            let root = fs::canonicalize(root)?;
+            anyhow::ensure!(
+                !boundary.snapshot.path().starts_with(&root),
+                "native recheck snapshot overlaps Tester write root {}",
+                root.display(),
+            );
+        }
+    }
     let rendered = if has_permission_request {
         let mut forbidden_roots = writable_roots.clone();
         forbidden_roots.push(common_git_dir.clone());
@@ -869,7 +975,20 @@ fn render_sandbox_profile_with_cache_inner(
         })
     };
     match rendered {
-        Ok((profile, command_profiles)) => {
+        Ok((mut profile, mut command_profiles)) => {
+            if let Some(boundary) = &recheck {
+                for selected in
+                    std::iter::once(&mut profile).chain(command_profiles.iter_mut().flatten())
+                {
+                    *selected = os::protect_tester_recheck_profile(
+                        selected,
+                        boundary.snapshot.path(),
+                        &boundary.work,
+                        &boundary.raw,
+                    )?;
+                }
+            }
+
             if !probe_real_profile {
                 os::preflight_profile(&profile)?;
             }
@@ -879,6 +998,7 @@ fn render_sandbox_profile_with_cache_inner(
                 }
             }
             Ok(TesterSandbox {
+                recheck_snapshot: recheck.map(|boundary| boundary.snapshot),
                 parallel_commands,
                 profile: Some(profile),
                 command_profiles,
@@ -976,6 +1096,79 @@ pub fn run_with_sandbox_profile(
     artifact_dir: &Path,
     sandbox: &TesterSandbox,
 ) -> Result<TesterOutcome> {
+    run_with_recheck_capture(candidate_workspace, artifact_dir, sandbox, None)
+}
+
+/// Collect only bytes written by this execution so later raw files cannot substitute
+/// for the command outputs or normalized result.
+pub(crate) struct RecheckCapture<'a> {
+    pub project_root: &'a Path,
+    pub candidate_commit: &'a str,
+    pub artifact_area: &'a str,
+    pub original_command_indexes: &'a [usize],
+    pub snapshot: PathBuf,
+    pub command_children: Vec<RecheckCommandChild>,
+    pub extractor_child: Option<crate::execution::SettledChild>,
+    pub artifacts: Vec<crate::work_model::BoundRecheckArtifact>,
+}
+
+impl RecheckCapture<'_> {
+    pub(crate) fn record(&mut self, path: &str, bytes: &[u8]) {
+        self.artifacts
+            .push(crate::work_model::BoundRecheckArtifact {
+                path: format!("{}/{path}", self.artifact_area),
+                digest: crate::verification_policy::digest(bytes),
+            });
+    }
+
+    fn stage_extractor(&self, extractor: &[u8]) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.snapshot.join("extract-tester-results");
+        fs::create_dir_all(self.snapshot.join("commands"))?;
+        crate::tester_permissions::write_command_artifact(&path, extractor)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500))?;
+        for binding in &self.artifacts {
+            let name = binding
+                .path
+                .strip_prefix(self.artifact_area)
+                .and_then(|path| path.strip_prefix('/'))
+                .context("invalid recheck input path")?;
+            let destination = self.snapshot.join(name);
+            let digest = if crate::managed_artifact::is_recheck_command_log(name) {
+                crate::managed_artifact::stream_command_log(
+                    self.project_root,
+                    &binding.path,
+                    fs::File::create_new(destination)?,
+                )?
+            } else {
+                let (actual, bytes) = crate::managed_artifact::bound_recovery_artifact(
+                    self.project_root,
+                    &binding.path,
+                )?;
+                anyhow::ensure!(
+                    actual == *binding,
+                    "native recheck input changed: {}",
+                    binding.path
+                );
+                fs::write(destination, bytes)?;
+                continue;
+            };
+            anyhow::ensure!(
+                digest == binding.digest,
+                "native recheck input changed: {}",
+                binding.path
+            );
+        }
+        Ok(path)
+    }
+}
+
+pub(crate) fn run_with_recheck_capture(
+    candidate_workspace: &Path,
+    artifact_dir: &Path,
+    sandbox: &TesterSandbox,
+    capture: Option<&mut RecheckCapture<'_>>,
+) -> Result<TesterOutcome> {
     run_with_prepared_sandbox_profile_and_collector(
         candidate_workspace,
         artifact_dir,
@@ -990,6 +1183,7 @@ pub fn run_with_sandbox_profile(
         &sandbox.launch_env,
         &HostProcessInventoryCollector,
         sandbox.parallel_commands,
+        capture,
     )
 }
 
@@ -1004,6 +1198,7 @@ fn run_with_prepared_sandbox_profile_and_collector(
     launch_env: &[(String, String)],
     collector: &dyn ProcessInventoryCollector,
     parallel_commands: bool,
+    mut capture: Option<&mut RecheckCapture<'_>>,
 ) -> Result<TesterOutcome> {
     validate_parallel_commands(parallel_commands, commands)?;
     record_test_boundary(sandbox_profile.is_some());
@@ -1037,7 +1232,21 @@ fn run_with_prepared_sandbox_profile_and_collector(
     }
 
     use sha2::{Digest, Sha256};
-    let configured = read_tester_config(&candidate_workspace.join(TESTER_YAML_PATH))?;
+    let config_bytes = fs::read(candidate_workspace.join(TESTER_YAML_PATH))?;
+    let configured = parse_tester_config(&config_bytes)?;
+    if let Some(capture) = &capture {
+        let indexes = capture.original_command_indexes;
+        anyhow::ensure!(
+            configured.parallel_commands == parallel_commands
+                && indexes.len() == commands.len()
+                && indexes
+                    .iter()
+                    .zip(commands)
+                    .all(|(&index, command)| { configured.commands.get(index) == Some(command) }),
+            "Tester configuration changed before native recheck launch"
+        );
+    }
+    let extractor_bytes = fs::read(&extractor_path)?;
     let has_permission_request = commands
         .iter()
         .any(|command| !command.permissions.is_empty());
@@ -1071,11 +1280,8 @@ fn run_with_prepared_sandbox_profile_and_collector(
             })
             .collect::<Result<Vec<_>>>()?,
         schema_version: if has_permission_request { 2 } else { 1 },
-        config_digest: format!(
-            "sha256:{:x}",
-            Sha256::digest(fs::read(candidate_workspace.join(TESTER_YAML_PATH))?)
-        ),
-        extractor_digest: format!("sha256:{:x}", Sha256::digest(fs::read(&extractor_path)?)),
+        config_digest: format!("sha256:{:x}", Sha256::digest(&config_bytes)),
+        extractor_digest: format!("sha256:{:x}", Sha256::digest(&extractor_bytes)),
         full_run: configured.commands == commands,
         commands: commands.to_vec(),
         original_command_indexes: if has_permission_request {
@@ -1115,6 +1321,7 @@ fn run_with_prepared_sandbox_profile_and_collector(
             &manifest.environment,
             launch_env,
             collector,
+            capture.as_deref_mut(),
         );
         let error = match execution {
             Ok((results, error)) => {
@@ -1147,17 +1354,16 @@ fn run_with_prepared_sandbox_profile_and_collector(
             {
                 let stdout_log = format!("commands/{index}-stdout.log");
                 let stderr_log = format!("commands/{index}-stderr.log");
-                crate::tester_permissions::write_command_artifact(
-                    &artifact_dir.join(&stdout_log),
-                    b"",
-                )?;
-                crate::tester_permissions::write_command_artifact(
-                &artifact_dir.join(&stderr_log),
-                format!(
+                let stderr = format!(
                     "Required {fact}={required}, observed {observed}; prerequisite prevented execution.\n"
-                )
-                .as_bytes(),
-            )?;
+                );
+                write_run_output(artifact_dir, &stdout_log, b"", capture.as_deref_mut())?;
+                write_run_output(
+                    artifact_dir,
+                    &stderr_log,
+                    stderr.as_bytes(),
+                    capture.as_deref_mut(),
+                )?;
                 command_results.push(CommandResult {
                     failure_cause: Some(CommandFailureCause::UnmetPrerequisite {
                         fact,
@@ -1223,6 +1429,7 @@ fn run_with_prepared_sandbox_profile_and_collector(
                 settlement
                     .as_ref()
                     .map(|settlement| settlement.directory.as_path()),
+                capture.as_deref_mut(),
             );
             let mut result = match execution {
                 Ok(result) => result,
@@ -1306,13 +1513,42 @@ fn run_with_prepared_sandbox_profile_and_collector(
         );
     }
 
-    let (tests, summary) = match extract_and_normalize(
-        candidate_workspace,
-        &extractor_path,
-        artifact_dir,
-        sandbox_profile,
-        launch_env,
-    ) {
+    let staged_extractor = if let Some(capture) = capture.as_deref_mut() {
+        capture.record(
+            "canonical-run.json",
+            &serde_json::to_vec_pretty(&settled_manifest(&manifest, &command_results))?,
+        );
+        capture.record(
+            "commands.json",
+            &serde_json::to_vec_pretty(&command_results)?,
+        );
+        Some(capture.stage_extractor(&extractor_bytes)?)
+    } else {
+        None
+    };
+    let extraction = if let (Some(capture), Some(extractor)) =
+        (capture.as_deref_mut(), staged_extractor.as_ref())
+    {
+        run_extractor(
+            candidate_workspace,
+            extractor,
+            &capture.snapshot,
+            artifact_dir,
+            sandbox_profile,
+            launch_env,
+            Some(&mut capture.extractor_child),
+        )
+        .and_then(normalize_tests)
+    } else {
+        extract_and_normalize(
+            candidate_workspace,
+            &extractor_path,
+            artifact_dir,
+            sandbox_profile,
+            launch_env,
+        )
+    };
+    let (tests, summary) = match extraction {
         Ok(normalized) => normalized,
         Err(error) => {
             let (kind, message) =
@@ -1335,14 +1571,21 @@ fn run_with_prepared_sandbox_profile_and_collector(
     };
 
     let results = TesterResults {
-        candidate_commit: None,
+        candidate_commit: capture
+            .as_ref()
+            .map(|capture| capture.candidate_commit.to_owned()),
         commands: command_results,
         tests,
         summary,
         error: None,
     };
 
-    write_results(artifact_dir, &results)?;
+    if let Some(capture) = capture {
+        let bytes = serde_json::to_vec_pretty(&results)?;
+        write_run_output(artifact_dir, "tester-results.json", &bytes, Some(capture))?;
+    } else {
+        write_results(artifact_dir, &results)?;
+    }
     Ok(
         if results.summary.fail == 0
             && !(parallel_commands
@@ -1393,6 +1636,7 @@ fn run_with_sandbox_profile_and_collector(
         &[],
         collector,
         plan.parallel_commands,
+        None,
     )
 }
 
@@ -1418,25 +1662,42 @@ fn publish_command_records(
     manifest: Option<&CanonicalRunManifest>,
 ) -> Result<()> {
     if let Some(manifest) = manifest {
-        let mut manifest = manifest.clone();
-        if manifest.schema_version == 2 {
-            manifest.permission_receipts = (0..manifest.commands.len())
-                .map(|index| {
-                    commands
-                        .get(index)
-                        .and_then(|result| result.permission_receipt_id.clone())
-                })
-                .collect();
-            crate::tester_permissions::write_command_artifact(
-                &artifact_dir.join("canonical-run.json"),
-                &serde_json::to_vec_pretty(&manifest)?,
-            )?;
-        }
+        let manifest = settled_manifest(manifest, commands);
+        crate::tester_permissions::write_command_artifact(
+            &artifact_dir.join("canonical-run.json"),
+            &serde_json::to_vec_pretty(&manifest)?,
+        )?;
     }
     crate::tester_permissions::write_command_artifact(
         &artifact_dir.join("commands.json"),
         &serde_json::to_vec_pretty(commands)?,
     )
+}
+
+fn settled_manifest(
+    manifest: &CanonicalRunManifest,
+    commands: &[CommandResult],
+) -> CanonicalRunManifest {
+    let mut manifest = manifest.clone();
+    if manifest.schema_version == 2 {
+        for (receipt, result) in manifest.permission_receipts.iter_mut().zip(commands) {
+            *receipt = result.permission_receipt_id.clone();
+        }
+    }
+    manifest
+}
+
+fn write_run_output(
+    artifact_dir: &Path,
+    path: &str,
+    bytes: &[u8],
+    capture: Option<&mut RecheckCapture<'_>>,
+) -> Result<()> {
+    crate::tester_permissions::write_command_artifact(&artifact_dir.join(path), bytes)?;
+    if let Some(capture) = capture {
+        capture.record(path, bytes);
+    }
+    Ok(())
 }
 
 pub(crate) fn persist_harness_error(
@@ -1554,9 +1815,15 @@ fn extract_and_normalize(
         candidate_workspace,
         extractor_path,
         artifact_dir,
+        artifact_dir,
         sandbox_profile,
         launch_env,
+        None,
     )?;
+    normalize_tests(tests)
+}
+
+fn normalize_tests(tests: Vec<TestResult>) -> Result<(Vec<TestResult>, Summary)> {
     let duplicate_ids = find_duplicate_ids(&tests);
     if !duplicate_ids.is_empty() {
         return Err(NormalizationError {
@@ -1588,10 +1855,12 @@ fn extract_and_normalize(
 }
 
 pub(crate) fn read_tester_config(path: &Path) -> Result<TesterConfig> {
-    let content =
-        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let config: TesterConfig =
-        serde_yaml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
+    let content = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_tester_config(&content).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn parse_tester_config(bytes: &[u8]) -> Result<TesterConfig> {
+    let config: TesterConfig = serde_yaml::from_slice(bytes)?;
     validate_parallel_commands(config.parallel_commands, &config.commands)?;
     if config.commands.is_empty() {
         anyhow::bail!("tester.yaml declares no commands");
@@ -1653,6 +1922,7 @@ fn run_parallel_commands(
     environment: &[std::collections::BTreeMap<String, String>],
     launch_env: &[(String, String)],
     collector: &dyn ProcessInventoryCollector,
+    mut capture: Option<&mut RecheckCapture<'_>>,
 ) -> Result<(Vec<CommandResult>, Option<String>)> {
     use crate::tester_supervisor::{CommandRequest, Request};
     use std::collections::BTreeMap;
@@ -1719,8 +1989,19 @@ fn run_parallel_commands(
         for (key, value) in launch_env {
             supervisor.env(key, value);
         }
-        match crate::execution::output(&mut supervisor, &artifact.join("transcript.jsonl")) {
-            Ok(output) => {
+        match crate::execution::capture_output(
+            &mut supervisor,
+            &artifact.join("transcript.jsonl"),
+            || Ok(()),
+            capture.is_some(),
+        ) {
+            Ok((output, settled)) => {
+                if let (Some(capture), Some(child)) = (capture.as_deref_mut(), settled) {
+                    capture.command_children.push(RecheckCommandChild {
+                        positions: eligible.iter().copied().collect(),
+                        child,
+                    });
+                }
                 crate::tester_permissions::write_command_artifact(
                     &artifact.join("supervisor-stderr.log"),
                     &output.stderr,
@@ -1783,13 +2064,17 @@ fn run_parallel_commands(
                 b"Tester supervisor did not prove this command's result\n".to_vec(),
             )
         };
-        crate::tester_permissions::write_command_artifact(
-            &artifact.join(&result.stdout_log),
+        write_run_output(
+            artifact,
+            &result.stdout_log,
             &stdout,
+            capture.as_deref_mut(),
         )?;
-        crate::tester_permissions::write_command_artifact(
-            &artifact.join(&result.stderr_log),
+        write_run_output(
+            artifact,
+            &result.stderr_log,
             &stderr,
+            capture.as_deref_mut(),
         )?;
         if let Some(settlement) = settlements.remove(&index) {
             match settlement.new_processes(collector) {
@@ -1829,9 +2114,13 @@ fn run_command(
     admission: Option<(&str, usize)>,
     launch_env: &[(String, String)],
     settlement_directory: Option<&Path>,
+    mut capture: Option<&mut RecheckCapture<'_>>,
 ) -> Result<CommandResult> {
-    let stdout_path = commands_dir.join(format!("{index}-stdout.log"));
-    let stderr_path = commands_dir.join(format!("{index}-stderr.log"));
+    let artifact_dir = commands_dir
+        .parent()
+        .context("Tester command has no artifact area")?;
+    let stdout_log = format!("commands/{index}-stdout.log");
+    let stderr_log = format!("commands/{index}-stderr.log");
 
     let start = Instant::now();
     let mut process = if let Some(profile) = sandbox_profile {
@@ -1852,25 +2141,33 @@ fn run_command(
             .env("TMPDIR", directory)
             .env("FLUENT_RELEASE_TEST_ROOTS", directory);
     }
-    let transcript = commands_dir
-        .parent()
-        .context("Tester command has no artifact area")?
-        .join("transcript.jsonl");
+    let transcript = artifact_dir.join("transcript.jsonl");
     let mut applied_authority = None;
-    let output = crate::execution::output_with_launch_guard(&mut process, &transcript, || {
-        admission
-            .map(|(candidate, original_index)| {
-                let admitted = crate::tester_permissions::begin_launch_admission(
-                    working_dir,
-                    candidate,
-                    original_index,
-                )?;
-                applied_authority = Some(admitted.authority.clone());
-                Ok(admitted)
-            })
-            .transpose()
-    })
+    let (output, settled) = crate::execution::capture_output(
+        &mut process,
+        &transcript,
+        || {
+            admission
+                .map(|(candidate, original_index)| {
+                    let admitted = crate::tester_permissions::begin_launch_admission(
+                        working_dir,
+                        candidate,
+                        original_index,
+                    )?;
+                    applied_authority = Some(admitted.authority.clone());
+                    Ok(admitted)
+                })
+                .transpose()
+        },
+        capture.is_some(),
+    )
     .with_context(|| format!("spawning Tester command: {command}"))?;
+    if let (Some(capture), Some(child)) = (capture.as_deref_mut(), settled) {
+        capture.command_children.push(RecheckCommandChild {
+            positions: vec![index],
+            child,
+        });
+    }
     let duration = start.elapsed();
 
     // Cancellation fixtures hold the gap after the first child settles without
@@ -1891,8 +2188,18 @@ fn run_command(
         }
     }
 
-    crate::tester_permissions::write_command_artifact(&stdout_path, &output.stdout)?;
-    crate::tester_permissions::write_command_artifact(&stderr_path, &output.stderr)?;
+    write_run_output(
+        artifact_dir,
+        &stdout_log,
+        &output.stdout,
+        capture.as_deref_mut(),
+    )?;
+    write_run_output(
+        artifact_dir,
+        &stderr_log,
+        &output.stderr,
+        capture.as_deref_mut(),
+    )?;
 
     let exit_code = output.status.code().unwrap_or(-1);
 
@@ -1900,7 +2207,7 @@ fn run_command(
         let profile =
             sandbox_profile.context("permission-bearing command lacks a sandbox profile")?;
         let name = format!("commands/{index}-permission-receipt.json");
-        let receipt_id = crate::tester_permissions::record_applied_authority(
+        let (receipt_id, receipt_bytes) = crate::tester_permissions::record_applied_authority(
             &authority,
             &profile.path,
             exit_code,
@@ -1908,13 +2215,13 @@ fn run_command(
             &output.stderr,
             &commands_dir.join(format!("{index}-permission-receipt.json")),
         )?;
+        if let Some(capture) = capture {
+            capture.record(&name, &receipt_bytes);
+        }
         (Some(name), Some(receipt_id))
     } else {
         (None, None)
     };
-
-    let stdout_log = format!("commands/{index}-stdout.log");
-    let stderr_log = format!("commands/{index}-stderr.log");
 
     Ok(CommandResult {
         failure_cause: (exit_code != 0).then_some(CommandFailureCause::Unclassified),
@@ -1953,25 +2260,35 @@ fn bind_tester_child_to_workspace(command: &mut Command, working_dir: &Path) {
 fn run_extractor(
     candidate_workspace: &Path,
     extractor_path: &Path,
+    inputs: &Path,
     artifact_dir: &Path,
     sandbox_profile: Option<&os::SandboxProfile>,
     launch_env: &[(String, String)],
+    child: Option<&mut Option<crate::execution::SettledChild>>,
 ) -> Result<Vec<TestResult>> {
     let mut command = if let Some(profile) = sandbox_profile {
         let mut command = os::command_under_profile(profile, extractor_path);
-        command.arg(artifact_dir);
+        command.arg(inputs);
         command
     } else {
         let mut command = Command::new(extractor_path);
-        command.arg(artifact_dir);
+        command.arg(inputs);
         command
     };
     bind_tester_child_to_workspace(&mut command, candidate_workspace);
     for (key, value) in launch_env {
         command.env(key, value);
     }
-    let output = crate::execution::output(&mut command, &artifact_dir.join("transcript.jsonl"))
-        .with_context(|| format!("running {}", extractor_path.display()))?;
+    let transcript = artifact_dir.join("transcript.jsonl");
+    let output = if let Some(child) = child {
+        let (output, settled) =
+            crate::execution::capture_output(&mut command, &transcript, || Ok(()), true)?;
+        *child = settled;
+        Ok(output)
+    } else {
+        crate::execution::output(&mut command, &transcript)
+    }
+    .with_context(|| format!("running {}", extractor_path.display()))?;
 
     if !output.status.success() {
         let stderr_tail = String::from_utf8_lossy(&output.stderr);
@@ -2143,6 +2460,7 @@ mod tests {
             None,
             &[],
             None,
+            None,
         );
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"original");
@@ -2199,6 +2517,7 @@ mod tests {
             &[],
             &HostProcessInventoryCollector,
             false,
+            None,
         )
         .expect_err("a requested command needs its own profile");
         assert!(error.to_string().contains("per-command profiles"));
@@ -2231,6 +2550,7 @@ mod tests {
             &[],
             &HostProcessInventoryCollector,
             false,
+            None,
         )
         .expect_err("a requested command needs its pinned request identity");
         assert!(error.to_string().contains("admission identity"));
@@ -3230,6 +3550,7 @@ print(json.dumps(records))
             &[],
             &collector,
             false,
+            None,
         )
         .unwrap();
 
@@ -3321,8 +3642,18 @@ print(json.dumps(records))
         };
 
         let (plan, local_indexes) =
-            plan_chained_failed_commands(workspace.path(), &source).unwrap();
+            plan_chained_failed_commands(workspace.path(), &source, None).unwrap();
 
+        assert_eq!(local_indexes, vec![0]);
+        assert_eq!(plan.original_indexes, vec![1]);
+
+        write_tester_yaml(
+            workspace.path(),
+            "commands:\n  - command: second\n    test_harness: shell\n  - command: second\n    test_harness: shell\n",
+        );
+        assert!(plan_chained_failed_commands(workspace.path(), &source, None).is_err());
+        let (plan, local_indexes) =
+            plan_chained_failed_commands(workspace.path(), &source, Some(&[1])).unwrap();
         assert_eq!(local_indexes, vec![0]);
         assert_eq!(plan.original_indexes, vec![1]);
     }
@@ -4376,6 +4707,7 @@ echo '[{"id": "my_test", "test_harness": "cargo-nextest", "status": "pass", "dur
         };
         assert!(results.needs_failure_diagnosis());
         results.tests.push(TestResult {
+            command_index: None,
             identity: None,
             id: "assertion".into(),
             test_harness: "shell-harness".into(),

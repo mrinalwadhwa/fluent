@@ -464,7 +464,7 @@ pub(crate) fn record_applied_authority(
     stdout: &[u8],
     stderr: &[u8],
     artifact: &Path,
-) -> Result<String> {
+) -> Result<(String, Vec<u8>)> {
     let profile_bytes = fs::read(profile)?;
     ensure!(
         profile_bytes
@@ -506,11 +506,12 @@ pub(crate) fn record_applied_authority(
     protected.as_file().sync_all()?;
     let (_, protected_path) = protected.keep()?;
     write_command_artifact(artifact, &bytes)?;
-    Ok(protected_path
+    let id = protected_path
         .file_name()
         .context("protected permission receipt has no name")?
         .to_string_lossy()
-        .into_owned())
+        .into_owned();
+    Ok((id, bytes))
 }
 
 pub(crate) fn write_command_artifact(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -631,6 +632,7 @@ pub(crate) fn validate_manifest_permissions(
         manifest,
         results,
         read,
+        None,
         store_root,
     )
 }
@@ -640,6 +642,7 @@ fn validate_manifest_permissions_with_authority(
     manifest: &tester::CanonicalRunManifest,
     results: &tester::TesterResults,
     mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+    log_digest: Option<&dyn Fn(&str) -> Result<String>>,
     authority: impl Fn() -> Result<PathBuf>,
 ) -> Result<()> {
     let requests_permission = manifest
@@ -696,8 +699,12 @@ fn validate_manifest_permissions_with_authority(
             "permission receipt identity differs from the command result"
         );
         let copy = read(&format!("commands/{index}-permission-receipt.json"))?;
-        let stdout = read(&format!("commands/{index}-stdout.log"))?;
-        let stderr = read(&format!("commands/{index}-stderr.log"))?;
+        let mut digest_log = |name: &str| match log_digest {
+            Some(verified) => verified(name),
+            None => Ok(digest(&read(name)?)),
+        };
+        let stdout_digest = digest_log(&format!("commands/{index}-stdout.log"))?;
+        let stderr_digest = digest_log(&format!("commands/{index}-stderr.log"))?;
         validate_applied_receipt_at(
             &authority()?,
             receipt_id,
@@ -707,8 +714,7 @@ fn validate_manifest_permissions_with_authority(
             &manifest.config_digest,
             &manifest.extractor_digest,
             result,
-            &stdout,
-            &stderr,
+            (&stdout_digest, &stderr_digest),
         )?;
     }
     Ok(())
@@ -723,6 +729,7 @@ pub(crate) fn validate_recheck_permissions(
     indexes: &[usize],
     results: &tester::TesterResults,
     read: impl FnMut(&str) -> Result<Vec<u8>>,
+    log_digest: Option<&dyn Fn(&str) -> Result<String>>,
 ) -> Result<()> {
     ensure!(
         execution.config_digest == source.config_digest
@@ -736,7 +743,14 @@ pub(crate) fn validate_recheck_permissions(
                 .all(|(command, index)| source.commands.get(*index) == Some(command)),
         "recheck permission identity differs from the configured command"
     );
-    validate_manifest_permissions(candidate_commit, execution, results, read)
+    validate_manifest_permissions_with_authority(
+        candidate_commit,
+        execution,
+        results,
+        read,
+        log_digest,
+        store_root,
+    )
 }
 
 /// Require a full capability run matching the independently resolved configuration.
@@ -775,8 +789,7 @@ fn validate_applied_receipt_at(
     config_digest: &str,
     extractor_digest: &str,
     result: &tester::CommandResult,
-    stdout: &[u8],
-    stderr: &[u8],
+    log_digests: (&str, &str),
 ) -> Result<()> {
     let receipt = read_verified_receipt_at(root, receipt_id, artifact_copy)?;
     validate_receipt_claims(
@@ -786,8 +799,7 @@ fn validate_applied_receipt_at(
         config_digest,
         extractor_digest,
         result,
-        stdout,
-        stderr,
+        log_digests,
     )?;
     let records = read_records(root, &receipt.request_digest)?;
     let record = records
@@ -822,8 +834,7 @@ fn validate_receipt_claims(
     config_digest: &str,
     extractor_digest: &str,
     result: &tester::CommandResult,
-    stdout: &[u8],
-    stderr: &[u8],
+    log_digests: (&str, &str),
 ) -> Result<()> {
     ensure!(
         cfg!(target_os = "macos")
@@ -841,8 +852,8 @@ fn validate_receipt_claims(
     );
     ensure!(
         receipt.exit_code == result.exit_code
-            && receipt.stdout_digest == digest(stdout)
-            && receipt.stderr_digest == digest(stderr),
+            && receipt.stdout_digest == log_digests.0
+            && receipt.stderr_digest == log_digests.1,
         "permission receipt differs from settled command output"
     );
     Ok(())
@@ -1114,8 +1125,7 @@ mod receipt_tests {
                 "sha256:config",
                 "sha256:extractor",
                 &result,
-                b"ok",
-                b""
+                (&digest(b"ok"), &digest(b""))
             )
             .is_err()
         );
@@ -1129,8 +1139,7 @@ mod receipt_tests {
                     "sha256:config",
                     "sha256:extractor",
                     &result,
-                    b"ok",
-                    b""
+                    (&digest(b"ok"), &digest(b""))
                 )
                 .is_ok()
             );
@@ -1143,8 +1152,7 @@ mod receipt_tests {
                 "sha256:config",
                 "sha256:extractor",
                 &result,
-                b"changed",
-                b""
+                (&digest(b"changed"), &digest(b""))
             )
             .is_err()
         );
@@ -1208,8 +1216,7 @@ mod receipt_tests {
                 "sha256:config",
                 "sha256:extractor",
                 &result,
-                b"ok",
-                b""
+                (&digest(b"ok"), &digest(b""))
             )
             .is_ok()
         );
@@ -1223,8 +1230,7 @@ mod receipt_tests {
                 "sha256:config",
                 "sha256:extractor",
                 &result,
-                b"ok",
-                b""
+                (&digest(b"ok"), &digest(b""))
             )
             .is_err()
         );
@@ -1238,8 +1244,7 @@ mod receipt_tests {
                 "sha256:config",
                 "sha256:extractor",
                 &result,
-                b"ok",
-                b""
+                (&digest(b"ok"), &digest(b""))
             )
             .is_err()
         );
@@ -1277,6 +1282,7 @@ mod receipt_tests {
                         _ => panic!("unexpected artifact {name}"),
                     })
                 },
+                None,
                 || Ok(root.clone()),
             )
         };
@@ -1291,7 +1297,8 @@ mod receipt_tests {
                 &replacement,
                 &[0],
                 &results,
-                |_| panic!("a missing receipt must fail before reading artifacts")
+                |_| panic!("a missing receipt must fail before reading artifacts"),
+                None,
             )
             .is_err()
         );
@@ -1303,7 +1310,8 @@ mod receipt_tests {
                 &replacement,
                 &[0],
                 &results,
-                |_| panic!("a changed command index must fail before reading artifacts")
+                |_| panic!("a changed command index must fail before reading artifacts"),
+                None,
             )
             .is_err()
         );
@@ -1350,8 +1358,7 @@ mod receipt_tests {
                 "sha256:config",
                 "sha256:extractor",
                 &result,
-                b"ok",
-                b""
+                (&digest(b"ok"), &digest(b""))
             )
             .is_err()
         );

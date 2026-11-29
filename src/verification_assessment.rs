@@ -1,5 +1,8 @@
 //! Assess current verification facts without scheduling or publishing state.
+mod native_recheck;
 use crate::check_applicability::resolve_check_applicability;
+use crate::managed_artifact::read_bound_tester_results;
+pub(crate) use crate::managed_artifact::{bound_recovery_artifact, validate_managed_file_path};
 use crate::work_model::{
     ArtifactRef, EvidenceDocument, EvidenceRecovery, EvidenceRecoveryState, EvidenceResult, Task,
     TaskKind, TaskStatus,
@@ -7,8 +10,10 @@ use crate::work_model::{
 use crate::{review, work_model};
 use anyhow::{Context, Result, bail};
 use chrono::DateTime;
+pub(crate) use native_recheck::registered_indexes as registered_native_recheck_indexes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -139,7 +144,7 @@ pub(crate) fn assess_landed_tester_history(
     let area = path
         .strip_suffix("/tester-results.json")
         .ok_or_else(|| anyhow::anyhow!("Tester artifact path is invalid"))?;
-    let (_, bytes) = crate::verification_assessment::bound_recovery_artifact(root, &path)?;
+    let (_, bytes) = read_bound_tester_results(root, &path)?;
     let results: crate::tester::TesterResults = serde_json::from_slice(&bytes)?;
     let manifest_path = format!("{area}/canonical-run.json");
     let (_, manifest_bytes) =
@@ -190,8 +195,7 @@ pub(crate) fn assess_landed_tester_history(
             .any(|command| command.exit_code != 0)
     {
         if let Some(baseline) = baseline_path {
-            let (_, bytes) =
-                crate::verification_assessment::bound_recovery_artifact(root, baseline)?;
+            let (_, bytes) = read_bound_tester_results(root, baseline)?;
             let baseline_results: crate::tester::TesterResults = serde_json::from_slice(&bytes)?;
             anyhow::ensure!(
                 baseline_results.error.is_none(),
@@ -404,43 +408,6 @@ pub(crate) fn committed_object_repository(
     Ok(workspace)
 }
 
-pub(crate) fn validate_managed_file_path(project_root: &Path, relative: &str) -> Result<PathBuf> {
-    let relative_path = Path::new(relative);
-    let managed_root = Path::new(".fluent/work/artifacts");
-    if relative_path.components().collect::<PathBuf>().as_os_str() != relative_path.as_os_str()
-        || relative_path.as_os_str().is_empty()
-        || relative_path.is_absolute()
-        || !relative_path.starts_with(managed_root)
-    {
-        bail!("artifact path must stay under the managed artifact root");
-    }
-    let components = relative_path.components().collect::<Vec<_>>();
-    if components.len() <= managed_root.components().count()
-        || components
-            .iter()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        bail!("artifact path must use normal managed components");
-    }
-    let full_path = project_root.join(relative_path);
-    let mut current = project_root.to_path_buf();
-    for (index, component) in components.iter().enumerate() {
-        let Component::Normal(part) = component else {
-            unreachable!("validated artifact component");
-        };
-        current.push(part);
-        let metadata = fs::symlink_metadata(&current)?;
-        if metadata.file_type().is_symlink() {
-            bail!("artifact path must not traverse a symlink");
-        }
-        let is_last = index + 1 == components.len();
-        if (is_last && !metadata.is_file()) || (!is_last && !metadata.is_dir()) {
-            bail!("artifact path has an invalid file type");
-        }
-    }
-    Ok(full_path)
-}
-
 pub(crate) fn parse_evidence_document(bytes: &[u8]) -> Result<EvidenceDocument> {
     if bytes.is_empty() || bytes.len() > MAX_EVIDENCE_BYTES {
         bail!("evidence document must be between 1 and {MAX_EVIDENCE_BYTES} bytes");
@@ -479,6 +446,9 @@ pub(crate) fn review_artifact_path(task: &Task) -> Option<String> {
 pub(crate) struct CanonicalCheckAssessment {
     pub config_digest: String,
     pub results_path: PathBuf,
+    results_binding: work_model::BoundRecheckArtifact,
+    results: crate::tester::TesterResults,
+    native_recheck_credits: native_recheck::Credits,
     pub checks: Vec<work_model::RequiredCheck>,
     pub outstanding: Vec<usize>,
     pub requested: Vec<UnresolvedReviewCheck>,
@@ -511,25 +481,6 @@ impl CanonicalCheckAssessment {
     pub fn is_satisfied(&self) -> bool {
         self.outstanding.is_empty() && self.blockers.is_empty() && self.defects.is_empty()
     }
-}
-
-pub(crate) fn bound_recovery_artifact(
-    project_root: &Path,
-    path: &str,
-) -> Result<(work_model::BoundRecheckArtifact, Vec<u8>)> {
-    let resolved = validate_managed_file_path(project_root, path)?;
-    anyhow::ensure!(
-        fs::metadata(&resolved)?.len() <= 16 * MAX_EVIDENCE_BYTES as u64,
-        "verification artifact exceeds the bounded read limit: {path}"
-    );
-    let bytes = fs::read(resolved)?;
-    Ok((
-        work_model::BoundRecheckArtifact {
-            path: path.to_string(),
-            digest: format!("sha256:{:x}", Sha256::digest(&bytes)),
-        },
-        bytes,
-    ))
 }
 
 /// Select by candidate and configured command position; Task identities only
@@ -604,7 +555,7 @@ fn assess_canonical_checks_at(
         "Tester artifact area is not canonical"
     );
     let (results_ref, result_bytes) =
-        bound_recovery_artifact(project_root, &format!("{area}/tester-results.json"))?;
+        read_bound_tester_results(project_root, &format!("{area}/tester-results.json"))?;
     let results: crate::tester::TesterResults = serde_json::from_slice(&result_bytes)?;
     anyhow::ensure!(
         results.candidate_commit.as_deref() == Some(candidate_commit),
@@ -622,7 +573,7 @@ fn assess_canonical_checks_at(
     );
     let baseline = match fs::symlink_metadata(project_root.join(&baseline_path)) {
         Ok(_) => {
-            let (binding, bytes) = bound_recovery_artifact(project_root, &baseline_path)?;
+            let (binding, bytes) = read_bound_tester_results(project_root, &baseline_path)?;
             serde_json::from_slice::<crate::tester::TesterResults>(&bytes)
                 .ok()
                 .map(|results| (binding, results))
@@ -961,7 +912,26 @@ fn assess_canonical_checks_at(
         .iter()
         .map(|command| (command.command.as_str(), command.test_harness.as_str()))
         .collect::<Vec<_>>();
-    for test in results.tests.iter().filter(|test| test.status == "fail") {
+    let native_recheck_credits = if blockers.is_empty() {
+        native_recheck::credits(
+            project_root,
+            attempt,
+            tester,
+            &manifest,
+            &results_ref,
+            &results,
+            &checks,
+            now,
+        )
+    } else {
+        native_recheck::Credits::new()
+    };
+    for (test_index, test) in results
+        .tests
+        .iter()
+        .enumerate()
+        .filter(|(_, test)| test.status == "fail")
+    {
         let covered = failed_test_covered_by_accepted_command(&command_identities, &accepted, test);
         let preexisting = baseline_results.is_some_and(|baseline| {
             baseline
@@ -969,7 +939,7 @@ fn assess_canonical_checks_at(
                 .iter()
                 .any(|prior| prior.status == "fail" && prior.id == test.id)
         });
-        if !covered && !preexisting {
+        if !covered && !preexisting && !native_recheck_credits.contains_key(&test_index) {
             let native = references::normalized_result(test)
                 .map(|test| test.id)
                 .unwrap_or_else(|_| test.id.clone());
@@ -997,7 +967,10 @@ fn assess_canonical_checks_at(
         defects,
         reconstruction,
         diagnoses,
-        results_path: project_root.join(results_ref.path),
+        results_path: project_root.join(&results_ref.path),
+        results_binding: results_ref,
+        results,
+        native_recheck_credits,
         checks,
         outstanding,
         accepted,
@@ -1192,11 +1165,12 @@ pub(crate) fn validate_required_check_acceptance_at(
                 serde_json::from_slice::<work_model::RequiredCheck>(&binding)? == *check,
                 "required check snapshot changed"
             );
-            for source in std::iter::once(results)
-                .chain(std::iter::once(manifest))
-                .chain(logs)
-                .chain(reconstruction)
-            {
+            anyhow::ensure!(
+                read_bound_tester_results(project_root, &results.path)?.0 == *results,
+                "required source proof is missing or changed: {}",
+                results.path
+            );
+            for source in std::iter::once(manifest).chain(logs).chain(reconstruction) {
                 anyhow::ensure!(
                     bound_recovery_artifact(project_root, &source.path)?
                         .0
@@ -1217,10 +1191,12 @@ pub(crate) fn validate_required_check_acceptance_at(
                 serde_json::from_slice::<work_model::RequiredCheck>(&binding)? == *check,
                 "required check snapshot changed"
             );
-            for source in std::iter::once(results)
-                .chain(std::iter::once(manifest))
-                .chain(logs)
-            {
+            anyhow::ensure!(
+                read_bound_tester_results(project_root, &results.path)?.0 == *results,
+                "required source proof is missing or changed: {}",
+                results.path
+            );
+            for source in std::iter::once(manifest).chain(logs) {
                 anyhow::ensure!(
                     bound_recovery_artifact(project_root, &source.path)?
                         .0
@@ -1340,11 +1316,12 @@ pub(crate) fn validate_required_check_binding(
             reconstruction,
             ..
         } => {
-            for source in std::iter::once(results)
-                .chain(std::iter::once(manifest))
-                .chain(logs)
-                .chain(reconstruction)
-            {
+            anyhow::ensure!(
+                read_bound_tester_results(project_root, &results.path)?.0 == *results,
+                "required source digest changed: {}",
+                results.path
+            );
+            for source in std::iter::once(manifest).chain(logs).chain(reconstruction) {
                 anyhow::ensure!(
                     bound_recovery_artifact(project_root, &source.path)?.0 == *source,
                     "required source digest changed: {}",
@@ -2079,6 +2056,24 @@ pub(crate) fn assess_references(
     bindings: &[work_model::BoundRecheckArtifact],
     accepted: &[AcceptedCommandProof],
 ) -> Result<Vec<RequirementAssessment>> {
+    let credits = canonical
+        .filter(|view| bindings.first() == Some(&view.results_binding))
+        .map(|view| &view.native_recheck_credits)
+        .filter(|credits| !credits.is_empty());
+    let adjusted = results.zip(credits).map(|(results, credits)| {
+        let mut adjusted = results.clone();
+        for &index in credits.keys() {
+            adjusted.tests[index].status = "pass".into();
+        }
+        adjusted
+    });
+    // Ignore only validated aliases of a credited assertion at its own occurrence.
+    let unexecuted_aliases = credits
+        .into_iter()
+        .flat_map(|credits| credits.values())
+        .flat_map(|credit| credit.unexecuted_aliases.iter().copied())
+        .collect::<HashSet<_>>();
+    let no_ignored_aliases = HashSet::new();
     let mut rows = Vec::new();
     for requirement in contract
         .requirements
@@ -2190,7 +2185,47 @@ pub(crate) fn assess_references(
                         }
                         _ => None,
                     };
-                    reference_is_satisfied(&reference, results, canonical, library.as_ref())
+                    let effective = adjusted.as_ref().unwrap_or(results);
+                    let satisfied = reference_is_satisfied(
+                        &reference,
+                        effective,
+                        canonical,
+                        library.as_ref(),
+                        &unexecuted_aliases,
+                    );
+                    if satisfied
+                        && let Some(credits) = credits
+                        && !reference_is_satisfied(
+                            &reference,
+                            results,
+                            canonical,
+                            library.as_ref(),
+                            &no_ignored_aliases,
+                        )
+                    {
+                        let mut without = effective.clone();
+                        for (&index, credit) in credits {
+                            let original = std::mem::replace(
+                                &mut without.tests[index].status,
+                                results.tests[index].status.clone(),
+                            );
+                            if !reference_is_satisfied(
+                                &reference,
+                                &without,
+                                canonical,
+                                library.as_ref(),
+                                &unexecuted_aliases,
+                            ) {
+                                for binding in &credit.bindings {
+                                    if !row.bindings.contains(binding) {
+                                        row.bindings.push(binding.clone());
+                                    }
+                                }
+                            }
+                            without.tests[index].status = original;
+                        }
+                    }
+                    satisfied
                 });
             // A configured legacy command shares the canonical occurrence's
             // ambiguity, applicability, and comparison checks. The historical
@@ -2440,7 +2475,7 @@ mod cargo_lib_reference_tests {
                 "summary": {"total": 1, "pass": 1, "fail": 0, "skipped": 0}, "error": null
             })).unwrap();
             assert_eq!(
-                reference_is_satisfied(&reference, &results, None, Some(&library)),
+                reference_is_satisfied(&reference, &results, None, Some(&library), &HashSet::new()),
                 accepted,
                 "{id}"
             );
@@ -2791,7 +2826,8 @@ mod cargo_lib_reference_tests {
             &reference,
             &results,
             None,
-            Some(&library)
+            Some(&library),
+            &HashSet::new()
         ));
         let mut failed = results;
         failed.tests[0].status = "fail".into();
@@ -2799,7 +2835,8 @@ mod cargo_lib_reference_tests {
             &reference,
             &failed,
             None,
-            Some(&library)
+            Some(&library),
+            &HashSet::new()
         ));
         failed.tests[0].status = "pass".into();
         failed.tests[0].test_harness = "shell-harness".into();
@@ -2807,7 +2844,8 @@ mod cargo_lib_reference_tests {
             &reference,
             &failed,
             None,
-            Some(&library)
+            Some(&library),
+            &HashSet::new()
         ));
     }
 
@@ -2832,7 +2870,8 @@ mod cargo_lib_reference_tests {
             &reference,
             &result("fluent::fluent$feature::verifies_assignment", "pass"),
             None,
-            Some(&library)
+            Some(&library),
+            &HashSet::new()
         ));
         for id in [
             "feature::verifies_assignment",
@@ -2843,7 +2882,13 @@ mod cargo_lib_reference_tests {
             "fluent::integration/fluent$feature::verifies_assignment",
         ] {
             assert!(
-                !reference_is_satisfied(&reference, &result(id, "pass"), None, Some(&library)),
+                !reference_is_satisfied(
+                    &reference,
+                    &result(id, "pass"),
+                    None,
+                    Some(&library),
+                    &HashSet::new()
+                ),
                 "{id}"
             );
         }
@@ -2851,7 +2896,8 @@ mod cargo_lib_reference_tests {
             &reference,
             &result("fluent::fluent$feature::verifies_assignment", "fail"),
             None,
-            Some(&library)
+            Some(&library),
+            &HashSet::new()
         ));
         let mut mixed = result("fluent::fluent$feature::verifies_assignment", "pass");
         mixed
@@ -2861,7 +2907,8 @@ mod cargo_lib_reference_tests {
             &reference,
             &mixed,
             None,
-            Some(&library)
+            Some(&library),
+            &HashSet::new()
         ));
     }
 
@@ -2946,7 +2993,13 @@ mod cargo_lib_reference_tests {
             let reference =
                 references::parse_test_reference("cargo test --lib verifies_assignment").unwrap();
             assert_eq!(
-                reference_is_satisfied(&reference, &results, None, Some(&unavailable)),
+                reference_is_satisfied(
+                    &reference,
+                    &results,
+                    None,
+                    Some(&unavailable),
+                    &HashSet::new()
+                ),
                 accepted,
                 "metadata unavailable: {id}"
             );
@@ -3427,11 +3480,14 @@ fn reference_is_satisfied(
     results: &crate::tester::TesterResults,
     canonical: Option<&CanonicalCheckAssessment>,
     candidate_library: Option<&CandidateLibraryTarget>,
+    unexecuted_aliases: &HashSet<usize>,
 ) -> bool {
     let normalized = results
         .tests
         .iter()
-        .map(references::normalized_result)
+        .enumerate()
+        .filter(|(index, _)| !unexecuted_aliases.contains(index))
+        .map(|(_, test)| references::normalized_result(test))
         .collect::<std::result::Result<Vec<_>, _>>();
     let Ok(normalized) = normalized else {
         return false;
@@ -3668,6 +3724,7 @@ mod plan_host_script_reference_tests {
 
         let mut failed = results();
         failed.tests.push(crate::tester::TestResult {
+            command_index: None,
             identity: None,
             id: path.into(),
             test_harness: "shell-harness".into(),
@@ -3740,16 +3797,8 @@ pub fn assess_current_verification_at(
         });
     }
     let canonical = assess_canonical_checks_at(project_root, attempt, now)?;
-    let bytes = fs::read(&canonical.results_path)?;
-    let results: crate::tester::TesterResults = serde_json::from_slice(&bytes)?;
-    let bindings = vec![work_model::BoundRecheckArtifact {
-        path: canonical
-            .results_path
-            .strip_prefix(project_root)?
-            .to_string_lossy()
-            .into_owned(),
-        digest: format!("sha256:{:x}", Sha256::digest(&bytes)),
-    }];
+    let results = canonical.results.clone();
+    let bindings = vec![canonical.results_binding.clone()];
     // Merge accepted native observations into a view for named-test reference
     // matching only. The original results remain the canonical record for
     // command-level checks.
@@ -4191,7 +4240,7 @@ pub(crate) fn accepted_native_observation_tests(
                 return None;
             }
             let (bound_results, source_bytes) =
-                bound_recovery_artifact(project_root, &source_results.path).ok()?;
+                read_bound_tester_results(project_root, &source_results.path).ok()?;
             if bound_results.digest != source_results.digest {
                 return None;
             }
@@ -4251,6 +4300,7 @@ pub(crate) fn accepted_native_observation_tests(
                 .iter()
                 .filter(|obs| obs.harness == binding.test_harness)
                 .map(|obs| crate::tester::TestResult {
+                    command_index: None,
                     identity: None,
                     id: obs.id.clone(),
                     test_harness: obs.harness.clone(),
@@ -4283,8 +4333,19 @@ fn accepted_recheck_result(
     recovery: &EvidenceRecovery,
 ) -> Option<AcceptedRecheckResult> {
     read_accepted_recheck_result(project_root, attempt, recovery, |path| {
-        bound_recovery_artifact(project_root, path)
+        read_recheck_artifact(project_root, path)
     })
+}
+
+fn read_recheck_artifact(
+    project_root: &Path,
+    path: &str,
+) -> Result<(work_model::BoundRecheckArtifact, Vec<u8>)> {
+    if path.ends_with("/tester-results.json") {
+        read_bound_tester_results(project_root, path)
+    } else {
+        bound_recovery_artifact(project_root, path)
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -4296,7 +4357,7 @@ pub fn accepted_recheck_with_read_hook_for_test(
     mut after_read: impl FnMut(&str),
 ) -> bool {
     read_accepted_recheck_result(project_root, attempt, recovery, |path| {
-        let artifact = bound_recovery_artifact(project_root, path)?;
+        let artifact = read_recheck_artifact(project_root, path)?;
         after_read(path);
         Ok(artifact)
     })
@@ -4434,7 +4495,7 @@ fn read_accepted_recheck_result(
     }
 
     let (source_binding, source_bytes) =
-        bound_recovery_artifact(project_root, &binding.source_results.path).ok()?;
+        read_bound_tester_results(project_root, &binding.source_results.path).ok()?;
     if source_binding != binding.source_results {
         return None;
     }
@@ -4468,6 +4529,7 @@ fn read_accepted_recheck_result(
             &manifest.failed_command_indexes,
             &recheck_results,
             |path| Ok(bound_recovery_artifact(project_root, &format!("{area}/{path}"))?.1),
+            None,
         )
         .ok()?;
         true
@@ -4542,9 +4604,9 @@ pub(crate) fn failed_command_recheck_correction_artifacts(
     )?;
     let manifest: crate::tester::FailedCommandRecheckManifest =
         serde_json::from_slice(&fs::read(&manifest_path)?)?;
-    let results_path =
-        validate_managed_file_path(project_root, &format!("{}/tester-results.json", area.path))?;
-    let results: crate::tester::TesterResults = serde_json::from_slice(&fs::read(&results_path)?)?;
+    let (_, result_bytes) =
+        read_bound_tester_results(project_root, &format!("{}/tester-results.json", area.path))?;
+    let results: crate::tester::TesterResults = serde_json::from_slice(&result_bytes)?;
     recheck_correction_artifacts(project_root, recheck, &manifest, &results)
 }
 

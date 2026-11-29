@@ -189,6 +189,60 @@ pub(crate) fn protect_process_table_profile(
     private_tester_profile(&content, directory)
 }
 
+/// Protect recheck inputs and Work records from inherited write grants.
+/// Preserve existing access to raw Task output and rebuildable caches.
+pub(crate) fn protect_tester_recheck_profile(
+    profile: &SandboxProfile,
+    snapshot: &Path,
+    work: &Path,
+    raw: &Path,
+) -> Result<SandboxProfile> {
+    let mut rules = std::fs::read_to_string(&profile.path)?;
+    let snapshot_rule = sbpl_string(snapshot);
+    let work_rule = format!(
+        "(require-all (subpath {}) (require-not (subpath {})) (require-not (subpath {})))",
+        sbpl_string(work),
+        sbpl_string(raw),
+        sbpl_string(&work.join("cache")),
+    );
+    for (physical, spelling) in [
+        ("/private/tmp", "/private/tmp"),
+        ("/private/tmp", "/tmp"),
+        ("/private/var/folders", "/private/var/folders"),
+        ("/private/var/folders", "/var/folders"),
+    ] {
+        if work.starts_with(physical) {
+            let scope = sbpl_string(Path::new(spelling));
+            rules = rules.replace(
+                &format!("(allow file-write* (subpath {scope}))"),
+                &format!(
+                    "(allow file-write* (require-all (subpath {scope}) (require-not {work_rule})))"
+                ),
+            );
+        }
+    }
+    rules.push_str(&format!(
+        "\n(allow file-read* (subpath {snapshot_rule}))\n(allow file-map-executable (literal {}))\n",
+        sbpl_string(&snapshot.join("extract-tester-results")),
+    ));
+    // Anchor the Work tree and snapshot against ancestor renames, and
+    // constrain profile grants beyond the shared temporary directories.
+    for parent in snapshot
+        .ancestors()
+        .skip(1)
+        .filter(|path| path.parent().is_some())
+    {
+        rules.push_str(&format!(
+            "(deny file-write-unlink (literal {}))\n",
+            sbpl_string(parent)
+        ));
+    }
+    rules.push_str(&format!(
+        "(deny file-write* {work_rule})\n(deny file-write* (subpath {snapshot_rule}))\n"
+    ));
+    private_tester_profile(rules.as_bytes(), snapshot)
+}
+
 fn private_tester_profile(content: &[u8], directory: &Path) -> Result<SandboxProfile> {
     anyhow::ensure!(
         directory == std::fs::canonicalize(directory)?,
@@ -1392,6 +1446,121 @@ fn is_executable(path: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tester_recheck_profile_protects_snapshot_from_ancestor_grants() {
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let work = root.join(crate::work_model::WORK_MODEL_DIR);
+        let artifacts = work.join("artifacts/work-1/attempt-1");
+        let snapshot = artifacts.join("snapshot");
+        let raw = artifacts.join("raw");
+        let registry = work.join("attempts/work-1");
+        let proofs = artifacts.join("native-recheck-proofs");
+        let cache = work.join("cache");
+        for path in [&snapshot, &raw, &registry, &proofs, &cache] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::set_permissions(&snapshot, PermissionsExt::from_mode(0o700)).unwrap();
+        let policy = render_profile_content(
+            include_str!("../sandboxes/common.sb").to_owned(),
+            root.to_str().unwrap(),
+            std::slice::from_ref(&raw),
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let ordinary = private_tester_profile(policy.as_bytes(), &snapshot).unwrap();
+        let protected = protect_tester_recheck_profile(&ordinary, &snapshot, &work, &raw).unwrap();
+        let rules = std::fs::read_to_string(&protected.path).unwrap();
+        let deny = format!("(deny file-write* (subpath {}))", sbpl_string(&snapshot));
+        assert!(!rules.contains(r#"(allow file-write* (subpath "/private/tmp"))"#));
+        assert!(rules.trim_end().ends_with(&deny));
+        let work_filter = format!(
+            "(require-all (subpath {}) (require-not (subpath {})) (require-not (subpath {})))",
+            sbpl_string(&work),
+            sbpl_string(&raw),
+            sbpl_string(&cache),
+        );
+        assert!(rules.contains(&format!(
+            r#"(allow file-write* (require-all (subpath "/private/tmp") (require-not {work_filter})))"#,
+        )));
+        assert!(rules.contains(&format!("(deny file-write* {work_filter})")));
+        assert!(rules.contains(&format!(
+            "(deny file-write-unlink (literal {}))",
+            sbpl_string(&root),
+        )));
+        assert_eq!(std::fs::read(&ordinary.path).unwrap(), policy.as_bytes());
+
+        #[cfg(target_os = "macos")]
+        {
+            let registration = registry.join("attempt-1.json");
+            std::fs::write(&registration, "registered proof").unwrap();
+            let proof = proofs.join("proof.json");
+            std::fs::write(&proof, "settled proof").unwrap();
+            let input = snapshot.join("bound-input");
+            std::fs::write(&input, "bound bytes").unwrap();
+            let extractor = snapshot.join("extract-tester-results");
+            std::fs::write(&extractor, "#!/bin/sh\nprintf extractor").unwrap();
+            std::fs::set_permissions(&extractor, PermissionsExt::from_mode(0o500)).unwrap();
+            let probe = preflight_profile_with(&protected, |path| {
+                Command::new("/usr/bin/sandbox-exec")
+                    .arg("-f")
+                    .arg(path)
+                    .arg("/usr/bin/true")
+                    .output()
+            });
+            if let Err(error) = probe {
+                assert!(
+                    format!("{error:#}").contains("Operation not permitted"),
+                    "{error:#}"
+                );
+                eprintln!("Kernel confinement proof remains pending: {error:#}");
+                return;
+            }
+            let output = Command::new("/usr/bin/sandbox-exec")
+                .arg("-f")
+                .arg(&protected.path)
+                .args([
+                    "/bin/sh",
+                    "-c",
+                    r#"
+                    test "$(cat "$1")" = 'bound bytes' || exit 10
+                    printf raw > "$2" || exit 11
+                    if (printf changed > "$1") 2>/dev/null; then exit 12; fi
+                    if (printf changed >> "$3") 2>/dev/null; then exit 13; fi
+                    if mv "$4" "$5" 2>/dev/null; then exit 14; fi
+                    test "$("$6")" = extractor || exit 15
+                    if chmod u+w "$6" 2>/dev/null; then exit 16; fi
+                    if (printf changed > "$7") 2>/dev/null; then exit 17; fi
+                    if (printf changed > "$8") 2>/dev/null; then exit 18; fi
+                    if (printf new > "$9") 2>/dev/null; then exit 19; fi
+                    printf cache > "${10}" || exit 20
+                "#,
+                    "snapshot-probe",
+                ])
+                .arg(&input)
+                .arg(raw.join("control"))
+                .arg(&protected.path)
+                .arg(&snapshot)
+                .arg(raw.join("moved"))
+                .arg(&extractor)
+                .arg(&registration)
+                .arg(&proof)
+                .arg(proofs.join("unregistered.json"))
+                .arg(cache.join("control"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(std::fs::read(&input).unwrap(), b"bound bytes");
+            assert_eq!(std::fs::read(raw.join("control")).unwrap(), b"raw");
+            assert_eq!(std::fs::read(registration).unwrap(), b"registered proof");
+            assert_eq!(std::fs::read(proof).unwrap(), b"settled proof");
+            assert!(!proofs.join("unregistered.json").exists());
+        }
+    }
 
     #[test]
     fn protected_tester_profile_uses_private_canonical_directory() {
