@@ -20,6 +20,7 @@
 - [behaviors-test-citation-sync](behaviors-test-citation-sync.md) — Test renames must update all Test: citations in behaviors.md in the same commit
 - [bound-conversation-state-follows-project-authority](bound-conversation-state-follows-project-authority.md) — Keep bound conversation state under project authority and require its snapshot through ingest, recovery, and failure reporting
 - [bundled-expertise-inputs-use-published-manifest](bundled-expertise-inputs-use-published-manifest.md) — Collect bundled worker expertise from its published file manifest so concurrent atomic writes cannot expose temporary inputs
+- [cancellation-episodes-have-distinct-ledger-entries](cancellation-episodes-have-distinct-ledger-entries.md) — Record each explicit Attempt cancellation by request identity even when the Attempt status stays the same
 - [candidate-commits-should-use-separated-body](candidate-commits-should-use-separated-body.md) — Candidate commits should use a non-whitespace body separated from the subject by a blank line
 - [candidate-gate-owns-derived-recovery-policy](candidate-gate-owns-derived-recovery-policy.md) — Keep recovery eligibility classifiers at the host-owned candidate gate and keep recovery modules responsible for orchestration
 - [candidate-gate-source-binding-and-index](candidate-gate-source-binding-and-index.md) — A corrective Writer's candidate-gate input is its source binding, while the Attempt artifact entry is a matching aggregate projection
@@ -225,7 +226,7 @@
 - [ssh-nextest-policy-protects-fixture-deadlines](ssh-nextest-policy-protects-fixture-deadlines.md) — Select the whole SSH integration binary early and reserve the full Nextest pool to protect attachment and transport deadlines
 - [status-pump-abandonment-reconciliation](status-pump-abandonment-reconciliation.md) — Reconcile abandoned status-pump work only under a module-private AbandonmentAuthority token whose production construction sites are intentionally restricted, and resolve the idempotent one-shot ack with the coordinator lock released — the two in-process mutexes are never held together
 - [strict-sandbox-capability-selection](strict-sandbox-capability-selection.md) — Select shared-temp-free sandbox profiles only for launches that receive an explicit private replacement boundary; preserve standard grants for other coders
-- [superseded-history-requires-recovery-provenance](superseded-history-requires-recovery-provenance.md) — Admit retained Superseded Tasks to Learner retry only when recovery authority, operation, and replacement account for every one
+- [superseded-history-requires-recovery-provenance](superseded-history-requires-recovery-provenance.md) — Admit retained Superseded Tasks to Learner retry only when recovery evidence accounts for every one
 - [terminal-coder-errors-bypass-retry-budget](terminal-coder-errors-bypass-retry-budget.md) — Classify typed coder failures that may leave invisible side effects as terminal in should_retry_coder_error, never retried
 - [terminal-control-lease-follows-client](terminal-control-lease-follows-client.md) — Keep Control in writable tmux clients and retain the SSH helper's lease across display handoffs
 - [terminal-flood-fixtures-own-output](terminal-flood-fixtures-own-output.md) — Gate fixture-owned tmux output around confirmed read-only Observe and concurrent dashboard navigation

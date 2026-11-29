@@ -6,13 +6,15 @@ metadata:
 ---
 
 A Superseded Task can remain in a completed Attempt after supported Writer
-recovery. Its terminal status and ordinary Work-model shape alone do not prove
-that recovery created it. Before queue admission, claim, or foreground Learner
-retry treats the Attempt as complete, require the shared recovery contract to
-match every retained Superseded Task to a recorded Writer-completion authority
-artifact, a matching recovery operation, and a completed replacement Writer.
-The authorized Task set must equal the retained Superseded set; an unmatched or
-twice-authorized Task fails closed.
+recovery. Before queue admission, claim, or foreground Learner retry treats the
+Attempt as complete, account for each retained Superseded Task through its
+recovery owner. Writer-completion recovery binds its authority artifact and
+operation to a completed replacement Writer. Verification retirement binds its
+immutable audit and operation to the canceled Writer's preserved assignment
+and resulting Task record. Lifecycle recovery verifies retirement authority
+and passes the verified Task IDs into the neutral Writer-completion validator.
+The combined authorized Task set must equal the retained Superseded set, with
+one authority per Task.
 
 Exercise this rule through the public recovery and retry commands. Build the
 positive fixture with supported recovery, then check that retries preserve the

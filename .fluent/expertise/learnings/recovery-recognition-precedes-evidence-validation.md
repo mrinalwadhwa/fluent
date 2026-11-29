@@ -30,6 +30,16 @@ resume, with missing and changed approvals as rejection controls. See
 [[composed-recovery-instructions-bind-each-preparation]] for validating the
 instructions retained across those recoveries.
 
+Apply the same distinction before choosing ordinary journal replay. The old
+Work Item root can coexist with Task children already written by the pending
+transaction. Identify a qualifying predecessor from the published
+root's transition ledger and preserved assignment. Pending Task fields and the
+journal's recovery metadata can be incomplete, so require matching audit
+authority once the published history identifies a restricted transition.
+Exercise replay before and after child publication with both the audit metadata
+and a pending Task discriminator removed. See
+[[split-record-recovery-tests-cover-child-publication]].
+
 Use the same read-only inspector at foreground and queue admission before any
 Work-model or dispatch-ledger mutation. A regression must drive both public
 routes and remove both the persisted input reference and any discoverable file;
