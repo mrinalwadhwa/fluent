@@ -24,8 +24,8 @@ candidate's initial reviews and complete Tester from producing fresh proof.
 Landing's narrow expertise-only reuse exception follows the
 [reviewed command proof decision](../decisions.md#reuse-reviewed-command-proof-only-for-unchanged-inputs).
 
-Credit a canonical replacement only to its bound command occurrence. Native
-test results carry a harness without a command index, so attribute them to an
+Credit a canonical replacement only to its bound command occurrence. In legacy
+reviewed command recovery, attribute results that carry only a harness to an
 accepted command only when that harness occurs once in the ordered
 configuration. Repeated harnesses require the exact synthetic command-index,
 command, and harness identity. Use the same attribution for canonical defects
@@ -51,4 +51,5 @@ using a canonical command for every fixture can hide a lost obligation.
 Related: [[expired-evidence-renews-through-explicit-attachment]],
 [[host-evidence-settles-against-bound-writer]],
 [[no-change-output-binds-preserved-commit]],
-[[negative-test-cross-product-coverage]].
+[[negative-test-cross-product-coverage]],
+[[native-recheck-proof-follows-completion-order]].
