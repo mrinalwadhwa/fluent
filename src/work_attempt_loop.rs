@@ -4338,6 +4338,62 @@ fn run_learner_step(
         }
     };
 
+    if mode.expertise_writable()
+        && item.attempts[attempt_index]
+            .learning
+            .as_ref()
+            .is_some_and(AttemptLearning::is_in_progress)
+    {
+        let mut fresh = store.read_work_item(&work_item_id)?;
+        let candidate = fresh
+            .merge_candidates
+            .iter()
+            .find(|candidate| candidate.id == candidate_id)
+            .context("interrupted Learner candidate disappeared")?;
+        let index = attempt_index_by_id(&fresh, &attempt_id)?;
+        let attempt = &fresh.attempts[index];
+        if let Some(recovered) = crate::lifecycle_recovery::inspect_retained_learner_capture(
+            project_root,
+            &fresh,
+            attempt,
+            candidate,
+        )? {
+            let runs = attempt.learning.as_ref().unwrap().runs;
+            for binding in recovered.bindings {
+                if !fresh.attempts[index].artifacts.contains(&binding) {
+                    fresh.attempts[index].artifacts.push(binding);
+                }
+            }
+            if let Some(task_id) = recovered.task_id {
+                let task = fresh.attempts[index]
+                    .tasks
+                    .iter_mut()
+                    .find(|task| task.id == task_id)
+                    .unwrap();
+                crate::work_model::set_task_terminal(task, TaskStatus::Complete);
+            }
+            publish_learner_successor(
+                &mut fresh,
+                index,
+                recovered.writer_index,
+                candidate_id,
+                recovered.commit,
+            );
+            finalize_learning(
+                store,
+                &mut fresh,
+                index,
+                runs,
+                Ok(recovered.handoff),
+                |handoff| {
+                    crate::learner::write_handoff(project_root, &work_item_id, &attempt_id, handoff)
+                },
+            )?;
+            *item = fresh;
+            return Ok(());
+        }
+    }
+
     // Verify the selected provider before the reservation records an in-progress
     // Learner run. The Codex worker guard remains alive through process completion,
     // so no second post-reservation readiness check is possible.
@@ -4616,6 +4672,12 @@ fn run_prepared_learner_step(
             .find(|attempt| attempt.id == attempt_id)
             .unwrap()
             .ensure_not_canceled()?;
+        #[cfg(feature = "test-support")]
+        if learned.is_ok()
+            && std::env::var_os("FLUENT_TEST_INTERRUPT_LEARNER_CAPTURE_PUBLICATION").is_some()
+        {
+            bail!("injected interruption before Learner publication");
+        }
         finalize_learning(store, item, attempt_index, runs, learned, |handoff| {
             crate::learner::write_handoff(project_root, &work_item_id, &attempt_id, handoff)
         })
@@ -6047,7 +6109,10 @@ fn run_pre_land_learner(
     let retains_corrections = attempt.corrections_bound_to(writer).next().is_some();
     if normalized.canonical_commit.is_some() && retains_corrections {
         crate::lifecycle_recovery::verify_retired_correction_sources(
-            project_root, item, attempt, writer,
+            project_root,
+            item,
+            attempt,
+            writer,
         )?;
     }
     let attempt = &mut item.attempts[attempt_index];
@@ -6061,7 +6126,13 @@ fn run_pre_land_learner(
         }
     }
     if let Some(canonical) = normalized.canonical_commit {
-        publish_learner_successor(item, attempt_index, write_task_index, candidate_id, canonical);
+        publish_learner_successor(
+            item,
+            attempt_index,
+            write_task_index,
+            candidate_id,
+            canonical,
+        );
     }
     Ok(handoff)
 }
@@ -6080,15 +6151,18 @@ fn publish_learner_successor(
         output.no_change.is_some() || attempt.corrections_bound_to(writer).next().is_some();
     let output = attempt.tasks[writer_index].output.as_mut().unwrap();
     if retains_reviewed_commit {
-        let from_commit = output.learner_canonicalization.as_ref()
-            .map_or_else(|| output.commit.clone(), |transition| transition.from_commit.clone());
+        let from_commit = output.learner_canonicalization.as_ref().map_or_else(
+            || output.commit.clone(),
+            |transition| transition.from_commit.clone(),
+        );
         output.learner_canonicalization = Some(LearnerCommitCanonicalization {
             from_commit,
             to_commit: canonical.clone(),
         });
     }
     output.commit.clone_from(&canonical);
-    item.merge_candidates.iter_mut()
+    item.merge_candidates
+        .iter_mut()
         .find(|candidate| candidate.id == candidate_id)
         .expect("Learner Merge Candidate")
         .candidate_commit = canonical;
@@ -7469,34 +7543,7 @@ impl LearnerGitTransaction {
         if !status.is_empty() {
             bail!("canonical expertise result left the candidate workspace dirty");
         }
-        // The commit is the authority for deletions; produce artifact references
-        // only for the expertise blobs present in the accepted result.
-        let changed = git::run_raw(
-            workspace,
-            &["diff", "--name-only", "-z", &self.baseline, &head],
-        )?;
-        if !changed.status.success() {
-            bail!("failed to inventory the canonical expertise commit");
-        }
-        let mut expertise = Vec::new();
-        for raw in split_nul(&changed.stdout) {
-            let path = std::str::from_utf8(&raw).map_err(|_| {
-                anyhow::anyhow!("canonical expertise commit contains a non-UTF-8 path")
-            })?;
-            if !is_learner_path_in_bounds(path) {
-                bail!("canonical expertise commit contains out-of-bounds path {path:?}");
-            }
-            let blob = git::run_raw(workspace, &["rev-parse", &format!("{head}:{path}")])?;
-            if !blob.status.success() {
-                // A deletion: the commit records it, but there is no blob to cite.
-                continue;
-            }
-            let digest = String::from_utf8_lossy(&blob.stdout);
-            expertise.push(crate::follow_up::ArtifactRef {
-                path: path.to_string(),
-                digest: format!("git:{}", digest.trim()),
-            });
-        }
+        let expertise = learner_expertise_refs(workspace, &self.baseline, &head)?;
         Ok(NormalizedExpertise {
             canonical_commit: Some(head),
             expertise,
@@ -7757,6 +7804,38 @@ fn apply_learner_confinement(
         expertise: Vec::new(),
         denied_paths: changed_paths,
     })
+}
+
+pub(crate) fn learner_expertise_refs(
+    workspace: &Path,
+    base: &str,
+    head: &str,
+) -> Result<Vec<crate::follow_up::ArtifactRef>> {
+    // The commit is the authority for deletions; produce artifact references
+    // only for the expertise blobs present in the accepted result.
+    let changed = git::run_raw(workspace, &["diff", "--name-only", "-z", base, head])?;
+    if !changed.status.success() {
+        bail!("failed to inventory the canonical expertise commit");
+    }
+    let mut expertise = Vec::new();
+    for raw in split_nul(&changed.stdout) {
+        let path = std::str::from_utf8(&raw)
+            .map_err(|_| anyhow::anyhow!("canonical expertise commit contains a non-UTF-8 path"))?;
+        if !is_learner_path_in_bounds(path) {
+            bail!("canonical expertise commit contains out-of-bounds path {path:?}");
+        }
+        let blob = git::run_raw(workspace, &["rev-parse", &format!("{head}:{path}")])?;
+        if !blob.status.success() {
+            // A deletion: the commit records it, but there is no blob to cite.
+            continue;
+        }
+        let digest = String::from_utf8_lossy(&blob.stdout);
+        expertise.push(crate::follow_up::ArtifactRef {
+            path: path.to_string(),
+            digest: format!("git:{}", digest.trim()),
+        });
+    }
+    Ok(expertise)
 }
 
 /// Verify the identity of the host-normalized expertise successor.
@@ -31573,7 +31652,10 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
             write_valid_learner_draft(request);
             Ok(())
         });
-        assert!(matches!(outcome, WorkAttemptRunOutcome::MergeCandidateReady { .. }));
+        assert!(matches!(
+            outcome,
+            WorkAttemptRunOutcome::MergeCandidateReady { .. }
+        ));
         let mut item = store.read_work_item("work-1").unwrap();
         let candidate = item.merge_candidates.pop().unwrap();
         let candidate_id = candidate.id.clone();
@@ -31583,18 +31665,19 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
         let writer_id = attempt.tasks[0].id.clone();
         let correction = attempt.tasks.last_mut().unwrap();
         correction.status = TaskStatus::Superseded;
-        correction.writer_correction_assignment = Some(crate::work_model::WriterCorrectionAssignment {
-            schema_version: crate::work_model::WRITER_CORRECTION_ASSIGNMENT_SCHEMA_VERSION,
-            work_item_id: "work-1".into(),
-            attempt_id: "attempt-1".into(),
-            writer_task_id: task_id,
-            source_task_id: writer_id,
-            source_candidate_commit: reviewed.clone(),
-            source_task_inputs: Vec::new(),
-            evidence: Vec::new(),
-            findings: Vec::new(),
-            origin: crate::work_model::WriterCorrectionAssignmentOrigin::Captured,
-        });
+        correction.writer_correction_assignment =
+            Some(crate::work_model::WriterCorrectionAssignment {
+                schema_version: crate::work_model::WRITER_CORRECTION_ASSIGNMENT_SCHEMA_VERSION,
+                work_item_id: "work-1".into(),
+                attempt_id: "attempt-1".into(),
+                writer_task_id: task_id,
+                source_task_id: writer_id,
+                source_candidate_commit: reviewed.clone(),
+                source_task_inputs: Vec::new(),
+                evidence: Vec::new(),
+                findings: Vec::new(),
+                origin: crate::work_model::WriterCorrectionAssignmentOrigin::Captured,
+            });
         let retired = correction.clone();
         let mut original_writer = attempt.tasks[0].clone();
 

@@ -653,6 +653,34 @@ pub(crate) fn verify_learner_tester_binding(
     )
 }
 
+pub(crate) fn recovered_learner_proof_bindings(
+    artifacts: &[crate::work_model::ArtifactRef],
+    gate: &crate::work_model::BoundRecheckArtifact,
+    tester: &crate::work_model::BoundRecheckArtifact,
+) -> Result<Vec<crate::work_model::ArtifactRef>> {
+    let mut bindings = Vec::new();
+    for (proof, prefix, description) in [
+        (gate, LEARNER_GATE_BINDING_PREFIX, "Learner gate"),
+        (
+            tester,
+            LEARNER_TESTER_BINDING_PREFIX,
+            "canonical Tester evidence",
+        ),
+    ] {
+        if artifacts
+            .iter()
+            .any(|artifact| artifact.path == proof.path && artifact.producer_id.starts_with(prefix))
+        {
+            verify_learner_proof_binding(artifacts, proof, prefix, description)?;
+        }
+        bindings.push(crate::work_model::ArtifactRef {
+            path: proof.path.clone(),
+            producer_id: format!("{prefix}{}", proof.digest),
+        });
+    }
+    Ok(bindings)
+}
+
 fn verify_learner_proof_binding(
     artifacts: &[crate::work_model::ArtifactRef],
     actual: &crate::work_model::BoundRecheckArtifact,

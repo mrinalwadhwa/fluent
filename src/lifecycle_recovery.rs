@@ -729,6 +729,11 @@ pub(crate) fn inspect_learner_retry_launch(
         "resolve Learner retry candidate HEAD",
     )?;
     if head != candidate.candidate_commit {
+        if inspect_retained_learner_capture(project_root, item, attempt, candidate)?.is_some() {
+            // Foreground completes the retained invocation under the Learner
+            // lease before any provider preparation or new reservation.
+            return Ok(LearnerRetryAdmission::default());
+        }
         anyhow::bail!(
             "Learner retry candidate HEAD no longer matches {}",
             candidate.candidate_commit
@@ -753,7 +758,7 @@ pub(crate) fn inspect_learner_retry_launch(
         );
         let proof = learner_retry_proof_attempt(project_root, item, attempt)?;
         let settled_interruption =
-            inspect_native_learner_history(project_root, attempt, &proof, learning)?;
+            inspect_native_learner_history(project_root, attempt, &proof, learning, false)?;
         crate::recovery_contracts::review_coverage::ensure_landing_review_bindings(
             project_root,
             item,
@@ -785,6 +790,222 @@ pub(crate) fn inspect_learner_retry_launch(
     }
     inspect_learner_terminal_history(Some(project_root), attempt, &item.id)?;
     Ok(LearnerRetryAdmission::default())
+}
+
+pub(crate) struct RetainedLearnerCapture {
+    pub(crate) writer_index: usize,
+    pub(crate) task_id: Option<String>,
+    pub(crate) commit: String,
+    pub(crate) bindings: Vec<ArtifactRef>,
+    pub(crate) handoff: crate::follow_up::LearnerHandoffV1,
+}
+
+/// Recover the exact host-approved commit that preceded a failed publication.
+/// A moved HEAD only selects the inspector; the invocation and gate authorize it.
+pub(crate) fn inspect_retained_learner_capture(
+    project_root: &Path,
+    item: &WorkItem,
+    attempt: &Attempt,
+    candidate: &MergeCandidate,
+) -> Result<Option<RetainedLearnerCapture>> {
+    let Some(learning) = attempt
+        .learning
+        .as_ref()
+        .filter(|learning| learning.is_in_progress())
+    else {
+        return Ok(None);
+    };
+    let Some(writer_index) = attempt.latest_materialized_write_index() else {
+        return Ok(None);
+    };
+    let writer = &attempt.tasks[writer_index];
+    let Some(output) = writer.output.as_ref() else {
+        return Ok(None);
+    };
+    if !item.learner_mode.is_capture() || attempt.corrections_bound_to(writer).next().is_none() {
+        return Ok(None);
+    }
+    let workspace = resolve_managed_sibling_workspace_path(
+        project_root,
+        &candidate.source_workspace.path,
+        "retained Learner workspace",
+    )?;
+    let head = crate::git::run_stdout(
+        &workspace,
+        &["rev-parse", "HEAD"],
+        "read retained Learner HEAD",
+    )?;
+    if head == candidate.candidate_commit {
+        return Ok(None);
+    }
+
+    attempt.ensure_not_canceled()?;
+    candidate.validate(item)?;
+    anyhow::ensure!(
+        item.latest_attempt_id() == Some(attempt.id.as_str())
+            && !attempt.kind.is_review_only_like()
+            && attempt.status == AttemptStatus::Complete
+            && attempt.review_state == Some(AttemptReviewState::Passed)
+            && candidate.merge_state.status == MergeCandidateMergeStatus::Pending
+            && candidate.merge_review_state == MergeReviewState::Pending
+            && candidate.ready_at.is_none()
+            && output.learner_canonicalization.is_none(),
+        "retained Learner capture no longer matches its pending reviewed candidate"
+    );
+    anyhow::ensure!(
+        crate::recovery_contracts::candidate_workspace_is_clean_at_managed(
+            project_root,
+            output,
+            &head,
+        ),
+        "retained Learner capture requires the exact clean managed successor"
+    );
+    verify_expertise_successor(&workspace, &output.commit, &head)?;
+    verify_retired_correction_sources(project_root, item, attempt, writer)?;
+    crate::recovery_contracts::review_coverage::ensure_landing_review_bindings(
+        project_root,
+        item,
+        candidate,
+    )?;
+    let canonical = crate::recovery_contracts::assess_canonical_checks(project_root, attempt)?;
+    anyhow::ensure!(
+        canonical.is_satisfied(),
+        "retained Learner has unresolved canonical Tester checks"
+    );
+    let (tester, _) = canonical.tester_evidence();
+
+    let owner = crate::execution::AttemptExecutionOwner {
+        project_root: project_root.to_path_buf(),
+        work_item_id: item.id.clone(),
+        attempt_id: attempt.id.clone(),
+    };
+    let (run, task_id) = if attempt.terminal_mode == crate::work_model::TerminalMode::Native {
+        inspect_native_learner_history(project_root, attempt, attempt, learning, true)?;
+        let task = attempt
+            .tasks
+            .iter()
+            .rfind(|task| task.kind == TaskKind::Learn)
+            .context("retained native Learner has no Task")?;
+        let run = task
+            .id
+            .strip_prefix(&format!("{}-learn-", attempt.id))
+            .and_then(learner_invocation_number)
+            .context("retained native Learner has an invalid invocation identity")?;
+        (run, Some(task.id.clone()))
+    } else {
+        anyhow::ensure!(
+            learning.runs == 1
+                && !attempt
+                    .tasks
+                    .iter()
+                    .any(|task| task.kind == TaskKind::Learn),
+            "retained headless Learner has ambiguous logical run history"
+        );
+        (
+            inspect_retained_headless_invocation(project_root, attempt, &owner)?,
+            None,
+        )
+    };
+    let run_dir = format!(
+        "{}/runs/run-{run}",
+        crate::learner::handoff_dir_rel(&item.id, &attempt.id)
+    );
+    match fs::symlink_metadata(project_root.join(&run_dir).join("error.txt")) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => anyhow::bail!("retained Learner invocation was rejected"),
+    }
+    let gate_path = format!("{run_dir}/{}", crate::candidate_gate::CANDIDATE_GATE_FILE);
+    let (gate_binding, gate_bytes) =
+        crate::managed_artifact::bound_recovery_artifact(project_root, &gate_path)
+            .context("read the settled Learner invocation's gate")?;
+    let gate =
+        crate::candidate_gate::decode_candidate_gate(&gate_bytes).map_err(anyhow::Error::msg)?;
+    crate::candidate_gate::validate_retained_learner_gate(&gate)?;
+    anyhow::ensure!(
+        gate.base_commit == output.commit
+            && gate.candidate_commit == head
+            && gate.tester_results_path.as_deref() == Some(tester.path.as_str()),
+        "retained Learner gate does not match the reviewed Writer, exact successor, and Tester"
+    );
+    let bindings = crate::candidate_gate::recovered_learner_proof_bindings(
+        &attempt.artifacts,
+        &gate_binding,
+        tester,
+    )?;
+    let (_, draft) = crate::managed_artifact::bound_recovery_artifact(
+        project_root,
+        &format!("{run_dir}/submitted-draft.json"),
+    )
+    .context("read the settled Learner invocation's submitted draft")?;
+    let handoff = crate::learner::stamp_handoff(
+        serde_json::from_slice(&draft)?,
+        &item.id,
+        &attempt.id,
+        &candidate.id,
+        crate::work_attempt_loop::learner_expertise_refs(&workspace, &output.commit, &head)?,
+    )?;
+    Ok(Some(RetainedLearnerCapture {
+        writer_index,
+        task_id,
+        commit: head,
+        bindings,
+        handoff,
+    }))
+}
+
+fn inspect_retained_headless_invocation(
+    project_root: &Path,
+    attempt: &Attempt,
+    owner: &crate::execution::AttemptExecutionOwner,
+) -> Result<u64> {
+    let mut runs = std::collections::BTreeMap::new();
+    let mut generations = std::collections::BTreeSet::new();
+    for (reference, relative) in learner_run_execution_references(attempt) {
+        let run = relative
+            .strip_suffix("/execution.json")
+            .and_then(learner_invocation_number)
+            .context("retained Learner has an invalid execution reference")?;
+        let path =
+            crate::managed_artifact::validate_managed_file_path(project_root, &reference.path)?;
+        let execution = crate::execution::verify_settled(&path, owner)?;
+        anyhow::ensure!(
+            execution
+                .launch_generation
+                .as_ref()
+                .is_some_and(|generation| generations.insert(generation.clone())),
+            "retained Learner invocation has a missing or reused execution generation"
+        );
+        anyhow::ensure!(
+            runs.insert(run, (reference, execution)).is_none(),
+            "retained Learner has duplicate invocation history"
+        );
+    }
+    anyhow::ensure!(
+        runs.keys().copied().eq(1..=runs.len() as u64),
+        "retained Learner execution history is incomplete"
+    );
+    let (run, (reference, execution)) = runs
+        .iter()
+        .rev()
+        .find(|(_, (_, execution))| execution.leader_pid > 0)
+        .context("retained Learner has no settled child invocation")?;
+    let receipt_dir = reference.path.strip_suffix("execution.json").unwrap();
+    let receipt_path = format!("{receipt_dir}execution-receipt");
+    let (_, receipt) =
+        crate::managed_artifact::bound_recovery_artifact(project_root, &receipt_path)
+            .with_context(|| format!("read retained Learner child receipt {receipt_path}"))?;
+    crate::execution::verify_settled_child(execution, &receipt, owner)?;
+    let settled = execution
+        .settled_at
+        .as_deref()
+        .context("Learner child has no settlement time")?;
+    anyhow::ensure!(
+        chrono::DateTime::parse_from_rfc3339(&execution.started_at)?
+            <= chrono::DateTime::parse_from_rfc3339(settled)?,
+        "retained Learner child settled before its launch"
+    );
+    Ok(*run)
 }
 
 /// Recover the original tested identity for a typed capture publication failure.
@@ -968,7 +1189,7 @@ pub(crate) fn inspect_succeeded_learner_history(
         "Learner handoff does not match the landing candidate"
     );
     let proof = learner_candidate_proof_attempt(project_root, item, attempt, Some(learned_commit))?;
-    inspect_native_learner_history(project_root, attempt, &proof, learning)?;
+    inspect_native_learner_history(project_root, attempt, &proof, learning, false)?;
     if let Cow::Owned(proof) = proof
         && proof
             .latest_materialized_write_index()
@@ -995,6 +1216,7 @@ fn inspect_native_learner_history(
     attempt: &Attempt,
     proof: &Attempt,
     learning: &AttemptLearning,
+    recovering_capture: bool,
 ) -> Result<Option<ArtifactRef>> {
     let runs = learning.runs;
     let interrupted = learning.is_in_progress();
@@ -1002,12 +1224,14 @@ fn inspect_native_learner_history(
     // Handoff publication occurs after Fluent accepts the learner result and
     // completes its native Task. Only the host's typed failure can match that
     // status; an unexplained Complete Task cannot authorize another run.
-    let expected_latest_status =
-        if succeeded || learning.failure_stage == Some(LearningFailureStage::HandoffPublication) {
-            TaskStatus::Complete
-        } else {
-            TaskStatus::Failed
-        };
+    let expected_latest_status = if succeeded
+        || recovering_capture
+        || learning.failure_stage == Some(LearningFailureStage::HandoffPublication)
+    {
+        TaskStatus::Complete
+    } else {
+        TaskStatus::Failed
+    };
     attempt.validate(&attempt.work_item_id)?;
     let writer_index = attempt
         .latest_materialized_write_index()
@@ -1184,7 +1408,7 @@ fn inspect_native_learner_history(
         crate::terminal_sessions::verify_retired_execution(
             &owner, &task.id, &task.role, &path, &execution,
         )?;
-        if succeeded && latest {
+        if (succeeded || recovering_capture) && latest {
             let receipt = fs::read(path.with_file_name("execution-receipt"))
                 .context("read successful Learn Task child receipt")?;
             crate::execution::verify_settled_child(&execution, &receipt, &owner)
@@ -1214,10 +1438,10 @@ fn inspect_native_learner_history(
             settled_interruption = Some(native_record);
         }
     }
-    if succeeded {
+    if succeeded || recovering_capture {
         anyhow::ensure!(
-            matched_latest,
-            "succeeded Learning requires a completed Learn Task from the latest logical run"
+            matched_latest || (recovering_capture && settled_interruption.is_some()),
+            "Learner capture requires a settled Learn Task from the latest logical run"
         );
     } else if !interrupted && !matched_latest {
         if expected_latest_status == TaskStatus::Complete {
@@ -1265,13 +1489,17 @@ pub(crate) fn verify_retired_correction_sources(
     attempt: &Attempt,
     writer: &Task,
 ) -> Result<()> {
-    let published = item.transitions.iter()
+    let published = item
+        .transitions
+        .iter()
         .filter(|transition| verification_retirement::is_retirement_transition(transition))
         .collect::<Vec<_>>();
     verification_retirement::validate_published_history(project_root, item, &published)?;
     let retired = verification_retirement::terminal_tasks(project_root, attempt)?;
     anyhow::ensure!(
-        attempt.corrections_bound_to(writer).all(|task| retired.contains(&task.id)),
+        attempt
+            .corrections_bound_to(writer)
+            .all(|task| retired.contains(&task.id)),
         "Learner advancement requires audited retirement of corrections bound to the Writer"
     );
     validate_superseded_learner_history(Some(project_root), attempt, &item.id)
@@ -1304,25 +1532,36 @@ pub(crate) fn verify_historical_learner_bindings(
     let tested_output = tested_attempt.tasks[writer_index].output.as_mut().unwrap();
     tested_output.commit.clone_from(&transition.from_commit);
     tested_output.learner_canonicalization = None;
-    let canonical = crate::recovery_contracts::assess_canonical_checks(project_root, &tested_attempt)?;
-    anyhow::ensure!(canonical.is_satisfied(), "Learner has unresolved canonical Tester checks");
+    let canonical =
+        crate::recovery_contracts::assess_canonical_checks(project_root, &tested_attempt)?;
+    anyhow::ensure!(
+        canonical.is_satisfied(),
+        "Learner has unresolved canonical Tester checks"
+    );
     let (tester, _) = canonical.tester_evidence();
     crate::candidate_gate::verify_learner_tester_binding(&attempt.artifacts, tester)?;
 
-    let prefix = format!("{}/runs/", crate::learner::handoff_dir_rel(&item.id, &attempt.id));
+    let prefix = format!(
+        "{}/runs/",
+        crate::learner::handoff_dir_rel(&item.id, &attempt.id)
+    );
     let mut gates = std::collections::BTreeMap::new();
-    for artifact in attempt.artifacts.iter().filter(|artifact| {
-        crate::candidate_gate::is_learner_gate_binding(artifact)
-    }) {
-        let run = artifact.path.strip_prefix(&prefix)
+    for artifact in attempt
+        .artifacts
+        .iter()
+        .filter(|artifact| crate::candidate_gate::is_learner_gate_binding(artifact))
+    {
+        let run = artifact
+            .path
+            .strip_prefix(&prefix)
             .and_then(|path| path.strip_suffix("/candidate-gate.json"))
             .and_then(learner_invocation_number)
             .context("Learner gate is outside its managed invocation")?;
-        let (binding, bytes) = crate::managed_artifact::bound_recovery_artifact(
-            project_root, &artifact.path,
-        )?;
+        let (binding, bytes) =
+            crate::managed_artifact::bound_recovery_artifact(project_root, &artifact.path)?;
         crate::candidate_gate::verify_retained_learner_gate_binding(&attempt.artifacts, &binding)?;
-        let gate = crate::candidate_gate::decode_candidate_gate(&bytes).map_err(anyhow::Error::msg)?;
+        let gate =
+            crate::candidate_gate::decode_candidate_gate(&bytes).map_err(anyhow::Error::msg)?;
         crate::candidate_gate::validate_retained_learner_gate(&gate)?;
         anyhow::ensure!(
             gate.tester_results_path.as_deref() == Some(tester.path.as_str())
@@ -1331,7 +1570,10 @@ pub(crate) fn verify_historical_learner_bindings(
         );
     }
     let mut successor = pre_rebase_tip.unwrap_or(&transition.to_commit);
-    anyhow::ensure!(successor != transition.from_commit, "Learner successor matches the reviewed Writer");
+    anyhow::ensure!(
+        successor != transition.from_commit,
+        "Learner successor matches the reviewed Writer"
+    );
     for gate in gates.values().rev() {
         anyhow::ensure!(
             gate.candidate_commit == successor,
@@ -1339,7 +1581,9 @@ pub(crate) fn verify_historical_learner_bindings(
         );
         if gate.base_commit != successor {
             let repository = crate::verification_assessment::committed_object_repository(
-                project_root, &output.workspace_path, &[&gate.base_commit, successor],
+                project_root,
+                &output.workspace_path,
+                &[&gate.base_commit, successor],
             )?;
             verify_expertise_successor(&repository, &gate.base_commit, successor)?;
         }
@@ -1357,7 +1601,9 @@ fn verify_expertise_successor(workspace: &Path, base: &str, successor: &str) -> 
     let paths = crate::review_invalidation::changed_paths_between(workspace, base, successor)?;
     anyhow::ensure!(
         !paths.is_empty()
-            && paths.iter().all(|path| crate::work_attempt_loop::is_learner_path_in_bounds(path)),
+            && paths
+                .iter()
+                .all(|path| crate::work_attempt_loop::is_learner_path_in_bounds(path)),
         "Learner candidate gate successor changes paths outside expertise or has no expertise change"
     );
     Ok(())

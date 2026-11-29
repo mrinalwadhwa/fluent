@@ -4075,12 +4075,19 @@ fn regenerate_provenance(
         Appended,
     }
 
-    let attempt = item.attempts.iter().find(|attempt| attempt.id == attempt_id)
+    let attempt = item
+        .attempts
+        .iter()
+        .find(|attempt| attempt.id == attempt_id)
         .context("landing Attempt is missing")?;
-    let writer_index = attempt.latest_materialized_write_index()
+    let writer_index = attempt
+        .latest_materialized_write_index()
         .context("landing Attempt has no completed Writer")?;
     let writer = &attempt.tasks[writer_index];
-    let latest_output = writer.output.as_ref().context("landing Writer has no output")?;
+    let latest_output = writer
+        .output
+        .as_ref()
+        .context("landing Writer has no output")?;
     let no_change_advance = if latest_output.learner_canonicalization.is_some()
         && attempt.corrections_bound_to(writer).next().is_some()
     {
@@ -4189,7 +4196,8 @@ fn regenerate_provenance(
                         output.base_commit = Some(accepted_base.to_string());
                     }
                     output.commit = new_tip.to_string();
-                    output.learner_canonicalization.as_mut().unwrap().to_commit = new_tip.to_string();
+                    output.learner_canonicalization.as_mut().unwrap().to_commit =
+                        new_tip.to_string();
                 }
                 NoChangeAdvance::Rebased { from_commit } => {
                     output.base_commit = Some(from_commit.clone());

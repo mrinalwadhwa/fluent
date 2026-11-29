@@ -919,10 +919,6 @@ fn retirement_task_audits<'a>(
                         TaskStatus::NeedsUser | TaskStatus::Planned
                     )
                     && writer.before.output.is_none()
-                    && writer.before.writer_correction_assignment.as_ref().is_some_and(|assignment| {
-                        assignment.source_task_id == audit.source_writer_id
-                            && assignment.source_candidate_commit == audit.candidate_commit
-                    })
                     && writer.after == superseded(&writer.before, &audit.recorded_at)
                     && attempt.tasks.contains(&writer.after)
                     && tasks

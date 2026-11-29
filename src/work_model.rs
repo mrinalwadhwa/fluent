@@ -2187,7 +2187,10 @@ impl WorkItem {
                                     == Some(LearningFailureStage::HandoffPublication))
                         })
                         && latest_completed_writer == Some(task_index)
-                        && (task.output.as_ref().is_some_and(|output| output.no_change.is_some())
+                        && (task
+                            .output
+                            .as_ref()
+                            .is_some_and(|output| output.no_change.is_some())
                             || attempt.corrections_bound_to(task).next().is_some())
                         && candidate.is_some_and(|candidate| {
                             candidate.candidate_commit == transition.to_commit
@@ -7148,13 +7151,21 @@ impl Attempt {
                     reason: "assignment source Task has no completed candidate output".into(),
                 });
             };
-            let matches_historical_commit = output.learner_canonicalization.as_ref()
-                .is_some_and(|transition| {
-                    transition.from_commit == assignment.source_candidate_commit
-                        && task.status == TaskStatus::Superseded
-                        && crate::lifecycle_recovery::verification_retirement::has_authority(self)
-                        && self.artifacts.iter().any(crate::candidate_gate::is_learner_gate_binding)
-                });
+            let matches_historical_commit =
+                output
+                    .learner_canonicalization
+                    .as_ref()
+                    .is_some_and(|transition| {
+                        transition.from_commit == assignment.source_candidate_commit
+                            && task.status == TaskStatus::Superseded
+                            && crate::lifecycle_recovery::verification_retirement::has_authority(
+                                self,
+                            )
+                            && self
+                                .artifacts
+                                .iter()
+                                .any(crate::candidate_gate::is_learner_gate_binding)
+                    });
             let matches_candidate = match &output.learner_canonicalization {
                 Some(_) => matches_historical_commit,
                 None => output.commit == assignment.source_candidate_commit,
@@ -11736,24 +11747,38 @@ impl WorkModelStore {
         target: &WorkItem,
     ) -> anyhow::Result<()> {
         for attempt in &current.attempts {
-            let Some(writer) = attempt.latest_materialized_write_index().map(|index| &attempt.tasks[index]) else {
+            let Some(writer) = attempt
+                .latest_materialized_write_index()
+                .map(|index| &attempt.tasks[index])
+            else {
                 continue;
             };
-            let Some(transition) = writer.output.as_ref()
+            let Some(transition) = writer
+                .output
+                .as_ref()
                 .and_then(|output| output.learner_canonicalization.as_ref())
                 .filter(|_| attempt.corrections_bound_to(writer).next().is_some())
             else {
                 continue;
             };
-            let next = target.attempts.iter().find(|next| next.id == attempt.id)
+            let next = target
+                .attempts
+                .iter()
+                .find(|next| next.id == attempt.id)
                 .ok_or_else(|| anyhow::anyhow!("Learner historical Attempt was removed"))?;
             anyhow::ensure!(
-                next.tasks.iter().find(|task| task.id == writer.id)
+                next.tasks
+                    .iter()
+                    .find(|task| task.id == writer.id)
                     .and_then(|task| task.output.as_ref())
                     .and_then(|output| output.learner_canonicalization.as_ref())
                     .is_some_and(|next| next.from_commit == transition.from_commit)
-                    && attempt.artifacts.iter()
-                        .filter(|artifact| crate::candidate_gate::is_learner_proof_binding(artifact))
+                    && attempt
+                        .artifacts
+                        .iter()
+                        .filter(|artifact| crate::candidate_gate::is_learner_proof_binding(
+                            artifact
+                        ))
                         .all(|artifact| next.artifacts.contains(artifact)),
                 "retained Learner historical proof changed"
             );
@@ -11761,31 +11786,39 @@ impl WorkModelStore {
         Ok(())
     }
 
-    fn validate_historical_learner_publication(
-        &self,
-        item: &WorkItem,
-    ) -> anyhow::Result<()> {
+    fn validate_historical_learner_publication(&self, item: &WorkItem) -> anyhow::Result<()> {
         for candidate in &item.merge_candidates {
             if candidate.merge_state.status == MergeCandidateMergeStatus::Merged {
                 continue;
             }
-            let attempt = item.attempts.iter()
+            let attempt = item
+                .attempts
+                .iter()
                 .find(|attempt| attempt.id == candidate.attempt_id)
                 .expect("validated Merge Candidate Attempt");
-            let has_historical_transition = attempt.latest_materialized_write_index()
-                .is_some_and(|index| {
-                    let writer = &attempt.tasks[index];
-                    writer.output.as_ref().is_some_and(|output| {
-                        output.learner_canonicalization.is_some()
-                            && attempt.corrections_bound_to(writer).next().is_some()
-                    })
-                });
+            let has_historical_transition =
+                attempt
+                    .latest_materialized_write_index()
+                    .is_some_and(|index| {
+                        let writer = &attempt.tasks[index];
+                        writer.output.as_ref().is_some_and(|output| {
+                            output.learner_canonicalization.is_some()
+                                && attempt.corrections_bound_to(writer).next().is_some()
+                        })
+                    });
             if has_historical_transition {
-                let rebased_from = crate::recovery_contracts::review_coverage::authenticate_rebase_history(
-                    &self.project_root, attempt, candidate,
-                )?.map(|history| history.origin);
+                let rebased_from =
+                    crate::recovery_contracts::review_coverage::authenticate_rebase_history(
+                        &self.project_root,
+                        attempt,
+                        candidate,
+                    )?
+                    .map(|history| history.origin);
                 crate::lifecycle_recovery::verify_historical_learner_bindings(
-                    &self.project_root, item, attempt, rebased_from,
+                    &self.project_root,
+                    item,
+                    attempt,
+                    rebased_from,
                 )?;
             }
         }
@@ -11843,14 +11876,15 @@ impl WorkModelStore {
                 });
             }
             if let Ok(current_item) = self.read_work_item_file_unlocked(&path, false) {
-                Self::preserve_historical_learner_proof(&current_item, work_item)
-                    .map_err(|error| WorkModelStorageError::InvalidModel {
+                Self::preserve_historical_learner_proof(&current_item, work_item).map_err(
+                    |error| WorkModelStorageError::InvalidModel {
                         path: path.clone(),
                         source: WorkModelError::InvalidRecoveryOperation {
                             attempt_id: work_item.id.clone(),
                             reason: error.to_string(),
                         },
-                    })?;
+                    },
+                )?;
                 context_retry_publications =
                     crate::recovery_contracts::context_retry::pending_publications(
                         work_item,
@@ -18922,13 +18956,19 @@ random banner prose that must be ignored
         attempt.artifacts.extend([
             ArtifactRef {
                 producer_id: crate::lifecycle_recovery::verification_retirement::PRODUCER.into(),
-                path: work_artifact_path("work-1", "attempt-1",
-                    "verification-writer-retirements/attempt-1-write-2/retirement.json"),
+                path: work_artifact_path(
+                    "work-1",
+                    "attempt-1",
+                    "verification-writer-retirements/attempt-1-write-2/retirement.json",
+                ),
             },
             ArtifactRef {
                 producer_id: format!("learner-candidate-gate:sha256:{}", "0".repeat(64)),
-                path: work_artifact_path("work-1", "attempt-1",
-                    "learner/runs/run-1/candidate-gate.json"),
+                path: work_artifact_path(
+                    "work-1",
+                    "attempt-1",
+                    "learner/runs/run-1/candidate-gate.json",
+                ),
             },
         ]);
         let output = attempt.tasks[0].output.as_mut().unwrap();
@@ -18937,7 +18977,9 @@ random banner prose that must be ignored
             to_commit: "expertise-successor".into(),
         });
         output.commit = "expertise-successor".into();
-        successor.create_or_get_merge_candidate("attempt-1").unwrap();
+        successor
+            .create_or_get_merge_candidate("attempt-1")
+            .unwrap();
         // These references describe a plausible transition but do not prove
         // that either the Writer retirement or the Learner gate happened.
         let bytes = snapshot_dir(tmp.path());
@@ -18946,11 +18988,20 @@ random banner prose that must be ignored
 
         let mutations: [fn(&mut WorkItem); 5] = [
             |item| item.merge_candidates[0].candidate_commit = "unrelated".into(),
-            |item| item.attempts[0].tasks[1].writer_correction_assignment.as_mut().unwrap()
-                .source_candidate_commit = "unrelated".into(),
-            |item| { item.attempts[0].artifacts.pop(); },
+            |item| {
+                item.attempts[0].tasks[1]
+                    .writer_correction_assignment
+                    .as_mut()
+                    .unwrap()
+                    .source_candidate_commit = "unrelated".into()
+            },
+            |item| {
+                item.attempts[0].artifacts.pop();
+            },
             |item| item.attempts[0].tasks[1].status = TaskStatus::Planned,
-            |item| { item.attempts[0].artifacts.remove(0); },
+            |item| {
+                item.attempts[0].artifacts.remove(0);
+            },
         ];
         for mutate in mutations {
             let mut invalid = successor.clone();

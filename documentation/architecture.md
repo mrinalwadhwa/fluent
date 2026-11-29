@@ -3019,6 +3019,19 @@ human recovery remains required. When a relaunchable failure's candidate has
 already merged, the retry runs in handoff-only mode: it serializes against land
 on the land lock, denies expertise writes, and discards any commit it makes, so
 the merged commit and target branch stay unchanged.
+Capture Learning can advance a reviewed candidate whose Writer is referenced
+by retired verification corrections. The Writer output retains the reviewed
+commit in its Learner provenance. The corrections and their retirement audit
+keep their original inputs and candidate. Fluent verifies the bound Learner
+gate, original Tester evidence, and retirement audit before publication and
+landing.
+
+If the capture committed its expertise before publishing the Work model, run
+`fluent attempt run <work-item-id> <attempt-id>` in the source checkout. Fluent can finish the retained
+invocation when its settled execution, submitted draft, and passing gate all
+match the exact clean expertise successor. The command reuses that invocation
+and publishes the handoff through the ordinary Learning and landing gates.
+
 When the command carries explicit coder, model, or effort flags, it persists the
 changed coder mapping through a fresh field-level Work-model mutation under that
 land lock; a flagless recovery leaves the mapping unchanged. It never writes a
