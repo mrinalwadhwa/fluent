@@ -45,16 +45,22 @@ fn learner_transition_preserves_reviewed_domains(project_root: &Path, output: &T
     })
 }
 
-/// Authenticate the complete rebase chain and return its original Writer tip.
-/// A later no-op retry must extend the chain instead of replacing this origin.
-pub(crate) fn authenticated_rebase_origin<'a>(
+pub(crate) struct AuthenticatedRebaseHistory<'a> {
+    pub(crate) origin: &'a str,
+    pub(crate) tip: &'a str,
+}
+
+/// Authenticate the complete chain from the original candidate to the latest
+/// completed Rebase tip, including transitions that have yet to be published.
+pub(crate) fn authenticate_rebase_history<'a>(
     project_root: &Path,
     attempt: &'a Attempt,
     candidate: &MergeCandidate,
-) -> Result<Option<&'a str>> {
+) -> Result<Option<AuthenticatedRebaseHistory<'a>>> {
     let mut origin = None;
     let mut prior_base = None;
     let mut prior_tip = None;
+    let mut has_candidate_input = false;
     let mut commits = Vec::new();
     for task in attempt
         .tasks
@@ -91,9 +97,10 @@ pub(crate) fn authenticated_rebase_origin<'a>(
         }
         prior_base = Some(base);
         prior_tip = Some(output.commit.as_str());
+        has_candidate_input |= base == candidate.candidate_commit;
         commits.extend([base, output.commit.as_str()]);
     }
-    let Some(tip) = prior_tip else {
+    let (Some(origin), Some(tip)) = (origin, prior_tip) else {
         return Ok(None);
     };
     commits.push(&candidate.candidate_commit);
@@ -147,17 +154,12 @@ pub(crate) fn authenticated_rebase_origin<'a>(
         };
         anyhow::ensure!(
             writer_matches
-                && ((prior_base == Some(candidate.candidate_commit.as_str())
-                    && source_head == tip)
+                && ((has_candidate_input && source_head == tip)
                     || published_post_rebase_transition),
-            "completed Rebase history does not start at the landing candidate"
-        );
-        anyhow::ensure!(
-            source_head == tip || published_post_rebase_transition,
-            "candidate HEAD changed after the completed Rebase history"
+            "completed Rebase history does not match the landing candidate"
         );
     }
-    Ok(origin)
+    Ok(Some(AuthenticatedRebaseHistory { origin, tip }))
 }
 
 /// Retain ordinary results only while every intervening Writer delta leaves
@@ -308,7 +310,8 @@ pub(crate) fn ensure_landing_review_bindings(
         .find(|task| task.kind == TaskKind::Tester && task.status == TaskStatus::Complete)
         .and_then(|task| task.review_context.as_ref())
         .map(|context| context.candidate_commit.as_str());
-    let rebased_from = authenticated_rebase_origin(project_root, attempt, candidate)?;
+    let rebased_from = authenticate_rebase_history(project_root, attempt, candidate)?
+        .map(|history| history.origin);
     // Rebase and capture Learning may move the final Writer's output pointer.
     // Normalize only proven commit transitions in this temporary selection view;
     // never rewrite saved contexts or turn an unknown commit into coverage.

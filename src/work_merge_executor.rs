@@ -8,7 +8,9 @@ use crate::coder::{CoderKind, CoderSandbox};
 use crate::content::ContentResolver;
 use crate::git;
 use crate::hooks::{self, HookContext, HookOutcome};
-use crate::recovery_contracts::review_coverage::ensure_landing_review_bindings as ensure_review_bindings_current;
+use crate::recovery_contracts::review_coverage::{
+    authenticate_rebase_history, ensure_landing_review_bindings as ensure_review_bindings_current,
+};
 use crate::work_model::{
     ArtifactRef, DurableTransitionMetadata, DurableTransitionOrigin, LandingIntent, MergeCandidate,
     MergeCandidateMergeState, MergeCandidateMergeStatus, MergeReviewState, Task, TaskKind,
@@ -637,16 +639,19 @@ fn merge_candidate_checked(
     let live_tip = head_commit(&source_workspace)?;
     // A failed capture landing can leave a completed rebase at a new source
     // HEAD while provenance regeneration has not updated the candidate yet.
-    let recorded_rebase_tip = item
-        .attempts
-        .iter()
-        .find(|attempt| attempt.id == candidate.attempt_id)
-        .and_then(|attempt| unpublished_rebase_tip(attempt, &candidate));
-    anyhow::ensure!(
-        live_tip == candidate.candidate_commit || recorded_rebase_tip == Some(live_tip.as_str()),
-        "candidate HEAD {live_tip} differs from reviewed Merge Candidate {}; rerun the Attempt before landing",
-        candidate.candidate_commit
-    );
+    if live_tip != candidate.candidate_commit {
+        let attempt = item
+            .attempts
+            .iter()
+            .find(|attempt| attempt.id == candidate.attempt_id)
+            .context("landing Attempt is missing")?;
+        let history = authenticate_rebase_history(config.project_root, attempt, &candidate)?;
+        anyhow::ensure!(
+            history.is_some_and(|history| history.tip == live_tip),
+            "candidate HEAD {live_tip} differs from reviewed Merge Candidate {}; rerun the Attempt before landing",
+            candidate.candidate_commit
+        );
+    }
     let target_workspace =
         resolve_workspace_path(config.project_root, &candidate.target_workspace.path);
     let artifact_dir = merge_artifact_dir(
@@ -2857,26 +2862,6 @@ fn set_candidate_executing_checked(
     .map_err(Into::into)
 }
 
-fn unpublished_rebase_tip<'a>(
-    attempt: &'a crate::work_model::Attempt,
-    candidate: &MergeCandidate,
-) -> Option<&'a str> {
-    attempt
-        .tasks
-        .iter()
-        .rev()
-        .find(|task| task.kind == TaskKind::Rebase)
-        .filter(|task| task.status == TaskStatus::Complete)
-        .and_then(|task| task.output.as_ref())
-        .filter(|output| {
-            output.base_commit.as_deref() == Some(candidate.candidate_commit.as_str())
-                && output.workspace_id == candidate.source_workspace.id
-                && output.workspace_path == candidate.source_workspace.path
-                && output.source_branch == candidate.source_branch
-        })
-        .map(|output| output.commit.as_str())
-}
-
 fn ensure_failed_landing_task_history(
     project_root: &Path,
     item: &WorkItem,
@@ -2913,20 +2898,19 @@ fn ensure_failed_landing_task_history(
             ensure_same_git_repository(project_root, &workspace)?;
             ensure_registered_worktree(project_root, &workspace)?;
             let tip = head_commit(&workspace)?;
-            let learned_commit = if item.learner_mode.is_capture() {
-                crate::recovery_contracts::review_coverage::authenticated_rebase_origin(
-                    project_root,
-                    attempt,
-                    candidate,
-                )?
-                .unwrap_or(&candidate.candidate_commit)
+            let history = if item.learner_mode.is_capture() {
+                authenticate_rebase_history(project_root, attempt, candidate)?
             } else {
-                &candidate.candidate_commit
+                None
             };
+            let learned_commit = history
+                .as_ref()
+                .map_or(candidate.candidate_commit.as_str(), |history| {
+                    history.origin
+                });
             anyhow::ensure!(
                 (tip == candidate.candidate_commit
-                    || (item.learner_mode.is_capture()
-                        && unpublished_rebase_tip(attempt, candidate) == Some(tip.as_str())))
+                    || history.is_some_and(|history| history.tip == tip))
                     && candidate_fully_clean(&workspace)?,
                 "Learner history requires the exact clean landing candidate"
             );
@@ -3467,6 +3451,9 @@ fn run_reserved_rebase(
     let launch_env = codex_worker
         .map(|worker| vec![worker.launch_env()])
         .unwrap_or_default();
+    // The checkout can already contain an unpublished Rebase result. Record
+    // the input that this invocation actually received.
+    let input_tip = head_commit(source_workspace)?;
     let execution = if native {
         let profile = sandbox_profile
             .as_ref()
@@ -3606,7 +3593,15 @@ fn run_reserved_rebase(
             &candidate.attempt_id,
             rebase_task_id,
             TaskStatus::Complete,
-            Some((candidate, &new_tip)),
+            Some(TaskOutput {
+                workspace_id: candidate.source_workspace.id.clone(),
+                workspace_path: candidate.source_workspace.path.clone(),
+                source_branch: candidate.source_branch.clone(),
+                base_commit: Some(input_tip),
+                commit: new_tip.clone(),
+                no_change: None,
+                learner_canonicalization: None,
+            }),
         )?;
         Ok(RebaseOutcome::Success { new_tip })
     } else {
@@ -3951,7 +3946,7 @@ fn update_rebase_task_status(
     attempt_id: &str,
     task_id: &str,
     status: TaskStatus,
-    result: Option<(&MergeCandidate, &str)>,
+    output: Option<TaskOutput>,
 ) -> Result<()> {
     let mut item = read_work_item_or_not_found(store, work_item_id)?;
     let attempt = item
@@ -3974,16 +3969,8 @@ fn update_rebase_task_status(
                 attempt_id
             )
         })?;
-    if let Some((candidate, tip)) = result {
-        task.output = Some(TaskOutput {
-            workspace_id: candidate.source_workspace.id.clone(),
-            workspace_path: candidate.source_workspace.path.clone(),
-            source_branch: candidate.source_branch.clone(),
-            base_commit: Some(candidate.candidate_commit.clone()),
-            commit: tip.to_string(),
-            no_change: None,
-            learner_canonicalization: None,
-        });
+    if let Some(output) = output {
+        task.output = Some(output);
     }
     if matches!(
         status,

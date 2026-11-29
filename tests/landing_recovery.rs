@@ -1003,13 +1003,41 @@ mod native_learner_landing {
             );
             assert_eq!(head(&fx.root), advanced_target);
 
+            // Advance the target while the first Rebase tip is still unpublished.
+            fs::write(fx.root.join("target.txt"), "advance during recovery\n").unwrap();
+            git_run(&fx.root, &["add", "target.txt"]);
+            git_run(
+                &fx.root,
+                &["commit", "-qm", "Advance target during recovery"],
+            );
+            let advanced_target = head(&fx.root);
+            fail_before_rebase_publication(&fx);
+            let second_tip =
+                git::run_stdout(&workspace, &["rev-parse", "HEAD"], "rebased tip").unwrap();
+            assert_ne!(second_tip, rebased);
+            let still_unpublished = fx.store.read_work_item("work-1").unwrap();
+            assert_eq!(
+                still_unpublished.merge_candidates[0].candidate_commit,
+                fx.candidate
+            );
+            assert_eq!(
+                still_unpublished.merge_candidates[0].merge_state.status,
+                MergeCandidateMergeStatus::Failed
+            );
+            let second_rebase = still_unpublished.attempts[0].tasks.last().unwrap();
+            let second_output = second_rebase.output.as_ref().unwrap();
+            assert_eq!(second_output.commit, second_tip);
+            assert_eq!(head(&fx.root), advanced_target);
+
             let error = retry_land(&fx).unwrap_err();
             assert!(
                 format!("{error:#}").contains("check-pre-merge failed (exit 42)"),
                 "{error:#}"
             );
             let published = fx.store.read_work_item("work-1").unwrap();
-            assert_eq!(published.merge_candidates[0].candidate_commit, rebased);
+            assert_eq!(second_output.base_commit.as_deref(), Some(rebased.as_str()));
+            assert_eq!(failed_task_history(&fx), history);
+            assert_eq!(published.merge_candidates[0].candidate_commit, second_tip);
             assert_eq!(
                 published.merge_candidates[0].merge_state.status,
                 MergeCandidateMergeStatus::Failed
@@ -1025,9 +1053,9 @@ mod native_learner_landing {
             fail_before_rebase_publication(&fx);
             let final_tip =
                 git::run_stdout(&workspace, &["rev-parse", "HEAD"], "rebased tip").unwrap();
-            assert_ne!(final_tip, rebased);
+            assert_ne!(final_tip, second_tip);
             let unpublished = fx.store.read_work_item("work-1").unwrap();
-            assert_eq!(unpublished.merge_candidates[0].candidate_commit, rebased);
+            assert_eq!(unpublished.merge_candidates[0].candidate_commit, second_tip);
             assert_eq!(
                 unpublished.merge_candidates[0].merge_state.status,
                 MergeCandidateMergeStatus::Failed
