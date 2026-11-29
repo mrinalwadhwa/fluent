@@ -1005,7 +1005,10 @@ pub fn execution_is_live(path: &Path) -> Result<bool> {
 
 /// Verify a retained execution's terminal state and owner without taking a
 /// writable record lock or repairing an interrupted launch.
-pub(crate) fn verify_settled(path: &Path, owner: &AttemptExecutionOwner) -> Result<()> {
+pub(crate) fn verify_settled(
+    path: &Path,
+    owner: &AttemptExecutionOwner,
+) -> Result<ExecutionRecord> {
     let record: ExecutionRecord = serde_json::from_slice(&std::fs::read(path)?)?;
     check_protocol(&record)?;
     anyhow::ensure!(
@@ -1018,7 +1021,7 @@ pub(crate) fn verify_settled(path: &Path, owner: &AttemptExecutionOwner) -> Resu
         "execution is unsettled, live, or belongs to another Attempt: {}",
         path.display()
     );
-    Ok(())
+    Ok(record)
 }
 
 /// Validate the exact record and receipt bytes retained by a settled native run.

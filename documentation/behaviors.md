@@ -6122,32 +6122,38 @@ tester_sandbox_recovery_reruns_same_tester_without_writer)
 
 WHEN `fluent queue resume <work-item-id> --attempt <attempt-id>` names a
 completed, review-passed Attempt whose Learner failed with a relaunchable
-disposition, and every Task is Complete or valid Superseded terminal history,
-exactly one pending unreviewed Merge Candidate still identifies the clean
-candidate HEAD, and no Learner run is live, THE SYSTEM SHALL append a resume
-dispatch bound to that Attempt.
+disposition, THE SYSTEM SHALL append an Attempt-bound resume dispatch only
+while exactly one pending unreviewed Merge Candidate identifies the clean
+candidate HEAD and no Learner run is live. Task history may include Complete
+Tasks and valid Superseded Tasks. If it includes failed native Learn Tasks,
+Fluent shall match them to settled executions, require the latest logical
+Learning run to have a matching failed Learn Task, and check the passing
+ordinary reviews and canonical Tester evidence for the candidate.
 Test: tests/binary.rs (learner_terminal_history_queue_resume_accepts_superseded)
 Test: src/queue.rs (resume_queues_and_claims_only_the_retryable_failed_learner)
 
 ### B2m
 
 WHEN the scheduler runs the resume dispatch from B2l, THE SYSTEM SHALL retry
-only the Learner and preserve the Writer, Tester, reviewer, and Merge Candidate
-records.
+only the Learner and preserve the failed Learn Task and its execution evidence,
+along with the Writer, Tester, reviewer, and Merge Candidate records.
 Test: tests/binary.rs (learner_terminal_history_scheduler_retries_only_learner)
 Test: tests/binary.rs (scheduler_resume_retries_only_a_failed_learner)
 
 ### B2n
 
-IF the Learner failure is not relaunchable, Task history is incomplete or
-invalid, a Learner run is live, or the candidate is missing, ambiguous,
-reviewed, landed, moved, or dirty, THEN THE SYSTEM SHALL reject the resume
-without changing the queue.
+IF the Learner failure is not relaunchable, Learner history does not match,
+unrelated work is failed or incomplete, Learner execution is live or unsettled,
+review or Tester proof no longer qualifies, or the candidate is missing,
+ambiguous, reviewed, landed, moved, or dirty, THEN THE SYSTEM SHALL reject the
+resume without changing the queue or completed work.
 Test: tests/binary.rs (learner_terminal_history_preserves_rejection_guards)
 Test: src/queue.rs (resume_rejects_a_dirty_learner_retry_candidate_without_queue_mutation,
-resume_rejects_a_non_relaunchable_learner_without_queue_mutation,
-resume_rejects_a_live_learner_without_queue_mutation,
-resume_rejects_an_incomplete_task_in_a_learner_retry,
+learner_retry_rejects_non_relaunchable_failure_without_queue_mutation,
+learner_retry_rejects_live_owner_without_queue_mutation,
+learner_retry_rejects_unrelated_incomplete_tasks,
+learner_retry_rejects_stale_or_conflicting_logical_history,
+learner_retry_rejects_changed_review_or_tester_proof,
 resume_rejects_a_moved_learner_retry_candidate,
 resume_rejects_a_reviewed_or_landed_learner_candidate,
 resume_rejects_a_missing_or_ambiguous_learner_candidate)
@@ -6157,7 +6163,8 @@ resume_rejects_a_missing_or_ambiguous_learner_candidate)
 IF a candidate no longer satisfies B2l when the scheduler claims its admitted
 resume, THEN THE SYSTEM SHALL reject the claim and leave the dispatch queued.
 Test: tests/binary.rs (learner_terminal_history_claim_revalidates_current_tasks)
-Test: src/queue.rs (claim_rejects_a_learner_candidate_dirtied_after_resume)
+Test: src/queue.rs (learner_retry_claim_rejects_candidate_dirtied_after_resume,
+learner_retry_claim_rejects_unsettled_execution_after_resume)
 
 ### B2p
 
@@ -9926,11 +9933,18 @@ Test: tests/binary.rs (learner_retry_completes_existing_record_idempotently)
 WHEN `fluent attempt run <work-item-id> <attempt-id>` is invoked for an
 otherwise complete code-producing Attempt whose learning record is failed with
 a relaunchable disposition and whose Task history contains Complete Tasks and
-valid Superseded terminal history,
-THE SYSTEM SHALL retry only the Learner and its candidate or handoff
-bookkeeping without rerunning the Writer, Tester, or reviewers.
+valid Superseded Tasks, THE SYSTEM SHALL retry only the Learner and its
+candidate or handoff bookkeeping. For a pre-land retry with retained failed
+native Learn Tasks, THE SYSTEM SHALL recheck the clean pending candidate,
+passing reviews and canonical Tester evidence, the latest logical Learning
+run, and settled execution with no live owner before reserving a new run.
+It shall preserve the failed Learn Tasks and reject unrelated incomplete work.
+For an interrupted native retry, it shall require proof that the previous
+execution and terminal resources have settled before reserving a replacement.
 Test: tests/binary.rs (learner_terminal_history_foreground_retries_only_learner)
 Test: tests/binary.rs (attempt_run_retries_only_failed_learner)
+Test: src/queue.rs (learner_retry_foreground_rechecks_and_runs_only_the_learner,
+learner_retry_foreground_checks_interrupted_native_execution)
 
 ### B11b
 

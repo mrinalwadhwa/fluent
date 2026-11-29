@@ -4433,15 +4433,24 @@ fn run_prepared_learner_step(
     let attempt_id = item.attempts[attempt_index].id.clone();
     let attempt = &item.attempts[attempt_index];
     let learner_coder = attempt.coder_mapping.for_task_kind(TaskKind::Write).coder;
-    let retrying_failed_native_learner = !mode.is_post_land()
-        && attempt
+    let has_native_retry_history = |attempt: &Attempt| {
+        attempt
             .learning
             .as_ref()
-            .is_some_and(AttemptLearning::is_failed)
-        && attempt
-            .tasks
-            .iter()
-            .any(|task| task.kind == TaskKind::Learn && task.status == TaskStatus::Failed);
+            .is_some_and(|learning| learning.is_failed() || learning.is_in_progress())
+            && attempt
+                .tasks
+                .iter()
+                .any(|task| task.kind == TaskKind::Learn)
+    };
+    let retrying_native_learner = has_native_retry_history(attempt);
+    #[cfg(test)]
+    crate::test_lock_probe::reach(
+        "learner-retry",
+        &work_item_id,
+        "foreground",
+        "before-reservation",
+    );
     let result = (|| {
         // A fresh, lock-held reservation with landing validation. It re-reads the durable
         // state under the model lock and decides whether THIS runner launches, so a
@@ -4453,7 +4462,15 @@ fn run_prepared_learner_step(
         mutate_attempt_work_item(store, &work_item_id, |item| {
             let index = attempt_index_by_id(item, &attempt_id)?;
             item.attempts[index].ensure_not_canceled()?;
-            if retrying_failed_native_learner {
+            if !mode.is_post_land()
+                && (retrying_native_learner || has_native_retry_history(&item.attempts[index]))
+            {
+                if !has_native_retry_history(&item.attempts[index]) {
+                    return Err(WorkModelError::AttemptResumeIneligible {
+                        attempt_id: attempt_id.clone(),
+                        reason: "native Learner retry history changed before reservation".into(),
+                    });
+                }
                 crate::lifecycle_recovery::inspect_learner_retry_launch(
                     project_root,
                     item,

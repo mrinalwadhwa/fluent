@@ -632,8 +632,13 @@ pub(crate) fn inspect_learner_retry_launch(
         .learning
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Attempt {attempt_id:?} has no failed Learner record"))?;
-    if !learning.is_failed() {
-        anyhow::bail!("Attempt {attempt_id:?} Learner has not failed");
+    let has_learn_history = attempt
+        .tasks
+        .iter()
+        .any(|task| task.kind == TaskKind::Learn);
+    let interrupted = learning.is_in_progress() && has_learn_history;
+    if !(learning.is_failed() || interrupted) {
+        anyhow::bail!("Attempt {attempt_id:?} has no failed or interrupted Learner run");
     }
     if !learning.is_relaunchable() {
         anyhow::bail!("Attempt {attempt_id:?} Learner failure is not relaunchable");
@@ -678,12 +683,8 @@ pub(crate) fn inspect_learner_retry_launch(
         anyhow::bail!("Learner retry candidate workspace is dirty");
     }
 
-    let has_failed_learn_task = attempt
-        .tasks
-        .iter()
-        .any(|task| task.kind == TaskKind::Learn && task.status == TaskStatus::Failed);
-    if has_failed_learn_task {
-        inspect_failed_learn_tasks(project_root, attempt, learning.runs)?;
+    if has_learn_history {
+        inspect_native_learner_history(project_root, attempt, learning.runs, interrupted)?;
         crate::recovery_contracts::review_coverage::ensure_landing_review_bindings(
             project_root,
             item,
@@ -701,10 +702,13 @@ pub(crate) fn inspect_learner_retry_launch(
     Ok(())
 }
 
-/// Bind native invocations to their reserved Learner run directories. The run
-/// directory number identifies an invocation, while Learning.runs counts the
-/// logical transactions that can each reserve several schema-repair invocations.
-fn inspect_failed_learn_tasks(project_root: &Path, attempt: &Attempt, runs: u32) -> Result<()> {
+/// Associate native Learn Tasks with the logical runs that reserved them.
+fn inspect_native_learner_history(
+    project_root: &Path,
+    attempt: &Attempt,
+    runs: u32,
+    interrupted: bool,
+) -> Result<()> {
     attempt.validate(&attempt.work_item_id)?;
     let writer_index = attempt
         .latest_materialized_write_index()
@@ -730,15 +734,9 @@ fn inspect_failed_learn_tasks(project_root: &Path, attempt: &Attempt, runs: u32)
         })
         .map(|(index, _)| index)
         .context("Learner retry has no completed canonical Tester after the Writer")?;
-    let latest_learner = attempt
-        .tasks
-        .iter()
-        .rfind(|task| task.kind == TaskKind::Learn);
     anyhow::ensure!(
-        attempt.terminal_mode == crate::work_model::TerminalMode::Native
-            && runs > 0
-            && latest_learner.is_some_and(|task| task.status == TaskStatus::Failed),
-        "Learner retry Tasks do not match the latest failed Learning run"
+        attempt.terminal_mode == crate::work_model::TerminalMode::Native && runs > 0,
+        "Learner retry Tasks do not match native Learning history"
     );
     let run_prefix = format!(
         "{}/runs/",
@@ -749,7 +747,7 @@ fn inspect_failed_learn_tasks(project_root: &Path, attempt: &Attempt, runs: u32)
         work_item_id: attempt.work_item_id.clone(),
         attempt_id: attempt.id.clone(),
     };
-    let mut reserved_runs = std::collections::BTreeSet::new();
+    let mut reservations = std::collections::BTreeMap::new();
     for reference in &attempt.artifacts {
         if reference.producer_id != "local-execution" {
             continue;
@@ -757,25 +755,68 @@ fn inspect_failed_learn_tasks(project_root: &Path, attempt: &Attempt, runs: u32)
         let Some(relative) = reference.path.strip_prefix(&run_prefix) else {
             continue;
         };
-        let name = relative.strip_suffix("/execution.json");
-        anyhow::ensure!(
-            name.is_some_and(|name| {
-                name.strip_prefix("run-")
-                    .and_then(|suffix| suffix.parse::<u64>().ok())
-                    .is_some_and(|number| number > 0 && name == format!("run-{number}"))
-                    && reserved_runs.insert(name)
-            }),
-            "Learner retry has an invalid or duplicate run execution reference"
-        );
+        let number = relative
+            .strip_suffix("/execution.json")
+            .and_then(learner_invocation_number)
+            .context("Learner retry has an invalid run execution reference")?;
         let path =
             crate::managed_artifact::validate_managed_file_path(project_root, &reference.path)?;
-        crate::execution::verify_settled(&path, &owner)?;
+        let record = crate::execution::verify_settled(&path, &owner)?;
+        let started = chrono::DateTime::parse_from_rfc3339(&record.started_at)?;
+        let settled = chrono::DateTime::parse_from_rfc3339(
+            record
+                .settled_at
+                .as_deref()
+                .context("Learner execution has no settlement time")?,
+        )?;
+        anyhow::ensure!(
+            started < settled && reservations.insert(number, (started, settled)).is_none(),
+            "Learner retry has invalid or duplicate run execution history"
+        );
+    }
+
+    // Fluent reserves the initial invocation and all repair slots before any
+    // launch, and settles every slot before releasing the Learner lease. A
+    // batch therefore shares an overlap, and successive batches are disjoint.
+    // Counting slots would let unused repairs stand in for a missing later run.
+    struct RunBatch {
+        last_start: chrono::DateTime<chrono::FixedOffset>,
+        first_settlement: chrono::DateTime<chrono::FixedOffset>,
+        last_settlement: chrono::DateTime<chrono::FixedOffset>,
+    }
+
+    let mut batches: Vec<RunBatch> = Vec::new();
+    let mut invocation_batches = std::collections::BTreeMap::new();
+    for (&number, &(started, settled)) in &reservations {
+        if let Some(batch) = batches.last_mut()
+            && started <= batch.last_settlement
+        {
+            anyhow::ensure!(
+                started >= batch.last_start && started < batch.first_settlement,
+                "Learner retry has ambiguous logical run execution history"
+            );
+            batch.last_start = started;
+            batch.first_settlement = batch.first_settlement.min(settled);
+            batch.last_settlement = batch.last_settlement.max(settled);
+        } else {
+            batches.push(RunBatch {
+                last_start: started,
+                first_settlement: settled,
+                last_settlement: settled,
+            });
+        }
+        invocation_batches.insert(number, batches.len());
     }
     anyhow::ensure!(
-        reserved_runs.len() >= runs as usize,
-        "Learner retry is missing persisted run execution history"
+        batches.len() == runs as usize,
+        "Learner retry execution history does not match the logical run count"
     );
 
+    let latest_learner = attempt
+        .tasks
+        .iter()
+        .rposition(|task| task.kind == TaskKind::Learn);
+    let mut matched_latest_failure = false;
     let mut last_invocation = 0;
     for (index, task) in attempt.tasks.iter().enumerate() {
         if task.kind != TaskKind::Learn || task.status == TaskStatus::Superseded {
@@ -788,28 +829,42 @@ fn inspect_failed_learn_tasks(project_root: &Path, attempt: &Attempt, runs: u32)
             continue;
         }
         let area = work_artifact_path(&attempt.work_item_id, &attempt.id, &task.id);
-        let invocation = task.id.strip_prefix(&format!("{}-learn-", attempt.id));
-        let number = invocation
-            .filter(|name| reserved_runs.contains(name))
-            .and_then(|name| name.strip_prefix("run-"))
-            .and_then(|suffix| suffix.parse::<u64>().ok());
+        let number = task
+            .id
+            .strip_prefix(&format!("{}-learn-", attempt.id))
+            .and_then(learner_invocation_number)
+            .context("Learn Task has an invalid invocation identity")?;
+        let batch = *invocation_batches
+            .get(&number)
+            .with_context(|| format!("Learn Task {:?} has no matching run execution", task.id))?;
+        let task_started = chrono::DateTime::parse_from_rfc3339(
+            task.started_at
+                .as_deref()
+                .context("Learn Task has no start time")?,
+        )?;
+        let latest = batch == runs as usize && latest_learner == Some(index);
+        let window = &batches[batch - 1];
+        let interrupted_task = interrupted && latest && task.status == TaskStatus::Executing;
         anyhow::ensure!(
             index > tester_index
-                && number.is_some_and(|number| number > last_invocation)
-                && matches!(task.status, TaskStatus::Complete | TaskStatus::Failed)
+                && number > last_invocation
+                && task_started >= window.last_start
+                && task_started < window.first_settlement
+                && (interrupted_task
+                    || (matches!(task.status, TaskStatus::Complete | TaskStatus::Failed)
+                        && task.completed_at.is_some()))
                 && task.role == "learner"
                 && task.workspace_access.reads.is_empty()
                 && task.workspace_access.writes.is_empty()
                 && task
                     .artifact_area
                     .as_ref()
-                    .is_some_and(|record| record.path == area)
-                && task.started_at.is_some()
-                && task.completed_at.is_some(),
+                    .is_some_and(|record| record.path == area),
             "Learner retry Task {:?} does not match a settled Learning invocation",
             task.id
         );
-        last_invocation = number.expect("checked invocation number");
+        last_invocation = number;
+        matched_latest_failure = latest && task.status == TaskStatus::Failed;
         let lock = crate::lease::task_lock_path(project_root, &attempt.work_item_id, &task.id);
         anyhow::ensure!(
             !crate::lease::is_leased(&lock),
@@ -824,7 +879,16 @@ fn inspect_failed_learn_tasks(project_root: &Path, attempt: &Attempt, runs: u32)
             })?;
         crate::execution::verify_settled(&path, &owner)?;
     }
+    anyhow::ensure!(
+        interrupted || matched_latest_failure,
+        "Learner retry requires a failed Learn Task from the latest logical run"
+    );
     validate_superseded_learner_history(Some(project_root), attempt, &attempt.work_item_id)
+}
+
+fn learner_invocation_number(name: &str) -> Option<u64> {
+    let number = name.strip_prefix("run-")?.parse().ok()?;
+    (number > 0 && name == format!("run-{number}")).then_some(number)
 }
 
 /// A completed Attempt may retain superseded Tasks from supported recovery.

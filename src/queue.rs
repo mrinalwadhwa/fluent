@@ -2225,6 +2225,34 @@ mod tests {
             .unwrap();
     }
 
+    fn record_learner_execution(
+        project: &Path,
+        id: &str,
+        attempt: &str,
+        area: &str,
+        started: &str,
+        settled: &str,
+    ) -> PathBuf {
+        let path = crate::execution::record_path_for_artifact(project, area);
+        crate::execution::prepare_launch(
+            &path,
+            Some(crate::execution::AttemptExecutionOwner {
+                project_root: project.to_path_buf(),
+                work_item_id: id.into(),
+                attempt_id: attempt.into(),
+            }),
+        )
+        .unwrap()
+        .settle_unused()
+        .unwrap();
+        let mut record: crate::execution::ExecutionRecord =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record.started_at = started.into();
+        record.settled_at = Some(settled.into());
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        path
+    }
+
     fn write_blocked_relaunchable_learner(tmp: &Path, id: &str, attempt_id: &str) -> PathBuf {
         crate::git::run(tmp, &["init", "-q"], "initialize learner recovery project").unwrap();
         crate::git::run(
@@ -2285,40 +2313,30 @@ mod tests {
         let candidate =
             crate::git::run_stdout(&workspace, &["rev-parse", "HEAD"], "candidate").unwrap();
 
-        let run_area = format!(
-            "{}/runs/run-1",
-            crate::learner::handoff_dir_rel(id, attempt_id)
-        );
-        let execution_path = crate::execution::record_path_for_artifact(tmp, &run_area);
-        fs::create_dir_all(execution_path.parent().unwrap()).unwrap();
-        crate::execution::prepare_launch(
-            &execution_path,
-            Some(crate::execution::AttemptExecutionOwner {
-                project_root: tmp.to_path_buf(),
-                work_item_id: id.into(),
-                attempt_id: attempt_id.into(),
-            }),
-        )
-        .unwrap()
-        .settle_unused()
-        .unwrap();
-
+        let run_root = crate::learner::handoff_dir_rel(id, attempt_id);
+        let reservations = [1, 2].map(|number| {
+            record_learner_execution(
+                tmp,
+                id,
+                attempt_id,
+                &format!("{run_root}/runs/run-{number}"),
+                "2025-01-01T00:00:01Z",
+                "2025-01-01T00:00:05Z",
+            )
+        });
         let native_area = crate::work_model::work_artifact_path(
             id,
             attempt_id,
             &format!("{attempt_id}-learn-run-1"),
         );
-        crate::execution::prepare_launch(
-            &tmp.join(&native_area).join("transcript.jsonl"),
-            Some(crate::execution::AttemptExecutionOwner {
-                project_root: tmp.to_path_buf(),
-                work_item_id: id.into(),
-                attempt_id: attempt_id.into(),
-            }),
-        )
-        .unwrap()
-        .settle_unused()
-        .unwrap();
+        record_learner_execution(
+            tmp,
+            id,
+            attempt_id,
+            &native_area,
+            "2025-01-01T00:00:03Z",
+            "2025-01-01T00:00:04Z",
+        );
 
         write_planned_attempt(tmp, id, attempt_id);
         add(tmp, id, Some(3)).unwrap();
@@ -2351,10 +2369,9 @@ mod tests {
                 learner.artifact_area = Some(crate::work_model::TaskArtifactArea {
                     path: crate::work_model::work_artifact_path(id, attempt_id, &learner.id),
                 });
-                let now = crate::work_model::now_iso8601();
-                learner.created_at = Some(now.clone());
-                learner.started_at = Some(now.clone());
-                learner.completed_at = Some(now);
+                learner.created_at = Some("2025-01-01T00:00:02Z".into());
+                learner.started_at = learner.created_at.clone();
+                learner.completed_at = Some("2025-01-01T00:00:04Z".into());
                 let mut checked = learner.clone();
                 checked.status = TaskStatus::Complete;
                 checked.workspace_access.reads = vec![crate::work_model::WorkspaceRef {
@@ -2397,14 +2414,12 @@ mod tests {
                 checked.artifact_area = Some(crate::work_model::TaskArtifactArea { path: area });
                 attempt.tasks.push(checked);
                 attempt.tasks.push(learner);
-                attempt.artifacts.push(ArtifactRef {
-                    producer_id: "local-execution".into(),
-                    path: execution_path
-                        .strip_prefix(tmp)
-                        .unwrap()
-                        .display()
-                        .to_string(),
-                });
+                attempt
+                    .artifacts
+                    .extend(reservations.iter().map(|path| ArtifactRef {
+                        producer_id: "local-execution".into(),
+                        path: path.strip_prefix(tmp).unwrap().display().to_string(),
+                    }));
                 attempt.learning = Some(AttemptLearning::failed(1, "retry learner"));
                 item.create_or_get_merge_candidate(attempt_id)?;
                 Ok(())
@@ -3179,6 +3194,36 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         fs::remove_file(unreviewed).unwrap();
+        let review = project
+            .join(crate::work_model::work_artifact_path(
+                "wi-1",
+                "attempt-1",
+                "attempt-1-review-1-tests",
+            ))
+            .join("review.md");
+        let saved_review = fs::read(&review).unwrap();
+        let probe = crate::test_lock_probe::ScopedLockProbe::install(
+            "learner-retry",
+            "wi-1",
+            Some(("foreground", "before-reservation")),
+        );
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(&run);
+            assert!(probe.wait_for("foreground", "before-reservation"));
+            fs::write(&review, "Verdict: fail\n").unwrap();
+            probe.release();
+            let error = worker.join().unwrap().unwrap_err();
+            assert!(
+                format!("{error:#}").contains("ordinary tests review binding"),
+                "{error:#}"
+            );
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+        assert_eq!(fs::read(&review).unwrap(), b"Verdict: fail\n");
+        fs::write(review, saved_review).unwrap();
+        drop(probe);
+
         let result = run().unwrap();
         assert!(matches!(
             result.outcomes.as_slice(),
@@ -3202,6 +3247,113 @@ mod tests {
             after.merge_candidates[0].candidate_commit,
             before.merge_candidates[0].candidate_commit
         );
+    }
+
+    #[test]
+    fn learner_retry_foreground_checks_interrupted_native_execution() {
+        use crate::work_attempt_loop::{WorkAttemptRunConfig, WorkAttemptRunOutcome, run_attempt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap().join("main");
+        setup_project(&project);
+        write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        let store = WorkModelStore::new(&project);
+        let run_area = format!(
+            "{}/runs/run-3",
+            crate::learner::handoff_dir_rel("wi-1", "attempt-1")
+        );
+        let reservation = record_learner_execution(
+            &project,
+            "wi-1",
+            "attempt-1",
+            &run_area,
+            "2025-01-01T00:01:01Z",
+            "2025-01-01T00:01:05Z",
+        );
+        let task_id = "attempt-1-learn-run-3";
+        let area = crate::work_model::work_artifact_path("wi-1", "attempt-1", task_id);
+        let native = record_learner_execution(
+            &project,
+            "wi-1",
+            "attempt-1",
+            &area,
+            "2025-01-01T00:01:03Z",
+            "2025-01-01T00:01:04Z",
+        );
+        store
+            .mutate_work_item("wi-1", |item| {
+                let attempt = &mut item.attempts[0];
+                let mut task = attempt.tasks.last().unwrap().clone();
+                task.id = task_id.into();
+                task.status = TaskStatus::Executing;
+                task.created_at = Some("2025-01-01T00:01:02Z".into());
+                task.started_at = task.created_at.clone();
+                task.completed_at = None;
+                task.artifact_area.as_mut().unwrap().path = area.clone();
+                attempt.tasks.push(task);
+                attempt.artifacts.push(ArtifactRef {
+                    producer_id: "local-execution".into(),
+                    path: reservation
+                        .strip_prefix(&project)
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                });
+                attempt.learning = Some(AttemptLearning::in_progress(2));
+                Ok(())
+            })
+            .unwrap();
+        let before = store.read_work_item("wi-1").unwrap();
+        let native_bytes = fs::read(&native).unwrap();
+        let mut record: crate::execution::ExecutionRecord =
+            serde_json::from_slice(&native_bytes).unwrap();
+        record.state = crate::execution::ExecutionState::Running;
+        record.settled_at = None;
+        let running = serde_json::to_vec(&record).unwrap();
+        fs::write(&native, &running).unwrap();
+        let resolver = crate::content::ContentResolver::new(Some(&project));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let learner = |_: &crate::work_attempt_loop::LearnerCoderRequest<'_>| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let run = || {
+            run_attempt(WorkAttemptRunConfig {
+                project_root: &project,
+                store: &store,
+                work_item_id: "wi-1",
+                attempt_id: "attempt-1",
+                resolver: &resolver,
+                extra_args: &[],
+                no_sandbox: false,
+                tester_no_sandbox: false,
+                resume_cancellation_requested_at: None,
+                coder_mapping_inputs: None,
+                learner_run_coder: Some(&learner),
+            })
+        };
+        let error = run().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("execution is unsettled"),
+            "{error:#}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+        assert_eq!(fs::read(&native).unwrap(), running);
+
+        fs::write(&native, &native_bytes).unwrap();
+        let result = run().unwrap();
+        assert!(matches!(
+            result.outcomes.as_slice(),
+            [WorkAttemptRunOutcome::MergeCandidateReady { .. }]
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let after = store.read_work_item("wi-1").unwrap();
+        assert_eq!(
+            &after.attempts[0].tasks[..before.attempts[0].tasks.len()],
+            &before.attempts[0].tasks
+        );
+        assert_eq!(fs::read(native).unwrap(), native_bytes);
     }
 
     #[test]
@@ -3336,8 +3488,6 @@ mod tests {
             (TaskKind::Review, TaskStatus::Failed),
             (TaskKind::Tester, TaskStatus::Failed),
             (TaskKind::Verification, TaskStatus::Failed),
-            (TaskKind::Learn, TaskStatus::Planned),
-            (TaskKind::Learn, TaskStatus::Executing),
             (TaskKind::Learn, TaskStatus::Failed),
         ] {
             let task = item.attempts[0]
@@ -3371,6 +3521,157 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), bytes);
             fs::write(path, original).unwrap();
             assert_eq!(store.read_work_item("wi-1").unwrap(), item);
+        }
+
+        for status in [TaskStatus::Planned, TaskStatus::Executing] {
+            store
+                .mutate_work_item("wi-1", |item| {
+                    let attempt = &mut item.attempts[0];
+                    let mut extra = attempt.tasks.last().unwrap().clone();
+                    extra.id = "attempt-1-learn-run-2".into();
+                    extra.artifact_area.as_mut().unwrap().path =
+                        crate::work_model::work_artifact_path("wi-1", "attempt-1", &extra.id);
+                    extra.status = status.clone();
+                    extra.completed_at = None;
+                    if status == TaskStatus::Planned {
+                        extra.started_at = None;
+                    }
+                    attempt.tasks.push(extra);
+                    Ok(())
+                })
+                .unwrap();
+            let incomplete = store.read_work_item("wi-1").unwrap();
+            assert!(
+                resume(&project, "wi-1", "attempt-1", None).is_err(),
+                "{status:?}"
+            );
+            assert_eq!(
+                fs::read(queue_file(&project, "wi-1")).unwrap(),
+                queue_before
+            );
+            assert_eq!(store.read_work_item("wi-1").unwrap(), incomplete);
+            store
+                .mutate_work_item("wi-1", |item| {
+                    item.attempts[0].tasks.pop();
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn learner_retry_rejects_stale_or_conflicting_logical_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("main");
+        setup_project(&project);
+        write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        let store = WorkModelStore::new(&project);
+        resume(&project, "wi-1", "attempt-1", None).unwrap();
+        let queued = fs::read(queue_file(&project, "wi-1")).unwrap();
+
+        let run_area = format!(
+            "{}/runs/run-3",
+            crate::learner::handoff_dir_rel("wi-1", "attempt-1")
+        );
+        let newer = record_learner_execution(
+            &project,
+            "wi-1",
+            "attempt-1",
+            &run_area,
+            "2025-01-01T00:01:01Z",
+            "2025-01-01T00:01:05Z",
+        );
+        let newer = ArtifactRef {
+            producer_id: "local-execution".into(),
+            path: newer.strip_prefix(&project).unwrap().display().to_string(),
+        };
+        for (runs, later_reservation, status, diagnostic) in [
+            (2, false, TaskStatus::Failed, "logical run count"),
+            (
+                2,
+                true,
+                TaskStatus::Failed,
+                "failed Learn Task from the latest logical run",
+            ),
+            (
+                1,
+                false,
+                TaskStatus::Complete,
+                "failed Learn Task from the latest logical run",
+            ),
+        ] {
+            store
+                .mutate_work_item("wi-1", |item| {
+                    let attempt = &mut item.attempts[0];
+                    attempt.learning = Some(AttemptLearning::failed(runs, "mismatched Learning"));
+                    attempt.tasks.last_mut().unwrap().status = status.clone();
+                    attempt.artifacts.retain(|artifact| artifact != &newer);
+                    if later_reservation {
+                        attempt.artifacts.push(newer.clone());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let before = store.read_work_item("wi-1").unwrap();
+            let resume_error = resume(&project, "wi-1", "attempt-1", Some(8)).unwrap_err();
+            assert!(
+                format!("{resume_error:#}").contains(diagnostic),
+                "{resume_error:#}"
+            );
+            let claim_error = claim(&project, "wi-1", "attempt-1").unwrap_err();
+            assert!(
+                format!("{claim_error:#}").contains(diagnostic),
+                "{claim_error:#}"
+            );
+            assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), queued);
+            assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn learner_retry_rejects_changed_review_or_tester_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("main");
+        setup_project(&project);
+        write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        let store = WorkModelStore::new(&project);
+        let before = store.read_work_item("wi-1").unwrap();
+        let queued = fs::read(queue_file(&project, "wi-1")).unwrap();
+        for (task, file, diagnostic) in [
+            (
+                "attempt-1-review-1-tests",
+                "review.md",
+                "ordinary tests review binding",
+            ),
+            (
+                "attempt-1-tester",
+                "tester-results.json",
+                "different or missing candidate binding",
+            ),
+        ] {
+            let path = project
+                .join(crate::work_model::work_artifact_path(
+                    "wi-1",
+                    "attempt-1",
+                    task,
+                ))
+                .join(file);
+            let original = fs::read(&path).unwrap();
+            let bytes = if file == "review.md" {
+                b"Verdict: fail\n".to_vec()
+            } else {
+                let mut results: crate::tester::TesterResults =
+                    serde_json::from_slice(&original).unwrap();
+                results.candidate_commit = Some("wrong-candidate".into());
+                serde_json::to_vec(&results).unwrap()
+            };
+            fs::write(&path, &bytes).unwrap();
+            let error = resume(&project, "wi-1", "attempt-1", None).unwrap_err();
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+            assert_eq!(fs::read(queue_file(&project, "wi-1")).unwrap(), queued);
+            assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            fs::write(path, original).unwrap();
         }
     }
 
