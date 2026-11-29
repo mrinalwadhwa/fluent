@@ -535,7 +535,6 @@ impl LaunchReservation {
         );
         current.state = ExecutionState::Settled;
         current.settled_at = Some(crate::work_model::now_iso8601());
-        crate::atomic_write::atomic_write(&self.path, &serde_json::to_vec_pretty(&current)?)?;
         if let Some(proof) = learner_unused_proof(&self.path, &current)
             && receipt_absent(&self.path)?
         {
@@ -544,6 +543,7 @@ impl LaunchReservation {
                 proof.as_bytes(),
             )?;
         }
+        crate::atomic_write::atomic_write(&self.path, &serde_json::to_vec_pretty(&current)?)?;
         Ok(())
     }
 }
@@ -1248,6 +1248,30 @@ mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
 
+    #[test]
+    fn learner_retry_unused_proof_write_failure_keeps_reservation_recoverable() {
+        let project = tempfile::tempdir().unwrap();
+        let owner = AttemptExecutionOwner {
+            project_root: project.path().to_path_buf(),
+            work_item_id: "work-1".into(),
+            attempt_id: "attempt-1".into(),
+        };
+        let path = record_path_for_artifact(
+            project.path(),
+            &crate::work_model::work_artifact_path("work-1", "attempt-1", "attempt-1-learn-run-1"),
+        );
+        let reservation = prepare_launch(&path, Some(owner.clone())).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let proof = path.with_file_name("execution-unused");
+        std::fs::create_dir(&proof).unwrap();
+        assert!(reservation.settle_unused().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(verify_settled(&path, &owner).is_err());
+        std::fs::remove_dir(&proof).unwrap();
+        reservation.settle_unused().unwrap();
+        let record = verify_settled(&path, &owner).unwrap();
+        verify_learner_launch_proof(&path, &record, false).unwrap();
+    }
     #[test]
     fn rejected_spawn_settles_its_unmaterialized_generation() {
         let dir = tempfile::tempdir().unwrap();
