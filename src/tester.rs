@@ -1232,8 +1232,10 @@ fn run_with_prepared_sandbox_profile_and_collector(
     }
 
     use sha2::{Digest, Sha256};
-    let config_bytes = fs::read(candidate_workspace.join(TESTER_YAML_PATH))?;
-    let configured = parse_tester_config(&config_bytes)?;
+    let config_path = candidate_workspace.join(TESTER_YAML_PATH);
+    let config_bytes =
+        fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?;
+    let configured = parse_tester_config(&config_path, &config_bytes)?;
     if let Some(capture) = &capture {
         let indexes = capture.original_command_indexes;
         anyhow::ensure!(
@@ -1856,11 +1858,12 @@ fn normalize_tests(tests: Vec<TestResult>) -> Result<(Vec<TestResult>, Summary)>
 
 pub(crate) fn read_tester_config(path: &Path) -> Result<TesterConfig> {
     let content = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    parse_tester_config(&content).with_context(|| format!("parsing {}", path.display()))
+    parse_tester_config(path, &content)
 }
 
-fn parse_tester_config(bytes: &[u8]) -> Result<TesterConfig> {
-    let config: TesterConfig = serde_yaml::from_slice(bytes)?;
+fn parse_tester_config(path: &Path, bytes: &[u8]) -> Result<TesterConfig> {
+    let config: TesterConfig =
+        serde_yaml::from_slice(bytes).with_context(|| format!("parsing {}", path.display()))?;
     validate_parallel_commands(config.parallel_commands, &config.commands)?;
     if config.commands.is_empty() {
         anyhow::bail!("tester.yaml declares no commands");
@@ -2968,7 +2971,10 @@ print(json.dumps(records))
             "#!/bin/sh\ntouch extractor-launched\necho '[]'\n",
         );
         let error = plan(workspace.path()).unwrap_err();
-        assert!(error.to_string().contains("parallel"));
+        assert_eq!(
+            error.to_string(),
+            "parallel Tester commands do not support elevated permissions"
+        );
         assert!(!artifact.path().join("commands").exists());
         assert!(!workspace.path().join("launched").exists());
         assert!(!workspace.path().join("extractor-launched").exists());
