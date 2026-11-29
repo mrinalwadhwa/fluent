@@ -481,6 +481,15 @@ impl CanonicalCheckAssessment {
     pub fn is_satisfied(&self) -> bool {
         self.outstanding.is_empty() && self.blockers.is_empty() && self.defects.is_empty()
     }
+
+    pub(crate) fn tester_evidence(
+        &self,
+    ) -> (
+        &work_model::BoundRecheckArtifact,
+        &crate::tester::TesterResults,
+    ) {
+        (&self.results_binding, &self.results)
+    }
 }
 
 /// Select by candidate and configured command position; Task identities only

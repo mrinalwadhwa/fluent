@@ -329,13 +329,15 @@ check that the history is complete. Reserve repair slots before launch so
 recovery can continue to distinguish these groups.
 
 When Fluent accepts an expertise successor, it records the SHA-256 of the
-exact Learner candidate-gate bytes in the same Work revision as the candidate
-pointer. The existing Attempt artifact reference stores the exact managed
-gate path and uses `learner-candidate-gate:sha256:<hex>` as its
-`producer_id`. Recovery requires exactly one reference with that prefix
-for the gate's exact path and compares its digest with the retained bytes.
-Keep this encoding when changing artifact references so retry can still
-authenticate each gate without a Work schema change.
+exact Learner candidate-gate bytes and of the canonical Tester result it
+assessed in the same Work revision as the candidate pointer. Attempt artifact
+references store the exact managed paths and use
+`learner-candidate-gate:sha256:<hex>` and
+`learner-canonical-tester:sha256:<hex>` as their respective `producer_id`
+values. Recovery requires exactly one reference with the expected prefix
+for each path and compares its digest with the retained evidence. Keep this
+encoding when changing artifact references so retry can still authenticate
+the evidence without a Work schema change.
 
 ---
 

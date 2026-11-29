@@ -733,17 +733,23 @@ pub(crate) fn inspect_learner_retry_launch(
             item,
             candidate,
         )?;
+        let canonical = crate::recovery_contracts::assess_canonical_checks(project_root, &proof)
+            .context("validate retained canonical Tester evidence")?;
         anyhow::ensure!(
-            crate::recovery_contracts::assess_canonical_checks(project_root, &proof)
-                .context("validate retained canonical Tester evidence")?
-                .is_satisfied(),
+            canonical.is_satisfied(),
             "Learner retry candidate has unresolved canonical Tester checks"
         );
         let verified_tester_commit = match proof {
-            Cow::Owned(proof) => proof
-                .latest_materialized_write_index()
-                .and_then(|index| proof.tasks[index].output.as_ref())
-                .map(|output| output.commit.clone()),
+            Cow::Owned(proof) => {
+                crate::candidate_gate::verify_learner_tester_binding(
+                    &attempt.artifacts,
+                    canonical.tester_evidence().0,
+                )?;
+                proof
+                    .latest_materialized_write_index()
+                    .and_then(|index| proof.tasks[index].output.as_ref())
+                    .map(|output| output.commit.clone())
+            }
             Cow::Borrowed(_) => None,
         };
         return Ok(LearnerRetryAdmission {

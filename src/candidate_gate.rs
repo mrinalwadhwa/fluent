@@ -168,27 +168,37 @@ pub(crate) fn run_candidate_gate_with_prior_and_role(
     prior_candidate_gate_path: Option<&Path>,
     writer_role: Option<&str>,
 ) -> Result<CandidateGateEvidence> {
-    run_candidate_gate_with_proof(request, prior_candidate_gate_path, writer_role, None)
-        .map(|(evidence, _)| evidence)
+    run_candidate_gate_with_proof(
+        request,
+        prior_candidate_gate_path,
+        writer_role,
+        None,
+        &mut None,
+    )
+    .map(|(evidence, _)| evidence)
 }
 
 /// Revalidate original Tester proof carried by a verified capture publication retry.
 pub(crate) fn run_learner_gate_with_verified_tester(
     request: CandidateGateRequest<'_>,
     tested_commit: Option<&str>,
-) -> Result<(CandidateGateEvidence, crate::work_model::ArtifactRef)> {
+) -> Result<(CandidateGateEvidence, Vec<crate::work_model::ArtifactRef>)> {
     anyhow::ensure!(
         request.phase == CandidateGatePhase::Learner,
         "retry proof belongs to a Learner gate"
     );
     let path = evidence_path(request.project_root, request.artifact_path);
-    let (evidence, bytes) = run_candidate_gate_with_proof(request, None, None, tested_commit)?;
+    let mut tester_binding = None;
+    let (evidence, bytes) =
+        run_candidate_gate_with_proof(request, None, None, tested_commit, &mut tester_binding)?;
     let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
     let binding = crate::work_model::ArtifactRef {
         path,
         producer_id: format!("{LEARNER_GATE_BINDING_PREFIX}{digest}"),
     };
-    Ok((evidence, binding))
+    let mut bindings = vec![binding];
+    bindings.extend(tester_binding);
+    Ok((evidence, bindings))
 }
 
 fn run_candidate_gate_with_proof(
@@ -196,12 +206,14 @@ fn run_candidate_gate_with_proof(
     prior_candidate_gate_path: Option<&Path>,
     writer_role: Option<&str>,
     tested_commit: Option<&str>,
+    tester_binding: &mut Option<crate::work_model::ArtifactRef>,
 ) -> Result<(CandidateGateEvidence, Vec<u8>)> {
     let evidence = assess_candidate_gate(
         CandidateGateRequest { ..request },
         prior_candidate_gate_path,
         writer_role,
         tested_commit,
+        tester_binding,
     )?;
     let parent = request
         .artifact_path
@@ -230,7 +242,13 @@ pub(crate) fn assess_candidate_gate_with_prior_and_role(
     prior_candidate_gate_path: Option<&Path>,
     writer_role: Option<&str>,
 ) -> Result<CandidateGateEvidence> {
-    assess_candidate_gate(request, prior_candidate_gate_path, writer_role, None)
+    assess_candidate_gate(
+        request,
+        prior_candidate_gate_path,
+        writer_role,
+        None,
+        &mut None,
+    )
 }
 
 fn assess_candidate_gate(
@@ -238,6 +256,7 @@ fn assess_candidate_gate(
     prior_candidate_gate_path: Option<&Path>,
     writer_role: Option<&str>,
     tested_commit: Option<&str>,
+    tester_binding: &mut Option<crate::work_model::ArtifactRef>,
 ) -> Result<CandidateGateEvidence> {
     let identity = check_candidate_identity(&request, prior_candidate_gate_path, writer_role)?;
     let mut checks = vec![
@@ -245,7 +264,11 @@ fn assess_candidate_gate(
         check_whitespace(&request, &identity.effective_base_commit)?,
         check_commit_metadata(&request, &identity.effective_base_commit)?,
     ];
-    checks.extend(check_behavior_references(&request, tested_commit)?);
+    checks.extend(check_behavior_references(
+        &request,
+        tested_commit,
+        tester_binding,
+    )?);
     checks.push(run_project_check(
         &request,
         &identity.effective_base_commit,
@@ -591,6 +614,7 @@ fn is_ancestor(workspace: &Path, base: &str, candidate: &str) -> Result<bool> {
 
 // Keep the evidence digest in the existing host-owned artifact reference.
 const LEARNER_GATE_BINDING_PREFIX: &str = "learner-candidate-gate:";
+const LEARNER_TESTER_BINDING_PREFIX: &str = "learner-canonical-tester:";
 
 pub(crate) fn is_learner_gate_binding(artifact: &crate::work_model::ArtifactRef) -> bool {
     artifact
@@ -598,20 +622,52 @@ pub(crate) fn is_learner_gate_binding(artifact: &crate::work_model::ArtifactRef)
         .starts_with(LEARNER_GATE_BINDING_PREFIX)
 }
 
+pub(crate) fn is_learner_proof_binding(artifact: &crate::work_model::ArtifactRef) -> bool {
+    is_learner_gate_binding(artifact)
+        || artifact
+            .producer_id
+            .starts_with(LEARNER_TESTER_BINDING_PREFIX)
+}
+
 pub(crate) fn verify_retained_learner_gate_binding(
     artifacts: &[crate::work_model::ArtifactRef],
     actual: &crate::work_model::BoundRecheckArtifact,
 ) -> Result<()> {
-    let mut bindings = artifacts
-        .iter()
-        .filter(|artifact| artifact.path == actual.path && is_learner_gate_binding(artifact));
+    verify_learner_proof_binding(
+        artifacts,
+        actual,
+        LEARNER_GATE_BINDING_PREFIX,
+        "Learner gate",
+    )
+}
+
+pub(crate) fn verify_learner_tester_binding(
+    artifacts: &[crate::work_model::ArtifactRef],
+    actual: &crate::work_model::BoundRecheckArtifact,
+) -> Result<()> {
+    verify_learner_proof_binding(
+        artifacts,
+        actual,
+        LEARNER_TESTER_BINDING_PREFIX,
+        "canonical Tester evidence",
+    )
+}
+
+fn verify_learner_proof_binding(
+    artifacts: &[crate::work_model::ArtifactRef],
+    actual: &crate::work_model::BoundRecheckArtifact,
+    prefix: &str,
+    description: &str,
+) -> Result<()> {
+    let mut bindings = artifacts.iter().filter(|artifact| {
+        artifact.path == actual.path && artifact.producer_id.starts_with(prefix)
+    });
     let recorded = bindings
         .next()
-        .context("missing host-recorded Learner gate digest")?;
+        .with_context(|| format!("missing host-recorded {description} digest"))?;
     anyhow::ensure!(
-        bindings.next().is_none()
-            && recorded.producer_id == format!("{LEARNER_GATE_BINDING_PREFIX}{}", actual.digest),
-        "retained Learner gate differs from its recorded digest: {}",
+        bindings.next().is_none() && recorded.producer_id == format!("{prefix}{}", actual.digest),
+        "{description} differs from its recorded digest: {}",
         actual.path
     );
     Ok(())
@@ -1744,6 +1800,7 @@ fn check_commit_metadata(
 fn check_behavior_references(
     request: &CandidateGateRequest<'_>,
     tested_commit: Option<&str>,
+    tester_binding: &mut Option<crate::work_model::ArtifactRef>,
 ) -> Result<Vec<CandidateCheckEvidence>> {
     let contract = request.completion_contract;
     let results = request
@@ -1873,6 +1930,35 @@ fn check_behavior_references(
     } else {
         None
     };
+    if tested_commit.is_some() && canonical.is_none() {
+        return Ok(vec![check(
+            "tester-reference-evidence",
+            CandidateCheckStatus::Error,
+            vec!["Learner retry has no retained canonical Tester evidence".into()],
+        )]);
+    }
+    let mut results = results;
+    if request.phase == CandidateGatePhase::Learner
+        && let Some(view) = &canonical
+    {
+        let (binding, assessed) = view.tester_evidence();
+        if tested_commit.is_some()
+            && let Some(attempt) = saved_attempt
+        {
+            if let Err(error) = verify_learner_tester_binding(&attempt.artifacts, binding) {
+                return Ok(vec![check(
+                    "tester-reference-evidence",
+                    CandidateCheckStatus::Error,
+                    vec![error.to_string()],
+                )]);
+            }
+        }
+        *tester_binding = Some(crate::work_model::ArtifactRef {
+            path: binding.path.clone(),
+            producer_id: format!("{LEARNER_TESTER_BINDING_PREFIX}{}", binding.digest),
+        });
+        results = Some(assessed.clone());
+    }
     let Some(contract) = contract else {
         return Ok(vec![
             check(
@@ -1887,7 +1973,7 @@ fn check_behavior_references(
             ),
         ]);
     };
-    let mut adjusted = results.clone();
+    let mut adjusted = results;
     if request.phase == CandidateGatePhase::Learner {
         if let Some(results) = &mut adjusted {
             if let Some(commit) = &results.candidate_commit {
@@ -5137,7 +5223,7 @@ mod tests {
         let store = crate::work_model::WorkModelStore::new(root.path());
         store.create_work_item(&item).unwrap();
         assert!(
-            check_behavior_references(&request, None)
+            check_behavior_references(&request, None, &mut None)
                 .unwrap()
                 .iter()
                 .all(|check| check.status == CandidateCheckStatus::Passed)
@@ -5146,7 +5232,7 @@ mod tests {
         fs::write(&copy, fs::read(&result).unwrap()).unwrap();
         request.tester_results_path = Some(&copy);
         assert!(
-            check_behavior_references(&request, None)
+            check_behavior_references(&request, None, &mut None)
                 .unwrap()
                 .iter()
                 .any(|check| check.status != CandidateCheckStatus::Passed)
@@ -5156,7 +5242,7 @@ mod tests {
         let child_bytes = fs::read(&child).unwrap();
         fs::remove_file(&child).unwrap();
         assert!(
-            check_behavior_references(&request, None)
+            check_behavior_references(&request, None, &mut None)
                 .unwrap()
                 .iter()
                 .any(|check| check.status != CandidateCheckStatus::Passed)
@@ -5166,14 +5252,14 @@ mod tests {
         let bytes = fs::read(&saved).unwrap();
         fs::write(&saved, b"{broken snapshot").unwrap();
         assert!(
-            check_behavior_references(&request, None)
+            check_behavior_references(&request, None, &mut None)
                 .unwrap()
                 .iter()
                 .any(|check| check.status != CandidateCheckStatus::Passed)
         );
         fs::remove_file(&saved).unwrap();
         assert!(
-            check_behavior_references(&request, None)
+            check_behavior_references(&request, None, &mut None)
                 .unwrap()
                 .iter()
                 .any(|check| check.status != CandidateCheckStatus::Passed)

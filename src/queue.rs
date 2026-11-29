@@ -3480,6 +3480,17 @@ mod tests {
         fs::write(&results_path, &result_bytes).unwrap();
         assert_eq!(store.read_work_item("wi-1").unwrap(), failed);
 
+        let mut replacement: crate::tester::TesterResults =
+            serde_json::from_slice(&result_bytes).unwrap();
+        replacement.commands[0].duration_ms += 1;
+        assert_eq!(replacement.candidate_commit.as_ref(), Some(original));
+        assert_eq!(replacement.commands[0].exit_code, 0);
+        let replacement_bytes = serde_json::to_vec_pretty(&replacement).unwrap();
+        fs::write(&results_path, &replacement_bytes).unwrap();
+        reject_unchanged("canonical Tester evidence differs from its recorded digest");
+        assert_eq!(fs::read(&results_path).unwrap(), replacement_bytes);
+        fs::write(&results_path, &result_bytes).unwrap();
+
         store
             .mutate_work_item("wi-1", |item| {
                 item.attempts[0].learning.as_mut().unwrap().failure_stage = None;
