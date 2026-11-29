@@ -5060,18 +5060,22 @@ fall back to the superseded later Attempt merely because the frontier changed.
 A dirty, advanced, live, multi-task, or output-bearing later Attempt fails
 closed. Queue history and superseded Attempts remain available for audit.
 
-A relaunchable failed pre-land Learner is also an explicit scheduler recovery
-frontier even though its review-passed Attempt is complete and its prior
-dispatch is `blocked`, not `needs-user`. Queue admission and claim share a
-read-only `lifecycle_recovery` inspection. It requires every Task to be Complete
-or Superseded, exactly one pending and unreviewed Merge Candidate, a clean
-candidate workspace at the recorded commit, and no live Learner lease. The Work
-model validates retained Superseded history; active or incomplete Tasks block
-the retry. The resume keeps the prior blocked dispatch as history and launches
-the same Attempt. The ordinary Attempt loop then performs its own checks and retries
-only the Learner; it does not repeat the Writer, Tester, or reviewers. A changed,
-dirty, reviewed, landed, or ambiguous candidate fails closed, as does a
-candidate with a live Learner run.
+An explicit queue resume can retry a failed pre-land Learner after the
+Attempt completes with passing reviews and its previous dispatch is blocked.
+Queue admission and claim share a read-only check. They require exactly one
+pending, unreviewed Merge Candidate, a clean workspace at the recorded commit,
+and no live Learner owner.
+
+The check accepts completed Tasks and validated Superseded history. It also
+accepts retained failed native Learn Tasks when their executions have settled,
+a matching failed Task belongs to the latest Learning run, and passing review
+and canonical Tester evidence still applies to the candidate. Unrelated
+failed or incomplete work blocks retry. The resume preserves the previous
+dispatch and all Task and execution records. The Attempt repeats admission
+before reserving a new run and executes only the Learner. When an interrupted
+invocation has settled, Fluent records its verified execution with the next
+reservation so later retries can recognize the interruption and preserve the
+original Task.
 
 The terminal-history incident is covered by the
 `learner_terminal_history_queue_`, `learner_terminal_history_claim_`,

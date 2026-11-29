@@ -607,7 +607,7 @@ pub(crate) fn inspect_learner_retry_recovery(
     )) {
         anyhow::bail!("Attempt {attempt_id:?} already has a live Learner run");
     }
-    inspect_learner_retry_launch(project_root, item, attempt_id)
+    inspect_learner_retry_launch(project_root, item, attempt_id).map(|_| ())
 }
 
 /// Recheck the same admission conditions when the caller already owns the
@@ -616,7 +616,7 @@ pub(crate) fn inspect_learner_retry_launch(
     project_root: &Path,
     item: &WorkItem,
     attempt_id: &str,
-) -> Result<()> {
+) -> Result<Option<ArtifactRef>> {
     let attempt = item
         .attempts
         .iter()
@@ -684,7 +684,8 @@ pub(crate) fn inspect_learner_retry_launch(
     }
 
     if has_learn_history {
-        inspect_native_learner_history(project_root, attempt, learning.runs, interrupted)?;
+        let settled_interruption =
+            inspect_native_learner_history(project_root, attempt, learning.runs, interrupted)?;
         crate::recovery_contracts::review_coverage::ensure_landing_review_bindings(
             project_root,
             item,
@@ -695,11 +696,10 @@ pub(crate) fn inspect_learner_retry_launch(
                 .is_satisfied(),
             "Learner retry candidate has unresolved canonical Tester checks"
         );
-    } else {
-        inspect_learner_terminal_history(Some(project_root), attempt, &item.id)?;
+        return Ok(settled_interruption);
     }
-
-    Ok(())
+    inspect_learner_terminal_history(Some(project_root), attempt, &item.id)?;
+    Ok(None)
 }
 
 /// Associate native Learn Tasks with the logical runs that reserved them.
@@ -708,7 +708,7 @@ fn inspect_native_learner_history(
     attempt: &Attempt,
     runs: u32,
     interrupted: bool,
-) -> Result<()> {
+) -> Result<Option<ArtifactRef>> {
     attempt.validate(&attempt.work_item_id)?;
     let writer_index = attempt
         .latest_materialized_write_index()
@@ -816,6 +816,7 @@ fn inspect_native_learner_history(
         .tasks
         .iter()
         .rposition(|task| task.kind == TaskKind::Learn);
+    let mut settled_interruption = None;
     let mut matched_latest_failure = false;
     let mut last_invocation = 0;
     for (index, task) in attempt.tasks.iter().enumerate() {
@@ -844,13 +845,23 @@ fn inspect_native_learner_history(
         )?;
         let latest = batch == runs as usize && latest_learner == Some(index);
         let window = &batches[batch - 1];
+        let native_record = ArtifactRef {
+            producer_id: "learner-settled-interruption".into(),
+            path: format!("{area}/execution.json"),
+        };
         let interrupted_task = interrupted && latest && task.status == TaskStatus::Executing;
+        // A replacement reservation records its predecessor's proven
+        // settlement. Revalidate that execution on every subsequent retry.
+        let retained_interruption = task.status == TaskStatus::Executing
+            && batch < runs as usize
+            && attempt.artifacts.contains(&native_record);
         anyhow::ensure!(
             index > tester_index
                 && number > last_invocation
                 && task_started >= window.last_start
                 && task_started < window.first_settlement
                 && (interrupted_task
+                    || retained_interruption
                     || (matches!(task.status, TaskStatus::Complete | TaskStatus::Failed)
                         && task.completed_at.is_some()))
                 && task.role == "learner"
@@ -872,18 +883,42 @@ fn inspect_native_learner_history(
             task.id
         );
         crate::terminal_sessions::ensure_resource_retired(&owner, &task.id)?;
-        let relative = format!("{area}/execution.json");
-        let path = crate::managed_artifact::validate_managed_file_path(project_root, &relative)
-            .with_context(|| {
-                format!("read settled native execution for Learn Task {:?}", task.id)
-            })?;
-        crate::execution::verify_settled(&path, &owner)?;
+        let path =
+            crate::managed_artifact::validate_managed_file_path(project_root, &native_record.path)
+                .with_context(|| {
+                    format!("read settled native execution for Learn Task {:?}", task.id)
+                })?;
+        let execution = crate::execution::verify_settled(&path, &owner)?;
+        let native_started = chrono::DateTime::parse_from_rfc3339(&execution.started_at)?;
+        let native_settled = chrono::DateTime::parse_from_rfc3339(
+            execution
+                .settled_at
+                .as_deref()
+                .context("Native Learner execution has no settlement time")?,
+        )?;
+        let task_completed = task
+            .completed_at
+            .as_deref()
+            .map(chrono::DateTime::parse_from_rfc3339)
+            .transpose()?;
+        anyhow::ensure!(
+            native_started >= task_started
+                && native_started <= native_settled
+                && native_settled <= window.last_settlement
+                && task_completed.is_none_or(|completed| native_settled <= completed),
+            "Native execution does not match Learn Task {:?}",
+            task.id
+        );
+        if interrupted_task {
+            settled_interruption = Some(native_record);
+        }
     }
     anyhow::ensure!(
         interrupted || matched_latest_failure,
         "Learner retry requires a failed Learn Task from the latest logical run"
     );
-    validate_superseded_learner_history(Some(project_root), attempt, &attempt.work_item_id)
+    validate_superseded_learner_history(Some(project_root), attempt, &attempt.work_item_id)?;
+    Ok(settled_interruption)
 }
 
 fn learner_invocation_number(name: &str) -> Option<u64> {

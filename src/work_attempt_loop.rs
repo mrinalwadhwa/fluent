@@ -1621,6 +1621,23 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
             worktree_ensured = true;
         }
 
+        // An explicit native Learner retry must validate prior work before
+        // ordinary review correction can retract its candidate.
+        if attempt.status == AttemptStatus::Complete
+            && attempt.review_state == Some(AttemptReviewState::Passed)
+            && has_native_learner_retry_history(attempt)
+            && !item.merge_candidates.iter().any(|candidate| {
+                candidate.attempt_id == attempt.id
+                    && candidate.merge_state.status == MergeCandidateMergeStatus::Merged
+            })
+        {
+            crate::lifecycle_recovery::inspect_learner_retry_recovery(
+                config.project_root,
+                &item,
+                config.attempt_id,
+            )?;
+        }
+
         if !attempt.kind.is_review_only_like()
             && attempt.status == AttemptStatus::Complete
             && attempt.review_state == Some(AttemptReviewState::Passed)
@@ -4224,61 +4241,48 @@ enum LearnerReservation {
     Skip,
 }
 
-/// Reserve a Learner run in one fresh, lock-held transaction with landing
-/// validation, so a runner racing a peer sees exactly the state it commits.
-///
-/// Under the model lock it re-reads the durable state, validates the Attempt is
-/// still a landing-eligible target (Complete and review-Passed), and only then
-/// reserves a durable in-progress state for a record that is missing, failed, or a
-/// crash-left in-progress. A record that already succeeded or is non-relaunchable,
-/// or an Attempt a peer took ineligible, mutates nothing (a durable no-op) and
-/// yields [`LearnerReservation::Skip`].
-fn reserve_learner_run(
-    store: &WorkModelStore,
-    work_item_id: &str,
-    attempt_id: &str,
-    expected_coder: CoderKind,
-) -> Result<LearnerReservation> {
-    let reservation = mutate_attempt_work_item(store, work_item_id, |fresh| {
-        let attempt = fresh
-            .attempts
-            .iter_mut()
-            .find(|attempt| attempt.id == attempt_id)
-            .ok_or_else(|| crate::work_model::WorkModelError::AttemptNotFound {
-                id: attempt_id.to_string(),
-            })?;
+/// Reserve Learning within the same model mutation that publishes its execution references.
+fn reserve_learner_run(attempt: &mut Attempt, expected_coder: CoderKind) -> LearnerReservation {
+    // Landing validation: only a Complete, review-Passed Attempt is a target for
+    // a Learner run. A peer that paused or otherwise took the Attempt off this
+    // path is honored rather than revived.
+    let landing_eligible = !attempt.cancellation_requested()
+        && attempt.status == AttemptStatus::Complete
+        && attempt.review_state == Some(AttemptReviewState::Passed);
+    if !landing_eligible {
+        return LearnerReservation::Skip;
+    }
+    if attempt.coder_mapping.for_task_kind(TaskKind::Write).coder != expected_coder {
+        return LearnerReservation::Skip;
+    }
 
-        // Landing validation: only a Complete, review-Passed Attempt is a target for
-        // a Learner run. A peer that paused or otherwise took the Attempt off this
-        // path is honored rather than revived.
-        let landing_eligible = !attempt.cancellation_requested()
-            && attempt.status == AttemptStatus::Complete
-            && attempt.review_state == Some(AttemptReviewState::Passed);
-        if !landing_eligible {
-            return Ok(LearnerReservation::Skip);
-        }
-        if attempt.coder_mapping.for_task_kind(TaskKind::Write).coder != expected_coder {
-            return Ok(LearnerReservation::Skip);
-        }
+    // A record that already succeeded needs no run; a non-relaunchable one
+    // (its coder already ran, only host evidence is pending) must never relaunch.
+    if let Some(learning) = attempt.learning.as_ref()
+        && (learning.is_succeeded() || !learning.is_relaunchable())
+    {
+        return LearnerReservation::Skip;
+    }
 
-        // A record that already succeeded needs no run; a non-relaunchable one
-        // (its coder already ran, only host evidence is pending) must never relaunch.
-        if let Some(learning) = attempt.learning.as_ref()
-            && (learning.is_succeeded() || !learning.is_relaunchable())
-        {
-            return Ok(LearnerReservation::Skip);
-        }
+    let runs = attempt
+        .learning
+        .as_ref()
+        .map(|learning| learning.runs)
+        .unwrap_or(0)
+        + 1;
+    attempt.learning = Some(AttemptLearning::in_progress(runs));
+    LearnerReservation::Launch { runs }
+}
 
-        let runs = attempt
-            .learning
-            .as_ref()
-            .map(|learning| learning.runs)
-            .unwrap_or(0)
-            + 1;
-        attempt.learning = Some(AttemptLearning::in_progress(runs));
-        Ok(LearnerReservation::Launch { runs })
-    })?;
-    Ok(reservation)
+fn has_native_learner_retry_history(attempt: &Attempt) -> bool {
+    attempt
+        .learning
+        .as_ref()
+        .is_some_and(|learning| learning.is_failed() || learning.is_in_progress())
+        && attempt
+            .tasks
+            .iter()
+            .any(|task| task.kind == TaskKind::Learn)
 }
 
 /// Run the Learner for a passing code-producing Attempt and record its durable,
@@ -4433,17 +4437,7 @@ fn run_prepared_learner_step(
     let attempt_id = item.attempts[attempt_index].id.clone();
     let attempt = &item.attempts[attempt_index];
     let learner_coder = attempt.coder_mapping.for_task_kind(TaskKind::Write).coder;
-    let has_native_retry_history = |attempt: &Attempt| {
-        attempt
-            .learning
-            .as_ref()
-            .is_some_and(|learning| learning.is_failed() || learning.is_in_progress())
-            && attempt
-                .tasks
-                .iter()
-                .any(|task| task.kind == TaskKind::Learn)
-    };
-    let retrying_native_learner = has_native_retry_history(attempt);
+    let retrying_native_learner = has_native_learner_retry_history(attempt);
     #[cfg(test)]
     crate::test_lock_probe::reach(
         "learner-retry",
@@ -4459,13 +4453,14 @@ fn run_prepared_learner_step(
         // reservation, not this stale snapshot, is authoritative. A crash after it
         // reserves the in-progress state leaves a retryable record rather than an orphan
         // handoff with no durable learning state.
-        mutate_attempt_work_item(store, &work_item_id, |item| {
+        let reservation = mutate_attempt_work_item(store, &work_item_id, |item| {
             let index = attempt_index_by_id(item, &attempt_id)?;
             item.attempts[index].ensure_not_canceled()?;
-            if !mode.is_post_land()
-                && (retrying_native_learner || has_native_retry_history(&item.attempts[index]))
+            let settled_interruption = if !mode.is_post_land()
+                && (retrying_native_learner
+                    || has_native_learner_retry_history(&item.attempts[index]))
             {
-                if !has_native_retry_history(&item.attempts[index]) {
+                if !has_native_learner_retry_history(&item.attempts[index]) {
                     return Err(WorkModelError::AttemptResumeIneligible {
                         attempt_id: attempt_id.clone(),
                         reason: "native Learner retry history changed before reservation".into(),
@@ -4479,9 +4474,19 @@ fn run_prepared_learner_step(
                 .map_err(|error| WorkModelError::AttemptResumeIneligible {
                     attempt_id: attempt_id.clone(),
                     reason: format!("{error:#}"),
-                })?;
-            }
+                })?
+            } else {
+                None
+            };
             let attempt = &mut item.attempts[index];
+            let reservation = reserve_learner_run(attempt, learner_coder);
+            if matches!(reservation, LearnerReservation::Skip) {
+                return Ok(reservation);
+            }
+            if let Some(interruption) = settled_interruption {
+                attempt.artifacts.push(interruption);
+            }
+
             for directory in std::iter::once(&prepared_run.run_dir)
                 .chain(prepared_run.repairs.iter().map(|repair| &repair.run_dir))
             {
@@ -4515,9 +4520,16 @@ fn run_prepared_learner_step(
                     attempt.artifacts.push(reference);
                 }
             }
-            Ok(())
+            Ok(reservation)
         })?;
-        let runs = match reserve_learner_run(store, &work_item_id, &attempt_id, learner_coder)? {
+        #[cfg(test)]
+        crate::test_lock_probe::reach(
+            "learner-retry",
+            &work_item_id,
+            "foreground",
+            "reservation-published",
+        );
+        let runs = match reservation {
             LearnerReservation::Skip => {
                 *item = store.read_work_item(&work_item_id)?;
                 return Ok(());
@@ -22478,7 +22490,14 @@ print(json.dumps([json.loads(line) for line in (pathlib.Path(sys.argv[1])/'comma
             let mut item = store.read_work_item("work-1").unwrap();
             item.attempts[0].learning = Some(AttemptLearning::in_progress(1));
             store.write_work_item(&item).unwrap();
-            match reserve_learner_run(&store, "work-1", "attempt-1", CoderKind::Claude).unwrap() {
+            let reservation = mutate_attempt_work_item(&store, "work-1", |fresh| {
+                Ok(reserve_learner_run(
+                    &mut fresh.attempts[0],
+                    CoderKind::Claude,
+                ))
+            })
+            .unwrap();
+            match reservation {
                 LearnerReservation::Launch { runs } => assert_eq!(
                     runs, 2,
                     "a crash-left in-progress record is relaunched with the next run index"
