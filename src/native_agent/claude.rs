@@ -677,7 +677,32 @@ fn native_pane_script(
     ))
 }
 
+#[cfg(feature = "test-support")]
+type FixtureLauncher = fn(ClaudeNativeTask<'_>) -> Result<()>;
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static FIXTURE_LAUNCHER: std::cell::Cell<Option<FixtureLauncher>> = const { std::cell::Cell::new(None) };
+}
+
+/// Replace the provider launch while a route test drives the Task lifecycle.
+#[cfg(feature = "test-support")]
+pub fn with_native_launcher_for_test<T>(launcher: FixtureLauncher, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<FixtureLauncher>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FIXTURE_LAUNCHER.set(self.0);
+        }
+    }
+    let _reset = Reset(FIXTURE_LAUNCHER.replace(Some(launcher)));
+    run()
+}
+
 pub fn run(task: ClaudeNativeTask<'_>) -> Result<()> {
+    #[cfg(feature = "test-support")]
+    if let Some(launch) = FIXTURE_LAUNCHER.get() {
+        return launch(task);
+    }
     ensure!(
         task.private_home.is_dir(),
         "native Claude private home is absent"

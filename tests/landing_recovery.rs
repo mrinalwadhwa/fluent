@@ -594,6 +594,10 @@ fn attach_failed_landing_proof_through_cli(
 }
 
 fn land(fx: &LandingFixture) -> anyhow::Result<String> {
+    with_fixture_provider(fx, || land_with_effort(fx, None))
+}
+
+fn with_fixture_provider<T>(fx: &LandingFixture, run: impl FnOnce() -> T) -> T {
     let old_path = std::env::var_os("PATH");
     if fx.mode == LearnerMode::Capture {
         unsafe {
@@ -608,6 +612,17 @@ fn land(fx: &LandingFixture) -> anyhow::Result<String> {
             std::env::set_var("FLUENT_TEST_HERMETIC_PROVIDERS", "1");
         }
     }
+    let result = run();
+    if fx.mode == LearnerMode::Capture {
+        unsafe {
+            std::env::set_var("PATH", old_path.unwrap());
+            std::env::remove_var("FLUENT_TEST_HERMETIC_PROVIDERS");
+        }
+    }
+    result
+}
+
+fn land_with_effort(fx: &LandingFixture, effort: Option<&str>) -> anyhow::Result<String> {
     let resolver = ContentResolver::new(None);
     let result = merge_candidate(WorkMergeConfig {
         project_root: &fx.root,
@@ -623,18 +638,295 @@ fn land(fx: &LandingFixture) -> anyhow::Result<String> {
         },
         coder_override: None,
         model: None,
-        effort: None,
+        effort,
         use_attempt_mapping: false,
         no_sandbox: true,
         run_post_merge_review: false,
     });
-    if fx.mode == LearnerMode::Capture {
-        unsafe {
-            std::env::set_var("PATH", old_path.unwrap());
-            std::env::remove_var("FLUENT_TEST_HERMETIC_PROVIDERS");
+    Ok(result?.merged_commit)
+}
+
+#[cfg(feature = "test-support")]
+mod native_learner_landing {
+    use super::*;
+    use fluent::execution::{ExecutionRecord, ExecutionState};
+    use fluent::native_agent::claude::{ClaudeNativeTask, with_native_launcher_for_test};
+    use fluent::terminal_sessions::TerminalSession;
+    use fluent::work_attempt_loop::{WorkAttemptRunConfig, run_attempt};
+    use fluent::work_model::{TaskKind, TerminalMode};
+
+    const FAILED_LEARN: &str = "attempt-1-learn-run-1";
+    const FAILED_REBASE: &str = "attempt-1-rebase";
+
+    fn launch(task: ClaudeNativeTask<'_>) -> anyhow::Result<()> {
+        let failed = matches!(task.identity.task_id.as_str(), FAILED_LEARN | FAILED_REBASE);
+        let mut child = Command::new("/bin/sleep");
+        child.arg("30");
+        let mut session = TerminalSession::start_owned_fixture(task.identity, child, || Ok(()))?;
+        if failed {
+            session.stop()?;
+            anyhow::bail!("fixture native invocation failed");
+        }
+        session.finish()
+    }
+
+    fn launch_with_expertise(task: ClaudeNativeTask<'_>) -> anyhow::Result<()> {
+        if task.identity.role == "learner" && task.identity.task_id != FAILED_LEARN {
+            let expertise = task.workspace.join(".fluent/expertise");
+            fs::create_dir_all(&expertise)?;
+            fs::write(expertise.join("landing.md"), "# Retain landing evidence\n")?;
+        }
+        launch(task)
+    }
+
+    fn failed_landing_after_learner_retry(expect_expertise: bool) -> LandingFixture {
+        let mut fx = fixture_mode(LearnerMode::Capture);
+        fx.root = fx.root.canonicalize().unwrap();
+        fx.store = WorkModelStore::new(&fx.root);
+        let workspace = fx.root.parent().unwrap().join("work-6-work-1-attempt-1");
+        let claude = fx.bin.join("claude");
+        fs::write(
+            &claude,
+            "#!/bin/sh\ncase \"$1\" in\n  --version) echo '2.1.295 (Claude Code)' ;;\n  --help) echo '--settings --setting-sources --resume --effort' ;;\n  auth) echo '{\"loggedIn\":true}' ;;\n  *) exit 70 ;;\nesac\n",
+        )
+        .unwrap();
+        let item = fx.store.read_work_item("work-1").unwrap();
+        let tester = item.attempts[0]
+            .tasks
+            .iter()
+            .find(|task| task.kind == TaskKind::Tester)
+            .unwrap();
+        let artifact = fx.root.join(&tester.artifact_area.as_ref().unwrap().path);
+        let resolver = ContentResolver::new(Some(&fx.root));
+        fluent::tester::run(&workspace, &artifact, true, &resolver).unwrap();
+        fluent::tester::bind_candidate_commit(&artifact, &fx.candidate).unwrap();
+
+        fx.store
+            .mutate_work_item("work-1", |item| {
+                let attempt = &mut item.attempts[0];
+                attempt.terminal_mode = TerminalMode::Native;
+                attempt.coder_mapping.write.model = "sonnet".into();
+                attempt.coder_mapping.write.effort = Some("low".into());
+                attempt.learning = None;
+                Ok(())
+            })
+            .unwrap();
+
+        with_fixture_provider(&fx, || {
+            for succeeded in [false, true] {
+                run_attempt(WorkAttemptRunConfig {
+                    project_root: &fx.root,
+                    store: &fx.store,
+                    work_item_id: "work-1",
+                    attempt_id: "attempt-1",
+                    resolver: &resolver,
+                    extra_args: &[],
+                    no_sandbox: false,
+                    tester_no_sandbox: false,
+                    resume_cancellation_requested_at: None,
+                    coder_mapping_inputs: None,
+                })
+                .unwrap();
+                let item = fx.store.read_work_item("work-1").unwrap();
+                let learning = item.attempts[0].learning.as_ref().unwrap();
+                assert_eq!(learning.is_succeeded(), succeeded, "{learning:?}");
+                assert_eq!(learning.runs, if succeeded { 2 } else { 1 });
+            }
+            let error = land_with_effort(&fx, Some("low")).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("fixture native invocation failed"),
+                "{error:#}"
+            );
+        });
+        let item = fx.store.read_work_item("work-1").unwrap();
+        assert_eq!(
+            item.merge_candidates[0].merge_state.status,
+            MergeCandidateMergeStatus::Failed
+        );
+        let learned = &item.merge_candidates[0].candidate_commit;
+        assert_eq!(learned != &fx.candidate, expect_expertise);
+        fx.candidate.clone_from(learned);
+        for id in [FAILED_LEARN, FAILED_REBASE] {
+            let task = item.attempts[0]
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .unwrap();
+            assert_eq!(task.status, TaskStatus::Failed);
+            assert!(task.completed_at.is_some());
+        }
+        fx
+    }
+
+    fn native_execution_path(fx: &LandingFixture, task: &str) -> PathBuf {
+        fx.root
+            .join(fluent::work_model::work_artifact_path(
+                "work-1",
+                "attempt-1",
+                task,
+            ))
+            .join("execution.json")
+    }
+
+    fn failed_task_history(fx: &LandingFixture) -> Vec<(PathBuf, Vec<u8>)> {
+        [FAILED_LEARN, FAILED_REBASE]
+            .into_iter()
+            .flat_map(|task| {
+                let execution = native_execution_path(fx, task);
+                let record: ExecutionRecord =
+                    serde_json::from_slice(&fs::read(&execution).unwrap()).unwrap();
+                assert_eq!(record.state, ExecutionState::Canceled);
+                assert!(record.leader_pid > 0);
+                assert!(record.settled_at.is_some());
+                let task_record = fx
+                    .store
+                    .work_task_path("work-1", "attempt-1", task)
+                    .unwrap();
+                let receipt = execution.with_file_name("execution-receipt");
+                let child_binding = execution.with_file_name("execution-child");
+                let descriptor = fx
+                    .root
+                    .join(".fluent/work/terminal-sessions/work-1/attempt-1")
+                    .join(task)
+                    .join("terminal-session.json");
+                [task_record, execution, receipt, descriptor]
+                    .into_iter()
+                    .chain((task == FAILED_LEARN).then_some(child_binding))
+                    .map(|path| {
+                        let bytes = fs::read(&path)
+                            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+                        (path, bytes)
+                    })
+            })
+            .collect()
+    }
+
+    pub(super) fn assert_retry_accepts_settled_history() {
+        for (launcher, expect_expertise) in [
+            (
+                launch as fn(ClaudeNativeTask<'_>) -> anyhow::Result<()>,
+                false,
+            ),
+            (launch_with_expertise, true),
+        ] {
+            with_native_launcher_for_test(launcher, || {
+                let fx = failed_landing_after_learner_retry(expect_expertise);
+                let failed_history = failed_task_history(&fx);
+                assert_eq!(
+                    with_fixture_provider(&fx, || land_with_effort(&fx, Some("low"))).unwrap(),
+                    fx.candidate
+                );
+                assert_eq!(head(&fx.root), fx.candidate);
+                assert_eq!(failed_task_history(&fx), failed_history);
+                let item = fx.store.read_work_item("work-1").unwrap();
+                let retry = item.attempts[0].tasks.last().unwrap();
+                assert_eq!(retry.id, "attempt-1-rebase-2");
+                assert_eq!(retry.status, TaskStatus::Complete);
+                let record: ExecutionRecord = serde_json::from_slice(
+                    &fs::read(native_execution_path(&fx, &retry.id)).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(record.state, ExecutionState::Settled);
+                assert!(record.leader_pid > 0);
+                assert_eq!(
+                    item.merge_candidates[0].merge_state.status,
+                    MergeCandidateMergeStatus::Merged
+                );
+            });
         }
     }
-    Ok(result?.merged_commit)
+
+    pub(super) fn assert_retry_rejects_unresolved_work() {
+        with_native_launcher_for_test(launch, || {
+            let fx = failed_landing_after_learner_retry(false);
+            let target = head(&fx.root);
+            let workspace = fx.root.parent().unwrap().join("work-6-work-1-attempt-1");
+            let reject = |diagnostic: &str| {
+                let before = fx.store.read_work_item("work-1").unwrap();
+                before.validate().unwrap();
+                let error =
+                    with_fixture_provider(&fx, || land_with_effort(&fx, Some("low"))).unwrap_err();
+                assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+                assert_eq!(fx.store.read_work_item("work-1").unwrap(), before);
+                assert_eq!(head(&fx.root), target);
+                assert_eq!(
+                    git::run_stdout(&workspace, &["rev-parse", "HEAD"], "candidate tip").unwrap(),
+                    fx.candidate
+                );
+                assert!(!native_execution_path(&fx, "attempt-1-rebase-2").exists());
+            };
+            let item = fx.store.read_work_item("work-1").unwrap();
+            let handoff = fx.root.join(
+                &item.attempts[0]
+                    .learning
+                    .as_ref()
+                    .unwrap()
+                    .handoff
+                    .as_ref()
+                    .unwrap()
+                    .path,
+            );
+            let original = fs::read(&handoff).unwrap();
+            fs::write(&handoff, b"changed handoff").unwrap();
+            reject("but reference expects");
+            fs::write(&handoff, original).unwrap();
+
+            let successful = item.attempts[0]
+                .tasks
+                .iter()
+                .rev()
+                .find(|task| task.kind == TaskKind::Learn)
+                .unwrap();
+            let failed_receipt =
+                native_execution_path(&fx, FAILED_LEARN).with_file_name("execution-receipt");
+            let successful_receipt =
+                native_execution_path(&fx, &successful.id).with_file_name("execution-receipt");
+            for (path, other) in [
+                (&failed_receipt, &successful_receipt),
+                (&successful_receipt, &failed_receipt),
+            ] {
+                let original = fs::read(path).unwrap();
+                fs::copy(other, path).unwrap();
+                reject("child receipt");
+                fs::write(path, original).unwrap();
+            }
+
+            let learning = item.attempts[0].learning.clone();
+            fx.store
+                .mutate_work_item("work-1", |item| {
+                    item.attempts[0].learning = Some(AttemptLearning::failed(2, "learning failed"));
+                    Ok(())
+                })
+                .unwrap();
+            reject("failed Learn Tasks require succeeded Learning");
+            fx.store
+                .mutate_work_item("work-1", |item| {
+                    let attempt = &mut item.attempts[0];
+                    attempt.learning = learning;
+                    attempt.status = AttemptStatus::NeedsUser;
+                    let mut unresolved = attempt.tasks[0].clone();
+                    unresolved.id = "attempt-1-write-2".into();
+                    unresolved.output = None;
+                    unresolved.status = TaskStatus::Failed;
+                    attempt.tasks.push(unresolved);
+                    Ok(())
+                })
+                .unwrap();
+            reject("unresolved non-landing Task attempt-1-write-2");
+        });
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn failed_landing_retry_accepts_settled_learner_history() {
+    native_learner_landing::assert_retry_accepts_settled_history();
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn failed_landing_retry_rejects_unresolved_non_landing_work() {
+    native_learner_landing::assert_retry_rejects_unresolved_work();
 }
 
 // The environment seam is available only in test-support builds. These tests

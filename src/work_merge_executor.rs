@@ -2797,34 +2797,27 @@ fn set_candidate_executing_checked(
         // marking the candidate Executing. This keeps the existing Rebase Tasks as
         // history while making the aggregate valid for the new landing transition.
         if retrying_terminal_land {
-            let attempt = item
+            let attempt_index = item
                 .attempts
-                .iter_mut()
-                .find(|attempt| attempt.id == attempt_id)
+                .iter()
+                .position(|attempt| attempt.id == attempt_id)
                 .ok_or_else(|| WorkModelError::AttemptNotFound {
                     id: attempt_id.clone(),
                 })?;
+            let attempt = &item.attempts[attempt_index];
             if attempt.review_state != Some(crate::work_model::AttemptReviewState::Passed) {
                 return Err(WorkModelError::MergeCandidateAttemptReviewsNotPassed {
                     candidate_id: candidate_id.to_string(),
                     attempt_id,
                 });
             }
-            if let Some(task) = attempt.tasks.iter().find(|task| {
-                task.kind != TaskKind::Rebase
-                    && matches!(
-                        task.status,
-                        TaskStatus::Failed | TaskStatus::Executing | TaskStatus::NeedsUser
-                    )
-            }) {
-                return Err(WorkModelError::MergeCandidateCorrectionIneligible {
-                    candidate_id: candidate_id.to_string(),
-                    reason: format!(
-                        "Attempt has unresolved non-landing Task {} in {} state",
-                        task.id, task.status
-                    ),
-                });
-            }
+            ensure_failed_landing_task_history(
+                store.project_root(),
+                item,
+                attempt,
+                &item.merge_candidates[candidate_index],
+            )?;
+            let attempt = &mut item.attempts[attempt_index];
             for index in 0..attempt.tasks.len() {
                 if attempt.tasks[index].kind != TaskKind::Rebase
                     || attempt.tasks[index].status != TaskStatus::Executing
@@ -2877,6 +2870,48 @@ fn set_candidate_executing_checked(
         Ok(())
     })
     .map_err(Into::into)
+}
+
+fn ensure_failed_landing_task_history(
+    project_root: &Path,
+    item: &WorkItem,
+    attempt: &crate::work_model::Attempt,
+    candidate: &MergeCandidate,
+) -> Result<(), WorkModelError> {
+    let ineligible = |reason| WorkModelError::MergeCandidateCorrectionIneligible {
+        candidate_id: candidate.id.clone(),
+        reason,
+    };
+    let mut failed_learn = None;
+    for task in &attempt.tasks {
+        match (&task.kind, &task.status) {
+            (TaskKind::Rebase, _) | (_, TaskStatus::Complete | TaskStatus::Superseded) => {}
+            (TaskKind::Learn, TaskStatus::Failed) => {
+                failed_learn.get_or_insert(task);
+            }
+            _ => {
+                return Err(ineligible(format!(
+                    "Attempt has unresolved non-landing Task {} in {} state",
+                    task.id, task.status
+                )));
+            }
+        }
+    }
+    if let Some(task) = failed_learn {
+        crate::lifecycle_recovery::inspect_succeeded_learner_history(
+            project_root,
+            item,
+            attempt,
+            candidate,
+        )
+        .map_err(|error| {
+            ineligible(format!(
+                "Attempt has unresolved non-landing Task {}: {error:#}",
+                task.id
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn record_candidate_failure(

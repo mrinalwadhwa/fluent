@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use crate::work_model::{
     ArtifactRef, Attempt, AttemptLearning, AttemptReviewState, AttemptStatus,
     DurableTransitionMetadata, DurableTransitionOrigin, LearningFailureKind, LearningFailureStage,
-    MergeCandidateMergeStatus, MergeReviewState, PauseKind, Task, TaskKind, TaskStatus, WorkItem,
-    WorkModelError, WorkModelStore, resolve_managed_sibling_workspace_path, work_artifact_path,
+    MergeCandidate, MergeCandidateMergeStatus, MergeReviewState, PauseKind, Task, TaskKind,
+    TaskStatus, WorkItem, WorkModelError, WorkModelStore, resolve_managed_sibling_workspace_path,
+    work_artifact_path,
 };
 
 // Keep foreground and queued resume on the same immutable inspection boundary.
@@ -767,13 +768,24 @@ pub(crate) fn learner_retry_proof_attempt<'a>(
     item: &WorkItem,
     attempt: &'a Attempt,
 ) -> Result<Cow<'a, Attempt>> {
+    if !attempt.learning.as_ref().is_some_and(|learning| {
+        learning.is_failed()
+            && learning.is_relaunchable()
+            && learning.failure_stage == Some(LearningFailureStage::HandoffPublication)
+    }) {
+        return Ok(Cow::Borrowed(attempt));
+    }
+    learner_candidate_proof_attempt(project_root, item, attempt, false)
+}
+
+fn learner_candidate_proof_attempt<'a>(
+    project_root: &Path,
+    item: &WorkItem,
+    attempt: &'a Attempt,
+    succeeded: bool,
+) -> Result<Cow<'a, Attempt>> {
     if !item.learner_mode.is_capture()
         || attempt.terminal_mode != crate::work_model::TerminalMode::Native
-        || !attempt.learning.as_ref().is_some_and(|learning| {
-            learning.is_failed()
-                && learning.is_relaunchable()
-                && learning.failure_stage == Some(LearningFailureStage::HandoffPublication)
-        })
         || !attempt
             .tasks
             .iter()
@@ -804,7 +816,7 @@ pub(crate) fn learner_retry_proof_attempt<'a>(
         .as_ref()
         .context("Learner retry Tester has no candidate context")?
         .candidate_commit;
-    if *tested == output.commit {
+    if *tested == output.commit && !succeeded {
         return Ok(Cow::Borrowed(attempt));
     }
 
@@ -870,7 +882,19 @@ pub(crate) fn learner_retry_proof_attempt<'a>(
                 "Learner candidate gate successor changes paths outside expertise or has no expertise change"
             );
         }
-        crate::candidate_gate::verify_retained_learner_gate_binding(&attempt.artifacts, &binding)?;
+        // A capture that neither changed the candidate nor reused an earlier
+        // Tester identity does not record a gate digest.
+        if *tested != output.commit
+            || attempt.artifacts.iter().any(|artifact| {
+                artifact.path == binding.path
+                    && crate::candidate_gate::is_learner_gate_binding(artifact)
+            })
+        {
+            crate::candidate_gate::verify_retained_learner_gate_binding(
+                &attempt.artifacts,
+                &binding,
+            )?;
+        }
         successor = gate.base_commit;
         if successor == *tested {
             break;
@@ -880,6 +904,9 @@ pub(crate) fn learner_retry_proof_attempt<'a>(
         successor == *tested,
         "Learner candidate gates do not lead back to the tested Writer"
     );
+    if *tested == output.commit {
+        return Ok(Cow::Borrowed(attempt));
+    }
     if let Some(transition) = &output.learner_canonicalization {
         anyhow::ensure!(
             transition.from_commit == *tested && transition.to_commit == output.commit,
@@ -895,6 +922,67 @@ pub(crate) fn learner_retry_proof_attempt<'a>(
     Ok(Cow::Owned(proof))
 }
 
+/// Prove that a completed native Learner superseded the failed invocations
+/// before a failed landing retries the same candidate.
+pub(crate) fn inspect_succeeded_learner_history(
+    project_root: &Path,
+    item: &WorkItem,
+    attempt: &Attempt,
+    candidate: &MergeCandidate,
+) -> Result<()> {
+    let learning = attempt
+        .learning
+        .as_ref()
+        .filter(|learning| learning.is_succeeded())
+        .context("failed Learn Tasks require succeeded Learning")?;
+    let reference = learning
+        .handoff
+        .as_ref()
+        .context("succeeded Learning has no handoff")?;
+    anyhow::ensure!(
+        reference.path == crate::learner::handoff_path_rel(&item.id, &attempt.id),
+        "succeeded Learning does not reference its managed handoff"
+    );
+    crate::managed_artifact::validate_managed_file_path(project_root, &reference.path)?;
+    let handoff = crate::learner::load_verified_handoff(project_root, reference)?;
+    anyhow::ensure!(
+        handoff.schema_version == crate::follow_up::LearnerHandoffV1::SCHEMA_VERSION
+            && handoff.source_work_item_id == item.id
+            && handoff.source_attempt_id == attempt.id
+            && handoff.source_merge_candidate_id.as_deref() == Some(candidate.id.as_str()),
+        "Learner handoff does not match the landing candidate"
+    );
+    let output = attempt
+        .latest_materialized_write_index()
+        .and_then(|index| attempt.tasks[index].output.as_ref())
+        .context("succeeded Learning has no materialized Writer")?;
+    anyhow::ensure!(
+        output.commit == candidate.candidate_commit
+            && output.workspace_path == candidate.source_workspace.path
+            && crate::recovery_contracts::candidate_workspace_is_clean_at_managed(
+                project_root,
+                output,
+                &candidate.candidate_commit,
+            ),
+        "Learner history requires the exact clean landing candidate"
+    );
+    let proof = learner_candidate_proof_attempt(project_root, item, attempt, true)?;
+    inspect_native_learner_history(project_root, attempt, &proof, learning)?;
+    if let Cow::Owned(proof) = proof {
+        let canonical = crate::recovery_contracts::assess_canonical_checks(project_root, &proof)
+            .context("validate retained canonical Tester evidence")?;
+        anyhow::ensure!(
+            canonical.is_satisfied(),
+            "Learner candidate has unresolved canonical Tester checks"
+        );
+        crate::candidate_gate::verify_learner_tester_binding(
+            &attempt.artifacts,
+            canonical.tester_evidence().0,
+        )?;
+    }
+    Ok(())
+}
+
 /// Associate native Learn Tasks with the logical runs that reserved them.
 fn inspect_native_learner_history(
     project_root: &Path,
@@ -904,11 +992,12 @@ fn inspect_native_learner_history(
 ) -> Result<Option<ArtifactRef>> {
     let runs = learning.runs;
     let interrupted = learning.is_in_progress();
+    let succeeded = learning.is_succeeded();
     // Handoff publication occurs after Fluent accepts the learner result and
     // completes its native Task. Only the host's typed failure can match that
     // status; an unexplained Complete Task cannot authorize another run.
     let expected_latest_status =
-        if learning.failure_stage == Some(LearningFailureStage::HandoffPublication) {
+        if succeeded || learning.failure_stage == Some(LearningFailureStage::HandoffPublication) {
             TaskStatus::Complete
         } else {
             TaskStatus::Failed
@@ -1011,10 +1100,14 @@ fn inspect_native_learner_history(
         .iter()
         .rposition(|task| task.kind == TaskKind::Learn);
     let mut settled_interruption = None;
-    let mut matched_latest_failure = false;
+    let mut matched_latest = false;
     let mut last_invocation = 0;
     for (index, task) in attempt.tasks.iter().enumerate() {
-        if task.kind != TaskKind::Learn || task.status == TaskStatus::Superseded {
+        // Landing owns Rebase settlement and has its own retry rules.
+        if succeeded && task.kind == TaskKind::Rebase {
+            continue;
+        }
+        if task.kind != TaskKind::Learn || (!succeeded && task.status == TaskStatus::Superseded) {
             anyhow::ensure!(
                 matches!(task.status, TaskStatus::Complete | TaskStatus::Superseded),
                 "Attempt {:?} still has an active or incomplete Task {:?}",
@@ -1046,7 +1139,8 @@ fn inspect_native_learner_history(
         let interrupted_task = interrupted && latest && task.status == TaskStatus::Executing;
         // A replacement reservation records its predecessor's proven
         // settlement. Revalidate that execution on every subsequent retry.
-        let retained_interruption = task.status == TaskStatus::Executing
+        let retained_interruption = !succeeded
+            && task.status == TaskStatus::Executing
             && batch < runs as usize
             && attempt.artifacts.contains(&native_record);
         anyhow::ensure!(
@@ -1069,7 +1163,7 @@ fn inspect_native_learner_history(
             task.id
         );
         last_invocation = number;
-        matched_latest_failure = latest && task.status == expected_latest_status;
+        matched_latest = latest && task.status == expected_latest_status;
         let lock = crate::lease::task_lock_path(project_root, &attempt.work_item_id, &task.id);
         anyhow::ensure!(
             !crate::lease::is_leased(&lock),
@@ -1085,6 +1179,12 @@ fn inspect_native_learner_history(
         crate::terminal_sessions::verify_retired_execution(
             &owner, &task.id, &task.role, &path, &execution,
         )?;
+        if succeeded && latest {
+            let receipt = fs::read(path.with_file_name("execution-receipt"))
+                .context("read successful Learn Task child receipt")?;
+            crate::execution::verify_settled_child(&execution, &receipt, &owner)
+                .context("verify successful Learn Task execution")?;
+        }
         let native_started = chrono::DateTime::parse_from_rfc3339(&execution.started_at)?;
         let native_settled = chrono::DateTime::parse_from_rfc3339(
             execution
@@ -1109,7 +1209,12 @@ fn inspect_native_learner_history(
             settled_interruption = Some(native_record);
         }
     }
-    if !interrupted && !matched_latest_failure {
+    if succeeded {
+        anyhow::ensure!(
+            matched_latest,
+            "succeeded Learning requires a completed Learn Task from the latest logical run"
+        );
+    } else if !interrupted && !matched_latest {
         if expected_latest_status == TaskStatus::Complete {
             anyhow::bail!(
                 "Learner retry requires a completed Learn Task for the latest handoff publication failure"
@@ -1117,7 +1222,9 @@ fn inspect_native_learner_history(
         }
         anyhow::bail!("Learner retry requires a failed Learn Task from the latest logical run");
     }
-    validate_superseded_learner_history(Some(project_root), attempt, &attempt.work_item_id)?;
+    if !succeeded {
+        validate_superseded_learner_history(Some(project_root), attempt, &attempt.work_item_id)?;
+    }
     Ok(settled_interruption)
 }
 
