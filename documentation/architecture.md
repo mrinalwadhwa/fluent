@@ -5073,9 +5073,12 @@ and no live Learner owner.
 The check accepts Complete Tasks and valid Superseded Tasks as history. If an
 Attempt retains native Learn Tasks or their execution references, Fluent
 requires matching Task and execution history, passing reviews, and canonical
-Tester evidence for the candidate. For a failed Learning record, the latest
-logical run must match a settled Failed Learn Task. A settled Complete Learn
-Task can match that run only when Fluent accepted the Learner result and
+Tester evidence for the candidate. A retained child receipt must match the
+settled launch generation and process identity. If terminal setup produced
+neither a descriptor nor a child, Fluent requires the unused-settlement
+proof for that Task path and launch generation. For a failed Learning record,
+the latest logical run must match a settled Failed Learn Task. A settled
+Complete Learn Task can match that run only when Fluent accepted the Learner result and
 recorded a typed handoff publication failure. Unrelated failed or incomplete
 work blocks retry. The resume preserves the previous
 dispatch and all Task and execution records. The Attempt repeats admission

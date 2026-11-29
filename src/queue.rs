@@ -4079,9 +4079,16 @@ mod tests {
             &project,
             &task.artifact_area.as_ref().unwrap().path,
         );
-        let original = fs::read(&path).unwrap();
-        let record: crate::execution::ExecutionRecord = serde_json::from_slice(&original).unwrap();
+        let mut record: crate::execution::ExecutionRecord =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record.leader_pid = 123;
+        record.process_group_id = 123;
+        let original = serde_json::to_vec(&record).unwrap();
+        fs::write(&path, &original).unwrap();
         let generation = record.launch_generation.as_deref().unwrap();
+        let receipt = path.with_file_name("execution-receipt");
+        let receipt_bytes = format!("2 {generation} {:010}\n", record.leader_pid);
+        fs::write(&receipt, &receipt_bytes).unwrap();
         let descriptor_path = project
             .join(".fluent/work/terminal-sessions/wi-1/attempt-1")
             .join(&task.id)
@@ -4128,7 +4135,7 @@ mod tests {
             }
         };
         let other_area =
-            crate::work_model::work_artifact_path("wi-1", "attempt-1", "other-native-run");
+            crate::work_model::work_artifact_path("wi-1", "attempt-1", "attempt-1-learn-run-2");
         let same_window_record = record_learner_execution(
             &project,
             "wi-1",
@@ -4137,7 +4144,7 @@ mod tests {
             &record.started_at,
             record.settled_at.as_deref().unwrap(),
         );
-        let substituted = fs::read(same_window_record).unwrap();
+        let substituted = fs::read(&same_window_record).unwrap();
         let other: crate::execution::ExecutionRecord =
             serde_json::from_slice(&substituted).unwrap();
         assert_ne!(other.launch_generation, record.launch_generation);
@@ -4146,7 +4153,28 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), substituted);
         assert_eq!(fs::read(&descriptor_path).unwrap(), descriptor_bytes);
 
+        fs::remove_file(&descriptor_path).unwrap();
+        assert_rejected("child receipt does not match");
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes.as_bytes());
+        fs::remove_file(&receipt).unwrap();
+        assert_rejected("no Task-bound unused launch proof");
+
+        let proof_path = path.with_file_name("execution-unused");
+        let proof = fs::read(&proof_path).unwrap();
+        fs::copy(
+            same_window_record.with_file_name("execution-unused"),
+            &proof_path,
+        )
+        .unwrap();
+        assert_rejected("no Task-bound unused launch proof");
+        fs::write(&proof_path, proof).unwrap();
+
         fs::write(&path, &original).unwrap();
+        fs::write(&receipt, &receipt_bytes).unwrap();
+        assert_eq!(
+            resume(&project, "wi-1", "attempt-1", None).unwrap(),
+            ResumeDispatchOutcome::ExistingMatching
+        );
         published["descriptor"]["task_id"] = serde_json::json!("attempt-1-learn-run-2");
         let wrong_task_bytes = serde_json::to_vec(&published).unwrap();
         fs::write(&descriptor_path, &wrong_task_bytes).unwrap();

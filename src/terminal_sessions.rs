@@ -1787,9 +1787,9 @@ pub(crate) fn verify_retired_execution(
     let path = owner.project_root.join(&relative_descriptor);
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        // Terminal setup can fail before publishing a descriptor. The
-        // caller still verifies the settled execution and the Task window.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return execution::verify_learner_launch_proof(execution_path, execution, false);
+        }
         Err(error) => return Err(error.into()),
     };
     let root = owner.project_root.canonicalize()?;
@@ -1818,7 +1818,7 @@ pub(crate) fn verify_retired_execution(
             && descriptor.session_id == format!("{task_id}-{}", descriptor.execution_generation),
         "retained terminal descriptor does not match the settled execution for Task {task_id:?}"
     );
-    Ok(())
+    execution::verify_learner_launch_proof(execution_path, execution, true)
 }
 
 /// Release only the resource receipt owned by the settled execution generation.

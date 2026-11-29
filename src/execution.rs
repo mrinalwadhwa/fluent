@@ -56,6 +56,26 @@ fn receipt_path(path: &Path) -> PathBuf {
     path.with_file_name("execution-receipt")
 }
 
+/// Bind unused settlement to the managed Learn Task and its launch generation.
+fn learner_unused_proof(path: &Path, record: &ExecutionRecord) -> Option<String> {
+    let owner = record.attempt_owner.as_ref()?;
+    let generation = record.launch_generation.as_deref()?;
+    let task = path.parent()?.file_name()?.to_str()?;
+    let number = task.strip_prefix(&format!("{}-learn-run-", owner.attempt_id))?;
+    let run = number.parse::<u64>().ok()?;
+    let area = crate::work_model::work_artifact_path(&owner.work_item_id, &owner.attempt_id, task);
+    let expected = owner.project_root.join(&area).join(EXECUTION_FILE);
+    (run > 0
+        && number == run.to_string()
+        && path == expected
+        && record.schema_version == LAUNCH_PROTOCOL_VERSION
+        && valid_launch_generation(generation)
+        && record.state == ExecutionState::Settled
+        && record.leader_pid == 0
+        && record.process_group_id == 0)
+        .then(|| format!("{area}\n{generation}\n"))
+}
+
 pub(crate) fn receipt_absent(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(receipt_path(path)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
@@ -516,6 +536,14 @@ impl LaunchReservation {
         current.state = ExecutionState::Settled;
         current.settled_at = Some(crate::work_model::now_iso8601());
         crate::atomic_write::atomic_write(&self.path, &serde_json::to_vec_pretty(&current)?)?;
+        if let Some(proof) = learner_unused_proof(&self.path, &current)
+            && receipt_absent(&self.path)?
+        {
+            crate::atomic_write::atomic_write(
+                &self.path.with_file_name("execution-unused"),
+                proof.as_bytes(),
+            )?;
+        }
         Ok(())
     }
 }
@@ -1031,21 +1059,59 @@ pub(crate) fn verify_settled_child(
     owner: &AttemptExecutionOwner,
 ) -> Result<()> {
     check_protocol(record)?;
-    let generation = record
-        .launch_generation
-        .as_deref()
-        .context("missing child generation")?;
     anyhow::ensure!(
-        record.schema_version == LAUNCH_PROTOCOL_VERSION
-            && valid_launch_generation(generation)
-            && record.state == ExecutionState::Settled
+        record.state == ExecutionState::Settled
             && record.settled_at.is_some()
             && record.attempt_owner.as_ref() == Some(owner)
-            && record.leader_pid > 0
-            && record.leader_pid == record.process_group_id
-            && receipt == format!("2 {generation} {:010}\n", record.leader_pid).as_bytes(),
+            && matches_child_receipt(record, receipt),
         "native recheck has no matching settled child receipt"
     );
+    Ok(())
+}
+
+fn matches_child_receipt(record: &ExecutionRecord, receipt: &[u8]) -> bool {
+    record.schema_version == LAUNCH_PROTOCOL_VERSION
+        && record.leader_pid > 0
+        && record.leader_pid == record.process_group_id
+        && record
+            .launch_generation
+            .as_deref()
+            .is_some_and(|generation| {
+                valid_launch_generation(generation)
+                    && receipt == format!("2 {generation} {:010}\n", record.leader_pid).as_bytes()
+            })
+}
+
+/// Check evidence at the already validated Learn Task execution path.
+pub(crate) fn verify_learner_launch_proof(
+    path: &Path,
+    record: &ExecutionRecord,
+    descriptor_present: bool,
+) -> Result<()> {
+    let receipt = receipt_path(path);
+    match std::fs::symlink_metadata(&receipt) {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_file() && matches_child_receipt(record, &std::fs::read(&receipt)?),
+                "retained child receipt does not match the Learn Task execution"
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if descriptor_present {
+                return Ok(());
+            }
+            let proof = path.with_file_name("execution-unused");
+            let expected = learner_unused_proof(path, record);
+            anyhow::ensure!(
+                expected.is_some_and(|expected| {
+                    std::fs::symlink_metadata(&proof).is_ok_and(|metadata| metadata.is_file())
+                        && std::fs::read(&proof).is_ok_and(|bytes| bytes == expected.as_bytes())
+                }),
+                "Learn Task execution has no Task-bound unused launch proof"
+            );
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }
 
