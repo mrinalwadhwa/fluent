@@ -158,6 +158,7 @@
 - [readme-gif-rendering-preserves-palette](readme-gif-rendering-preserves-palette.md) — Preserve FFmpeg's GIF palette and frame rectangles so README asset checks do not drift from redundant gifsicle optimization
 - [reaped-coordinator-probes-require-absent-group](reaped-coordinator-probes-require-absent-group.md) — After reaping an upgrade fixture coordinator, probe its group without signaling and require absence to prove settlement
 - [rebase-preserves-review-invalidation-provenance](rebase-preserves-review-invalidation-provenance.md) — Preserve the pre-rebase Writer tip so landing can reconstruct ordinary review invalidation
+- [recheck-assessment-consumes-verified-bytes](recheck-assessment-consumes-verified-bytes.md) — Assess reviewed failed-command rechecks from the same artifact bytes used to verify their stored digests
 - [record-divergence-in-decisions-md](record-divergence-in-decisions-md.md) — Record accepted Approach deviations in decisions.md; editing expertise alone cannot resolve conflicting requirements
 - [recoverable-parent-child-materialization](recoverable-parent-child-materialization.md) — Stage the exact parent intent before publishing multiple child records, resume matching partial publication, and gate downstream execution until materialization completes
 - [recovered-approvals-preserve-delay-provenance](recovered-approvals-preserve-delay-provenance.md) — Mark every reconnect replay source as recovered so delayed consequential approvals require fresh confirmation
