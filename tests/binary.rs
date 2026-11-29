@@ -67976,6 +67976,91 @@ fn learner_retired_correction_retry_recovers_predecessor_capture() {
 
 #[cfg(feature = "test-support")]
 #[test]
+fn learner_capture_authority_fences_predecessor_writes_and_replay() {
+    use fluent::work_model::WorkModelStore;
+
+    for journal in [false, true] {
+        let fixture = VerificationRetirementFixture::new(true);
+        let work = VerificationRetirementFixture::WORK;
+        let store = WorkModelStore::new(&fixture.project);
+        let reviewed = fixture.item().attempts[0]
+            .current_candidate_commit()
+            .unwrap()
+            .to_owned();
+        fixture.settle_reviews_before_capture(&reviewed);
+        let root = store.work_item_path(work).unwrap();
+        let child = store.work_attempt_path(work, "attempt-1").unwrap();
+        let old_root = fs::read(&root).unwrap();
+        let old_child = fs::read(&child).unwrap();
+        let mut capture = fixture.command("run");
+        capture.arg("--no-sandbox");
+        if journal {
+            capture.env("FLUENT_TEST_WORK_MODEL_INTERRUPT", "learner-capture-proof");
+        } else {
+            capture.env("FLUENT_TEST_INTERRUPT_LEARNER_CAPTURE_PUBLICATION", "1");
+        }
+        capture
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("injected"));
+        let pending = fixture
+            .project
+            .join(format!(".fluent/work/transactions/{work}.json"));
+        if journal {
+            assert_eq!(read_json_path(&pending)["schema_version"], 18);
+            // Isolate the journal fence from the published root and child.
+            fs::write(&root, &old_root).unwrap();
+            fs::write(&child, &old_child).unwrap();
+        } else {
+            let current = read_json_path(&root);
+            assert_eq!(current["schema_version"], 18);
+            assert_eq!(current["model_writer_version"]["schema_version"], 16);
+            assert_eq!(read_json_path(&child)["schema_version"], 18);
+            assert_eq!(
+                read_json_path(&child)["learning"]["status"],
+                "capture-proof-pending"
+            );
+            assert!(
+                fixture.item().attempts[0]
+                    .learning
+                    .as_ref()
+                    .unwrap()
+                    .is_in_progress()
+            );
+        }
+        if let Some(binary) = std::env::var_os("FLUENT_CAPTURE_PREDECESSOR") {
+            assert!(
+                String::from_utf8(
+                    std::process::Command::new(&binary)
+                        .arg("--version")
+                        .output()
+                        .unwrap()
+                        .stdout
+                )
+                .unwrap()
+                .contains("67ebfa20")
+            );
+            for downgrade_root in [false, true] {
+                if downgrade_root && !journal {
+                    fs::write(&root, &old_root).unwrap();
+                    let mut record = read_json_path(&child);
+                    record["schema_version"] = serde_json::json!(17);
+                    fs::write(&child, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+                }
+                let state = snapshot_tree(&fixture.project.join(".fluent/work"));
+                assert_cmd::Command::new(&binary)
+                    .current_dir(&fixture.project)
+                    .args(["work-item", "upgrade", work])
+                    .assert()
+                    .failure();
+                assert_eq!(snapshot_tree(&fixture.project.join(".fluent/work")), state);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn learner_retired_correction_retry_reaches_landing() {
     use fluent::work_model::*;
 

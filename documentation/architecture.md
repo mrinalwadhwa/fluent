@@ -3032,8 +3032,15 @@ stops after that point, `fluent attempt run <work-item-id> <attempt-id>` can
 finish the same invocation. It checks the settled child and logical run,
 matches the original proof to the exact clean expertise successor, and
 publishes the handoff through the ordinary Learning and landing gates.
-If the Work record lacks original proof, recovery stops before accepting the
-successor.
+For an interruption from a predecessor that held those digests in memory,
+Fluent verifies the original successor against the checkout reflog within the
+settled execution window. It reconstructs the passing gate and compares its
+bytes with the retained gate. An executable project check runs in a disposable
+checkout. Headless predecessor recovery requires one logical run and a settled
+unused repair reservation that bounds publication. An ambiguous invocation or
+missing independent evidence blocks recovery before the successor is accepted.
+Work records and their transaction journal fence the newer capture authority
+from writers that cannot validate it.
 
 When the command carries explicit coder, model, or effort flags, it persists the
 changed coder mapping through a fresh field-level Work-model mutation under that

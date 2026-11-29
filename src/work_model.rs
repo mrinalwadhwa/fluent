@@ -35,6 +35,7 @@ pub const WORK_MODEL_RECORD_SCHEMA_VERSION: u32 = 14;
 const NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION: u32 = 15;
 const CLAUDE_SESSION_RECORD_SCHEMA_VERSION: u32 = 16;
 const VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION: u32 = 17;
+const LEARNER_CAPTURE_RECORD_SCHEMA_VERSION: u32 = 18;
 pub const WORK_MODEL_UPGRADE_SCHEMA_VERSION: u32 = 1;
 pub const MIN_ADDITIONAL_WRITE_ROUNDS: usize = 1;
 pub const MAX_ADDITIONAL_WRITE_ROUNDS: usize = 3;
@@ -2976,6 +2977,9 @@ pub enum LearningStatus {
     /// mid-run leaves a retryable record rather than an orphan handoff with no
     /// durable learning state. Treated as pending (retryable) by the loop.
     InProgress,
+    /// Split-record fence. Decode to InProgress after checking retained authority.
+    CaptureProofPending,
+
     /// A durable, non-landable prepared state: the Learner coder ran and its output
     /// was accepted for the canonical handoff, but the handoff has not been exposed
     /// and `Succeeded` has not been persisted yet. Persisting this before writing
@@ -7037,6 +7041,17 @@ impl Attempt {
     }
 
     pub fn validate(&self, work_item_id: &str) -> Result<(), WorkModelError> {
+        if self
+            .learning
+            .as_ref()
+            .is_some_and(|learning| learning.status == LearningStatus::CaptureProofPending)
+        {
+            return Err(WorkModelError::InvalidRecoveryOperation {
+                attempt_id: self.id.clone(),
+                reason: "stored Learner capture fence must be decoded by the split store".into(),
+            });
+        }
+
         for recovery in &self.evidence_recoveries {
             recovery.validate_carried_finding(self).map_err(|reason| {
                 WorkModelError::HostEvidenceRecoveryIneligible {
@@ -10219,12 +10234,10 @@ const WORK_MODEL_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 12;
 const NO_CHANGE_COMPLETION_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 13;
 const CLAUDE_SESSION_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 14;
 const VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 15;
+const LEARNER_CAPTURE_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 16;
 
 fn is_supported_writer_envelope_schema(version: u32) -> bool {
-    matches!(
-        version,
-        1..=VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION
-    )
+    matches!(version, 1..=LEARNER_CAPTURE_WRITER_ENVELOPE_SCHEMA_VERSION)
 }
 
 /// Fence readers that deserialize the existing writer field as Option<String>.
@@ -10357,9 +10370,10 @@ impl WorkItemTransaction {
     const NO_CHANGE_COMPLETION_SCHEMA_VERSION: u32 = 15;
     const CLAUDE_SESSION_SCHEMA_VERSION: u32 = 16;
     const VERIFICATION_RETIREMENT_SCHEMA_VERSION: u32 = 17;
+    const LEARNER_CAPTURE_SCHEMA_VERSION: u32 = 18;
 
     fn is_supported_schema(version: u32) -> bool {
-        matches!(version, 1..=Self::VERIFICATION_RETIREMENT_SCHEMA_VERSION)
+        matches!(version, 1..=Self::LEARNER_CAPTURE_SCHEMA_VERSION)
     }
 
     /// Keep the base and operation list mandatory when retry authority exists.
@@ -10476,8 +10490,23 @@ fn has_verification_retirement(item: &WorkItem) -> bool {
         .any(crate::lifecycle_recovery::verification_retirement::has_authority)
 }
 
+fn learner_capture_authority(artifacts: &[ArtifactRef]) -> bool {
+    artifacts.iter().any(|artifact| {
+        crate::recovery_contracts::learner::is_capture_draft_binding(artifact)
+            || crate::recovery_contracts::learner::is_headless_reservation(artifact)
+    })
+}
+
+fn has_learner_capture_authority(item: &WorkItem) -> bool {
+    item.attempts
+        .iter()
+        .any(|attempt| learner_capture_authority(&attempt.artifacts))
+}
+
 fn attempt_record_schema(attempt: &Attempt) -> u32 {
-    if crate::lifecycle_recovery::verification_retirement::has_authority(attempt) {
+    if learner_capture_authority(&attempt.artifacts) {
+        LEARNER_CAPTURE_RECORD_SCHEMA_VERSION
+    } else if crate::lifecycle_recovery::verification_retirement::has_authority(attempt) {
         VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
     } else if attempt_has_claude_session_authority(attempt) {
         CLAUDE_SESSION_RECORD_SCHEMA_VERSION
@@ -10524,7 +10553,9 @@ impl From<&WorkItem> for WorkItemRecord {
     fn from(work_item: &WorkItem) -> Self {
         let no_change_authority = has_no_change_completion_authority(work_item);
         Self {
-            schema_version: if has_verification_retirement(work_item) {
+            schema_version: if has_learner_capture_authority(work_item) {
+                LEARNER_CAPTURE_RECORD_SCHEMA_VERSION
+            } else if has_verification_retirement(work_item) {
                 VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
             } else if has_claude_session_authority(work_item) {
                 CLAUDE_SESSION_RECORD_SCHEMA_VERSION
@@ -10537,7 +10568,9 @@ impl From<&WorkItem> for WorkItemRecord {
             title: work_item.title.clone(),
             model_writer_version: Some(StoredModelWriterVersion::Envelope {
                 format: WORK_MODEL_WRITER_ENVELOPE_FORMAT.to_string(),
-                schema_version: if has_verification_retirement(work_item) {
+                schema_version: if has_learner_capture_authority(work_item) {
+                    LEARNER_CAPTURE_WRITER_ENVELOPE_SCHEMA_VERSION
+                } else if has_verification_retirement(work_item) {
                     VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION
                 } else if has_claude_session_authority(work_item) {
                     CLAUDE_SESSION_WRITER_ENVELOPE_SCHEMA_VERSION
@@ -10622,7 +10655,12 @@ impl AttemptRecord {
             writer_runs: attempt.writer_runs.clone(),
             created_at: attempt.created_at.clone(),
             completed_at: attempt.completed_at.clone(),
-            learning: attempt.learning.clone(),
+            learning: attempt.learning.clone().map(|mut learning| {
+                if learning.is_in_progress() && learner_capture_authority(&attempt.artifacts) {
+                    learning.status = LearningStatus::CaptureProofPending;
+                }
+                learning
+            }),
             progress_contract: attempt.progress_contract.clone(),
             writer_completion_contract: attempt.writer_completion_contract.clone(),
             round_cap_extensions: attempt.round_cap_extensions.clone(),
@@ -11131,7 +11169,9 @@ impl WorkModelStore {
 
         let mut upgraded = item.clone();
         let artifact_migrations = Self::plan_work_artifact_migrations(&mut upgraded);
-        let current_schema = if has_verification_retirement(&item) {
+        let current_schema = if has_learner_capture_authority(&item) {
+            LEARNER_CAPTURE_RECORD_SCHEMA_VERSION
+        } else if has_verification_retirement(&item) {
             VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
         } else if has_claude_session_authority(&item) {
             CLAUDE_SESSION_RECORD_SCHEMA_VERSION
@@ -11973,7 +12013,9 @@ impl WorkModelStore {
             })?;
         self.validate_managed_files(managed_files)?;
         let transaction = WorkItemTransaction {
-            schema_version: if has_verification_retirement(work_item) {
+            schema_version: if has_learner_capture_authority(work_item) {
+                WorkItemTransaction::LEARNER_CAPTURE_SCHEMA_VERSION
+            } else if has_verification_retirement(work_item) {
                 WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION
             } else if has_claude_session_authority(work_item) {
                 WorkItemTransaction::CLAUDE_SESSION_SCHEMA_VERSION
@@ -12612,6 +12654,21 @@ impl WorkModelStore {
             });
         }
 
+        #[cfg(feature = "test-support")]
+        if std::env::var("FLUENT_TEST_WORK_MODEL_INTERRUPT").as_deref()
+            == Ok("learner-capture-proof")
+            && transaction.work_item.attempts.iter().any(|attempt| {
+                attempt
+                    .artifacts
+                    .iter()
+                    .any(crate::recovery_contracts::learner::is_capture_draft_binding)
+            })
+        {
+            return Err(WorkModelStorageError::WriteFile {
+                path: self.work_transaction_path(&transaction.id)?,
+                source: io::Error::other("injected Learner capture proof publication interruption"),
+            });
+        }
         self.write_attempt_records(&transaction.work_item)?;
         self.write_merge_candidate_records(&transaction.work_item)?;
         // Exercise a durable journal with published children and the old root.
@@ -12707,8 +12764,15 @@ impl WorkModelStore {
             Self::preserve_historical_learner_proof(current, target)?;
             retirement::validate_known_writer_supersessions(current, target)?;
         }
+        let capture_fenced =
+            transaction.schema_version == WorkItemTransaction::LEARNER_CAPTURE_SCHEMA_VERSION;
+        anyhow::ensure!(
+            has_learner_capture_authority(target) == capture_fenced,
+            "Learner capture journal lost its authority or version fence"
+        );
         let fenced = transaction.schema_version
-            == WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION;
+            == WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION
+            || (capture_fenced && has_verification_retirement(target));
         let published = current_root
             .into_iter()
             .flat_map(|root| &root.transitions)
@@ -12946,8 +13010,34 @@ impl WorkModelStore {
         let attempts_dir = self.work_attempts_dir().join(work_item_id);
         let mut attempts = Vec::new();
         for path in list_optional_json_paths(&attempts_dir)? {
-            let record = read_json_file::<AttemptRecord>(&path)?;
+            let mut record = read_json_file::<AttemptRecord>(&path)?;
             ensure_supported_record_schema(&path, "Attempt", record.schema_version)?;
+            let authority = learner_capture_authority(&record.artifacts);
+            let valid_fence = (record.schema_version == LEARNER_CAPTURE_RECORD_SCHEMA_VERSION)
+                == authority
+                && record
+                    .learning
+                    .as_ref()
+                    .is_none_or(|learning| match learning.status {
+                        LearningStatus::CaptureProofPending => authority,
+                        LearningStatus::InProgress => !authority,
+                        _ => true,
+                    });
+            if !valid_fence {
+                return Err(WorkModelStorageError::InvalidModel {
+                    path,
+                    source: WorkModelError::InvalidRecoveryOperation {
+                        attempt_id: record.id,
+                        reason: "Learner capture attempt lost its authority or version fence"
+                            .into(),
+                    },
+                });
+            }
+            if let Some(learning) = &mut record.learning
+                && learning.status == LearningStatus::CaptureProofPending
+            {
+                learning.status = LearningStatus::InProgress;
+            }
             let order = record.order;
             let mut attempt: Attempt = record.into();
             let expected = file_stem_id(&path)?;
@@ -13764,7 +13854,7 @@ fn ensure_supported_record_schema(
     record_kind: &'static str,
     version: u32,
 ) -> Result<(), WorkModelStorageError> {
-    if version <= VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION {
+    if version <= LEARNER_CAPTURE_RECORD_SCHEMA_VERSION {
         return Ok(());
     }
     Err(WorkModelStorageError::InvalidModel {
@@ -13772,7 +13862,7 @@ fn ensure_supported_record_schema(
         source: WorkModelError::UnsupportedStoredRecordVersion {
             record_kind,
             found: version,
-            supported: VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION,
+            supported: LEARNER_CAPTURE_RECORD_SCHEMA_VERSION,
         },
     })
 }
