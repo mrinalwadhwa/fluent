@@ -65338,11 +65338,33 @@ fn reviewed_recheck_reader_rejects_changed_bindings() {
     changed.evidence_recoveries[0].candidate_commit = "other-candidate".into();
     assert_withheld(&changed, "candidate binding");
 
-    // Keep the snapshot address and Review context consistent so the reader
-    // reaches the changed command occurrence.
+    // Keep the proof bound to command 1 and change only the occurrence
+    // recorded by the manifest. Refresh the digest and its snapshot references.
+    let manifest = area.join("failed-command-recheck.json");
+    let original_manifest = fs::read(&manifest).unwrap();
+    let mut changed_manifest: serde_json::Value =
+        serde_json::from_slice(&original_manifest).unwrap();
+    assert_eq!(
+        changed_manifest["failed_command_indexes"],
+        serde_json::json!([1])
+    );
+    changed_manifest["failed_command_indexes"] = serde_json::json!([0]);
+    let changed_manifest = serde_json::to_vec(&changed_manifest).unwrap();
     let mut binding = read_json_path(&binding_path);
     assert_eq!(binding["command_index"], 1);
-    binding["command_index"] = serde_json::json!(0);
+    let manifest_path = manifest.strip_prefix(&project).unwrap().to_str().unwrap();
+    let manifest_binding = binding["recheck_artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|artifact| artifact["path"] == manifest_path)
+        .unwrap();
+    assert_eq!(
+        manifest_binding["digest"],
+        format!("sha256:{:x}", Sha256::digest(&original_manifest))
+    );
+    manifest_binding["digest"] =
+        serde_json::json!(format!("sha256:{:x}", Sha256::digest(&changed_manifest)));
     let bytes = serde_json::to_vec(&binding).unwrap();
     let file = format!("{:x}.json", Sha256::digest(&bytes));
     let relative = Path::new(&target.prior_review_artifact).with_file_name(file);
@@ -65359,7 +65381,9 @@ fn reviewed_recheck_reader_rejects_changed_bindings() {
         .as_mut()
         .unwrap()
         .prior_review_artifact = relative;
-    assert_withheld(&changed, "command occurrence binding");
+    fs::write(&manifest, changed_manifest).unwrap();
+    assert_withheld(&changed, "manifest command occurrence binding");
+    fs::write(&manifest, original_manifest).unwrap();
     assert_restored();
 }
 
