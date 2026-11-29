@@ -200,7 +200,7 @@ pub fn summarize_work_item(item: &WorkItem, project_root: Option<&Path>) -> Work
     } else if evidence_history.is_some() {
         AttemptRecoveryGuidance::default()
     } else {
-        attempt_recovery_guidance(attempt, project_root)
+        attempt_recovery_guidance(attempt, project_root, Some(item))
     };
     let verification = attempt
         .filter(|_| evidence_history.is_none())
@@ -492,7 +492,7 @@ pub fn work_item_show_value(
         AttemptRecoveryGuidance::default()
     } else {
         landing_binding_guidance(item, pending_candidate, Some(project_root))
-            .unwrap_or_else(|| attempt_recovery_guidance(attempt, Some(project_root)))
+            .unwrap_or_else(|| attempt_recovery_guidance(attempt, Some(project_root), Some(item)))
     };
     if let (Some(attempt), Some(candidate)) = (attempt, candidate) {
         output["evidence-history"] = serde_json::to_value(landed_evidence_history(
@@ -1088,7 +1088,7 @@ pub(crate) fn derive_attempt_recovery_next_action(
     attempt: Option<&Attempt>,
     project_root: Option<&Path>,
 ) -> Option<String> {
-    derive_attempt_recovery_guidance(attempt, project_root).next_action
+    derive_attempt_recovery_guidance(attempt, project_root, None).next_action
 }
 
 #[derive(Default)]
@@ -1100,6 +1100,7 @@ struct AttemptRecoveryGuidance {
 fn derive_attempt_recovery_guidance(
     attempt: Option<&Attempt>,
     project_root: Option<&Path>,
+    item: Option<&WorkItem>,
 ) -> AttemptRecoveryGuidance {
     let Some(attempt) = attempt else {
         return AttemptRecoveryGuidance::default();
@@ -1166,7 +1167,7 @@ fn derive_attempt_recovery_guidance(
             },
         );
     AttemptRecoveryGuidance {
-        next_action: derive_other_attempt_recovery_next_action(attempt, project_root),
+        next_action: derive_other_attempt_recovery_next_action(attempt, project_root, item),
         blocker,
     }
 }
@@ -1198,6 +1199,7 @@ fn landing_binding_guidance(
 fn derive_other_attempt_recovery_next_action(
     attempt: &Attempt,
     project_root: Option<&Path>,
+    item: Option<&WorkItem>,
 ) -> Option<String> {
     if let Some(root) = project_root {
         match crate::recovery_contracts::assignment_context_recovery_action(root, attempt) {
@@ -1385,12 +1387,20 @@ fn derive_other_attempt_recovery_next_action(
             .as_ref()
             .is_some_and(|learning| learning.is_failed() && learning.is_relaunchable())
     {
-        crate::lifecycle_recovery::inspect_learner_terminal_history(
-            project_root,
-            attempt,
-            &attempt.work_item_id,
-        )
-        .ok()?;
+        if let Some((root, item)) = project_root.zip(item) {
+            if item.attempts.last()?.id != attempt.id {
+                return None;
+            }
+            crate::lifecycle_recovery::inspect_learner_retry_recovery(root, item, &attempt.id)
+                .ok()?;
+        } else {
+            crate::lifecycle_recovery::inspect_learner_terminal_history(
+                project_root,
+                attempt,
+                &attempt.work_item_id,
+            )
+            .ok()?;
+        }
         return Some(format!(
             "fluent queue resume {} --attempt {}",
             attempt.work_item_id, attempt.id
@@ -1411,14 +1421,15 @@ pub fn attempt_recovery_next_action(
     attempt: Option<&Attempt>,
     project_root: Option<&Path>,
 ) -> Option<String> {
-    attempt_recovery_guidance(attempt, project_root).next_action
+    attempt_recovery_guidance(attempt, project_root, None).next_action
 }
 
 fn attempt_recovery_guidance(
     attempt: Option<&Attempt>,
     project_root: Option<&Path>,
+    item: Option<&WorkItem>,
 ) -> AttemptRecoveryGuidance {
-    let mut guidance = derive_attempt_recovery_guidance(attempt, project_root);
+    let mut guidance = derive_attempt_recovery_guidance(attempt, project_root, item);
     let Some(attempt) = attempt else {
         return guidance;
     };

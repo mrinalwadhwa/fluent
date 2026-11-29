@@ -6125,10 +6125,11 @@ completed, review-passed Attempt whose Learner failed with a relaunchable
 disposition, THE SYSTEM SHALL append an Attempt-bound resume dispatch only
 while exactly one pending unreviewed Merge Candidate identifies the clean
 candidate HEAD and no Learner run is live. Task history may include Complete
-Tasks and valid Superseded Tasks. If it includes failed native Learn Tasks,
-Fluent shall match them to settled executions, require the latest logical
-Learning run to have a matching failed Learn Task, and check the passing
-ordinary reviews and canonical Tester evidence for the candidate.
+Tasks and valid Superseded Tasks. If it includes native Learn Tasks, Fluent
+shall match them to settled executions and check the passing ordinary reviews
+and canonical Tester evidence for the candidate. The latest Learning run shall
+match a failed Learn Task, or a completed Learn Task when the recorded failure
+occurred during handoff publication.
 Test: tests/binary.rs (learner_terminal_history_queue_resume_accepts_superseded)
 Test: src/queue.rs (resume_queues_and_claims_only_the_retryable_failed_learner)
 
@@ -6139,6 +6140,7 @@ only the Learner and preserve the failed Learn Task and its execution evidence,
 along with the Writer, Tester, reviewer, and Merge Candidate records.
 Test: tests/binary.rs (learner_terminal_history_scheduler_retries_only_learner)
 Test: tests/binary.rs (scheduler_resume_retries_only_a_failed_learner)
+Test: src/queue.rs (learner_retry_scheduler_preserves_native_failure_evidence)
 
 ### B2n
 
@@ -9941,12 +9943,16 @@ native Learn Tasks, THE SYSTEM SHALL recheck the clean pending candidate,
 passing reviews and canonical Tester evidence, the latest logical Learning
 run, and settled execution with no live owner before reserving a new run.
 It shall preserve the failed Learn Tasks and reject unrelated incomplete work.
+When the recorded failure occurred during handoff publication, the latest
+settled Learn Task shall match the completed invocation that produced the
+accepted handoff.
 For an interrupted native retry, it shall require proof that the previous
 execution and terminal resources have settled before reserving a replacement.
 Test: tests/binary.rs (learner_terminal_history_foreground_retries_only_learner)
 Test: tests/binary.rs (attempt_run_retries_only_failed_learner)
 Test: src/queue.rs (learner_retry_foreground_rechecks_and_runs_only_the_learner,
-learner_retry_foreground_checks_interrupted_native_execution)
+learner_retry_foreground_checks_interrupted_native_execution,
+learner_retry_recovers_a_native_handoff_publication_failure)
 
 ### B11b
 

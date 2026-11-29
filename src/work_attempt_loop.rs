@@ -1621,34 +1621,31 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
             worktree_ensured = true;
         }
 
-        // An explicit native Learner retry must validate prior work before
-        // ordinary review correction can retract its candidate.
-        if attempt.status == AttemptStatus::Complete
+        let completed_pre_land = !attempt.kind.is_review_only_like()
+            && attempt.status == AttemptStatus::Complete
             && attempt.review_state == Some(AttemptReviewState::Passed)
-            && has_native_learner_retry_history(attempt)
             && !item.merge_candidates.iter().any(|candidate| {
                 candidate.attempt_id == attempt.id
                     && candidate.merge_state.status == MergeCandidateMergeStatus::Merged
-            })
-        {
+            });
+        if completed_pre_land && has_native_learner_retry_history(attempt) {
             crate::lifecycle_recovery::inspect_learner_retry_recovery(
                 config.project_root,
                 &item,
                 config.attempt_id,
             )?;
-        }
-
-        if !attempt.kind.is_review_only_like()
-            && attempt.status == AttemptStatus::Complete
-            && attempt.review_state == Some(AttemptReviewState::Passed)
+            #[cfg(test)]
+            crate::test_lock_probe::reach(
+                "learner-retry",
+                &item.id,
+                "foreground",
+                "after-admission",
+            );
+        } else if completed_pre_land
             && attempt.learning.as_ref().is_none_or(|learning| {
                 !learning.is_succeeded()
                     && learning.failure_stage
                         != Some(crate::work_model::LearningFailureStage::HandoffPublication)
-            })
-            && !item.merge_candidates.iter().any(|candidate| {
-                candidate.attempt_id == attempt.id
-                    && candidate.merge_state.status == MergeCandidateMergeStatus::Merged
             })
         {
             let ordinary = ordinary_review_tasks(config.project_root, attempt);

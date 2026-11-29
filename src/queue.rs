@@ -3172,6 +3172,147 @@ mod tests {
     }
 
     #[test]
+    fn learner_retry_scheduler_preserves_native_failure_evidence() {
+        check_scheduler_learner_retry(false);
+    }
+
+    #[test]
+    fn learner_retry_recovers_a_native_handoff_publication_failure() {
+        check_scheduler_learner_retry(true);
+    }
+
+    fn check_scheduler_learner_retry(handoff_publication_failed: bool) {
+        use crate::scheduler::{
+            AttemptOutcome, AttemptRunner, classify_attempt_outcome, dispatch_one,
+        };
+        use crate::work_attempt_loop::{WorkAttemptRunConfig, WorkAttemptRunOutcome, run_attempt};
+
+        struct LearnerRunner;
+        impl AttemptRunner for LearnerRunner {
+            fn run(
+                &self,
+                root: &Path,
+                work: &str,
+                attempt: &str,
+                tester_no_sandbox: bool,
+            ) -> anyhow::Result<AttemptOutcome> {
+                let store = WorkModelStore::new(root);
+                let resolver = crate::content::ContentResolver::new(Some(root));
+                let result = run_attempt(WorkAttemptRunConfig {
+                    project_root: root,
+                    store: &store,
+                    work_item_id: work,
+                    attempt_id: attempt,
+                    resolver: &resolver,
+                    extra_args: &[],
+                    no_sandbox: false,
+                    tester_no_sandbox,
+                    resume_cancellation_requested_at: None,
+                    coder_mapping_inputs: None,
+                    learner_run_coder: Some(&|_| Ok(())),
+                })?;
+                assert!(matches!(
+                    result.outcomes.as_slice(),
+                    [WorkAttemptRunOutcome::MergeCandidateReady { .. }]
+                ));
+                classify_attempt_outcome(root, work, attempt)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().canonicalize().unwrap().join("main");
+        setup_project(&project);
+        write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        let store = WorkModelStore::new(&project);
+        if handoff_publication_failed {
+            store
+                .mutate_work_item("wi-1", |item| {
+                    let attempt = &mut item.attempts[0];
+                    attempt.tasks.last_mut().unwrap().status = TaskStatus::Complete;
+                    attempt.learning = Some(AttemptLearning::failed_after_handoff_publication(
+                        1,
+                        "could not publish handoff",
+                        LearningFailureKind::Generic,
+                    ));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let before = store.read_work_item("wi-1").unwrap();
+        let retained = &before.attempts[0].tasks;
+        let record = crate::execution::record_path_for_artifact(
+            &project,
+            &retained
+                .last()
+                .unwrap()
+                .artifact_area
+                .as_ref()
+                .unwrap()
+                .path,
+        );
+        let evidence = fs::read(&record).unwrap();
+
+        resume(&project, "wi-1", "attempt-1", None).unwrap();
+        let queued = crate::scheduler::pick_next_queued(&project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued.bound_attempt_id.as_deref(), Some("attempt-1"));
+        dispatch_one(&project, &queued, &LearnerRunner).unwrap();
+
+        let after = store.read_work_item("wi-1").unwrap();
+        let attempt = &after.attempts[0];
+        assert_eq!(attempt.tasks.len(), retained.len() + 1);
+        assert_eq!(&attempt.tasks[..retained.len()], retained);
+        assert_eq!(attempt.tasks.last().unwrap().kind, TaskKind::Learn);
+        assert_eq!(attempt.tasks.last().unwrap().status, TaskStatus::Complete);
+        assert_eq!(attempt.learning.as_ref().unwrap().runs, 2);
+        assert!(attempt.learning.as_ref().unwrap().is_succeeded());
+        assert_eq!(after.merge_candidates[0].id, before.merge_candidates[0].id);
+        assert_eq!(
+            after.merge_candidates[0].candidate_commit,
+            before.merge_candidates[0].candidate_commit
+        );
+        assert_eq!(fs::read(record).unwrap(), evidence);
+        let ledger = read_ledger(&project, "wi-1").unwrap().unwrap();
+        assert_eq!(ledger.dispatches.len(), 2);
+        assert_eq!(ledger.dispatches[0].status, DispatchStatus::Blocked);
+        assert_eq!(ledger.dispatches[1].status, DispatchStatus::CandidateReady);
+        assert_eq!(
+            ledger.dispatches[1].bound_attempt_id.as_deref(),
+            Some("attempt-1")
+        );
+    }
+
+    #[test]
+    fn learner_retry_status_uses_current_candidate_eligibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("main");
+        setup_project(&project);
+        let workspace = write_blocked_relaunchable_learner(&project, "wi-1", "attempt-1");
+        let store = WorkModelStore::new(&project);
+        let item = store.read_work_item("wi-1").unwrap();
+        let expected = Some("fluent queue resume wi-1 --attempt attempt-1");
+        let assert_guidance = |expected| {
+            let status = crate::work_status::summarize_work_item(&item, Some(&project));
+            let show = crate::work_status::work_item_show_value(&item, &project).unwrap();
+            assert_eq!(status.next_action.as_deref(), expected);
+            assert_eq!(show["next-action"].as_str(), expected);
+        };
+        assert_guidance(expected);
+        let lease = crate::lease::acquire(&crate::lease::learner_lock_path(
+            &project,
+            "wi-1",
+            "attempt-1",
+        ))
+        .unwrap();
+        assert_guidance(None);
+        drop(lease);
+        fs::write(workspace.join("dirty.txt"), "changed").unwrap();
+        assert_guidance(None);
+        assert_eq!(store.read_work_item("wi-1").unwrap(), item);
+    }
+
+    #[test]
     fn learner_retry_foreground_rechecks_and_runs_only_the_learner() {
         use crate::work_attempt_loop::{WorkAttemptRunConfig, WorkAttemptRunOutcome, run_attempt};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3232,27 +3373,33 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         fs::write(&review, &saved_review).unwrap();
 
-        let probe = crate::test_lock_probe::ScopedLockProbe::install(
-            "learner-retry",
-            "wi-1",
-            Some(("foreground", "before-reservation")),
-        );
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(&run);
-            assert!(probe.wait_for("foreground", "before-reservation"));
-            fs::write(&review, "Verdict: fail\n").unwrap();
-            probe.release();
-            let error = worker.join().unwrap().unwrap_err();
-            assert!(
-                format!("{error:#}").contains("ordinary tests review binding"),
-                "{error:#}"
+        let queue_before = fs::read(queue_file(&project, "wi-1")).unwrap();
+        for phase in ["after-admission", "before-reservation"] {
+            let probe = crate::test_lock_probe::ScopedLockProbe::install(
+                "learner-retry",
+                "wi-1",
+                Some(("foreground", phase)),
             );
-        });
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(store.read_work_item("wi-1").unwrap(), before);
-        assert_eq!(fs::read(&review).unwrap(), b"Verdict: fail\n");
-        fs::write(review, saved_review).unwrap();
-        drop(probe);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(&run);
+                assert!(probe.wait_for("foreground", phase));
+                fs::write(&review, "Verdict: fail\n").unwrap();
+                probe.release();
+                let error = worker.join().unwrap().unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("ordinary tests review binding"),
+                    "{phase}: {error:#}"
+                );
+            });
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(store.read_work_item("wi-1").unwrap(), before);
+            assert_eq!(
+                fs::read(queue_file(&project, "wi-1")).unwrap(),
+                queue_before
+            );
+            assert_eq!(fs::read(&review).unwrap(), b"Verdict: fail\n");
+            fs::write(&review, &saved_review).unwrap();
+        }
 
         let probe = crate::test_lock_probe::ScopedLockProbe::install(
             "learner-retry",
@@ -3741,6 +3888,49 @@ mod tests {
             fs::write(path, original).unwrap();
             assert_eq!(store.read_work_item("wi-1").unwrap(), item);
         }
+
+        // A completed Attempt can retain Rebase Tasks. Exercise the retry
+        // inspector with valid unrelated work as well as malformed records.
+        store
+            .mutate_work_item("wi-1", |item| {
+                let workspace = item.merge_candidates[0].source_workspace.clone();
+                let attempt = &mut item.attempts[0];
+                let mut rebase = attempt.tasks.last().unwrap().clone();
+                rebase.id = "attempt-1-rebase-1".into();
+                rebase.kind = TaskKind::Rebase;
+                rebase.role = "rebase".into();
+                rebase.workspace_access.writes.push(workspace);
+                let now = crate::work_model::now_iso8601();
+                rebase.created_at = Some(now.clone());
+                rebase.started_at = Some(now.clone());
+                rebase.completed_at = Some(now);
+                rebase.artifact_area.as_mut().unwrap().path =
+                    crate::work_model::work_artifact_path("wi-1", "attempt-1", &rebase.id);
+                attempt.tasks.push(rebase);
+                Ok(())
+            })
+            .unwrap();
+        let rebasing = store.read_work_item("wi-1").unwrap();
+        assert_eq!(
+            &rebasing.attempts[0].tasks[..item.attempts[0].tasks.len()],
+            &item.attempts[0].tasks
+        );
+        let error = resume(&project, "wi-1", "attempt-1", None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("active or incomplete Task \"attempt-1-rebase-1\""),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read(queue_file(&project, "wi-1")).unwrap(),
+            queue_before
+        );
+        assert_eq!(store.read_work_item("wi-1").unwrap(), rebasing);
+        store
+            .mutate_work_item("wi-1", |item| {
+                item.attempts[0].tasks.pop();
+                Ok(())
+            })
+            .unwrap();
 
         for status in [TaskStatus::Planned, TaskStatus::Executing] {
             store

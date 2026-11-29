@@ -5067,10 +5067,11 @@ pending, unreviewed Merge Candidate, a clean workspace at the recorded commit,
 and no live Learner owner.
 
 The check accepts completed Tasks and validated Superseded history. It also
-accepts retained failed native Learn Tasks when their executions have settled,
-a matching failed Task belongs to the latest Learning run, and passing review
-and canonical Tester evidence still applies to the candidate. Unrelated
-failed or incomplete work blocks retry. The resume preserves the previous
+accepts retained failed native Learn Tasks when their executions have settled
+and passing reviews and canonical Tester results still apply to the candidate.
+The latest Learning run must match a failed Learn Task, or a completed Learn
+Task when Fluent recorded a handoff publication failure. Unrelated failed or
+incomplete work blocks retry. The resume preserves the previous
 dispatch and all Task and execution records. The Attempt repeats admission
 before reserving a new run and executes only the Learner. When an interrupted
 invocation has settled, Fluent records its verified execution with the next

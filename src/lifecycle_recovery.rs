@@ -10,10 +10,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::work_model::{
-    ArtifactRef, Attempt, AttemptReviewState, AttemptStatus, DurableTransitionMetadata,
-    DurableTransitionOrigin, LearningFailureKind, MergeCandidateMergeStatus, MergeReviewState,
-    PauseKind, Task, TaskKind, TaskStatus, WorkItem, WorkModelError, WorkModelStore,
-    resolve_managed_sibling_workspace_path, work_artifact_path,
+    ArtifactRef, Attempt, AttemptLearning, AttemptReviewState, AttemptStatus,
+    DurableTransitionMetadata, DurableTransitionOrigin, LearningFailureKind, LearningFailureStage,
+    MergeCandidateMergeStatus, MergeReviewState, PauseKind, Task, TaskKind, TaskStatus, WorkItem,
+    WorkModelError, WorkModelStore, resolve_managed_sibling_workspace_path, work_artifact_path,
 };
 
 // Keep foreground and queued resume on the same immutable inspection boundary.
@@ -684,8 +684,7 @@ pub(crate) fn inspect_learner_retry_launch(
     }
 
     if has_learn_history {
-        let settled_interruption =
-            inspect_native_learner_history(project_root, attempt, learning.runs, interrupted)?;
+        let settled_interruption = inspect_native_learner_history(project_root, attempt, learning)?;
         crate::recovery_contracts::review_coverage::ensure_landing_review_bindings(
             project_root,
             item,
@@ -706,9 +705,19 @@ pub(crate) fn inspect_learner_retry_launch(
 fn inspect_native_learner_history(
     project_root: &Path,
     attempt: &Attempt,
-    runs: u32,
-    interrupted: bool,
+    learning: &AttemptLearning,
 ) -> Result<Option<ArtifactRef>> {
+    let runs = learning.runs;
+    let interrupted = learning.is_in_progress();
+    // Handoff publication occurs after Fluent accepts the learner result and
+    // completes its native Task. Only the host's typed failure can match that
+    // status; an unexplained Complete Task cannot authorize another run.
+    let expected_latest_status =
+        if learning.failure_stage == Some(LearningFailureStage::HandoffPublication) {
+            TaskStatus::Complete
+        } else {
+            TaskStatus::Failed
+        };
     attempt.validate(&attempt.work_item_id)?;
     let writer_index = attempt
         .latest_materialized_write_index()
@@ -875,7 +884,7 @@ fn inspect_native_learner_history(
             task.id
         );
         last_invocation = number;
-        matched_latest_failure = latest && task.status == TaskStatus::Failed;
+        matched_latest_failure = latest && task.status == expected_latest_status;
         let lock = crate::lease::task_lock_path(project_root, &attempt.work_item_id, &task.id);
         anyhow::ensure!(
             !crate::lease::is_leased(&lock),
@@ -913,10 +922,14 @@ fn inspect_native_learner_history(
             settled_interruption = Some(native_record);
         }
     }
-    anyhow::ensure!(
-        interrupted || matched_latest_failure,
-        "Learner retry requires a failed Learn Task from the latest logical run"
-    );
+    if !interrupted && !matched_latest_failure {
+        if expected_latest_status == TaskStatus::Complete {
+            anyhow::bail!(
+                "Learner retry requires a completed Learn Task for the latest handoff publication failure"
+            );
+        }
+        anyhow::bail!("Learner retry requires a failed Learn Task from the latest logical run");
+    }
     validate_superseded_learner_history(Some(project_root), attempt, &attempt.work_item_id)?;
     Ok(settled_interruption)
 }
