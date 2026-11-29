@@ -116,13 +116,23 @@ impl Fixture {
         brief: Option<&str>,
         plan: Option<&str>,
     ) -> Self {
+        Self::with_project_path(released, instructions, brief, plan, Path::new("main"))
+    }
+
+    fn with_project_path(
+        released: bool,
+        instructions: &str,
+        brief: Option<&str>,
+        plan: Option<&str>,
+        project_path: &Path,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let binary = if released {
             released_060::copy_to(root.path()).unwrap()
         } else {
             assert_cmd::cargo::cargo_bin!("fluent").into()
         };
-        let project = root.path().join("main");
+        let project = root.path().join(project_path);
         fs::create_dir_all(project.join(".fluent/expertise")).unwrap();
         fs::create_dir_all(root.path().join("bin")).unwrap();
         fs::create_dir_all(root.path().join("home")).unwrap();
@@ -320,7 +330,7 @@ echo 'ok legacy-acceptance'
 
     fn provider(&self) {
         let script = r##"#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import hashlib, json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
 if args == ['auth', 'status', '--json']:
     print('{"loggedIn":true}')
@@ -357,8 +367,9 @@ if prompt.startswith('Review changes'):
     pathlib.Path('review.md').write_text('Verdict: ' + verdict + '\n\n## Findings\n\n' + ('### Apply the current correction\n\n' + finding + '\n' if finding else ''))
     print(json.dumps(dict(type='result', subtype='success', is_error=False, num_turns=1)))
     sys.exit(0)
+workspace = os.getcwd()
 with open(os.environ['SESSION_PROBE_LOG'], 'a') as log:
-    log.write(json.dumps(dict(home=str(home), config=str(config), resume=resume, prompt=prompt, assignment=assignment, args=args)) + '\n')
+    log.write(json.dumps(dict(home=str(home), config=str(config), workspace=workspace, resume=resume, prompt=prompt, assignment=assignment, args=args)) + '\n')
 legacy = os.environ.get('SESSION_PROBE_LEGACY') == '1'
 assert legacy or config == home, 'Writer must bind CLAUDE_CONFIG_DIR to its private home'
 mode = 'missing' if legacy and resume else os.environ.get('SESSION_PROBE_MODE', '')
@@ -399,7 +410,9 @@ if mode == 'fresh-rate-limit':
 session = resume or ('22222222-2222-4222-8222-222222222222' if mode else '11111111-1111-4111-8111-111111111111')
 if captured and not resume:
     session = json.loads(captured)['session_id']
-directory = config / 'projects' / ''.join(c if c.isalnum() else '-' for c in os.getcwd())
+# Keep one directory per workspace within the filesystem's component limit.
+project_key = hashlib.sha256(os.fsencode(workspace)).hexdigest()
+directory = config / 'projects' / project_key
 saved = directory / (session + '.jsonl')
 if resume:
     assert saved.is_file(), 'resume target was not persisted'
@@ -543,6 +556,67 @@ fn claude_writer_persists_and_resumes_in_private_home() {
             .get_args()
             .any(|arg| arg == "--no-session-persistence")
     );
+}
+
+#[test]
+fn long_workspace_path_preserves_claude_session() {
+    // Two short-enough components force the sibling worktree's flattened path past 255 bytes.
+    let project_path = PathBuf::from("a".repeat(128))
+        .join("b".repeat(128))
+        .join("main");
+    let fixture = Fixture::with_project_path(
+        false,
+        "Preserve the first candidate and apply the current correction.",
+        None,
+        None,
+        &project_path,
+    );
+    fixture.run_writer("attempt-1-write-1");
+
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0]["resume"].is_null());
+    let workspace = launches[0]["workspace"].as_str().unwrap();
+    assert_eq!(
+        Path::new(workspace).canonicalize().unwrap(),
+        Path::new(workspace)
+    );
+    let flattened_bytes: usize = workspace
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c.len_utf8() } else { 1 })
+        .sum();
+    assert!(
+        flattened_bytes > 255,
+        "flattened workspace path is {flattened_bytes} bytes"
+    );
+
+    let home = Path::new(launches[0]["home"].as_str().unwrap());
+    assert_eq!(launches[0]["config"], launches[0]["home"]);
+    assert!(home.starts_with(fixture.project.join(".fluent/work/artifacts")));
+    let projects = home.join("projects");
+    let mut directories = fs::read_dir(projects).unwrap();
+    let saved = directories
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join(format!("{SESSION}.jsonl"));
+    assert!(directories.next().is_none());
+    let initial = fs::read_to_string(&saved).unwrap();
+    let event: Value = serde_json::from_str(&initial).unwrap();
+    assert_eq!(event["sessionId"], SESSION);
+
+    let (task, _, _) = fixture.correction();
+    fixture.run_writer(&task);
+
+    let launches = fixture.launches();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[1]["workspace"], workspace);
+    assert_eq!(launches[1]["config"], launches[0]["config"]);
+    assert_eq!(launches[1]["resume"], SESSION);
+    let resumed = fs::read_to_string(saved).unwrap();
+    let event: Value = serde_json::from_str(resumed.strip_prefix(&initial).unwrap()).unwrap();
+    assert_eq!(event["sessionId"], SESSION);
 }
 
 #[test]
