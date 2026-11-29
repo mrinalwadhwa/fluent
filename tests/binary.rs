@@ -68174,7 +68174,12 @@ fn verification_retirement_replays_predecessor_history() {
                 "{tampering} scope at {interruption}"
             );
         }
-        for (remove_payload, remove_operation) in [(false, false), (true, false), (true, true)] {
+        for (remove_payload, remove_operation, retain_transition) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let mut pending: serde_json::Value = serde_json::from_slice(&journal_bytes).unwrap();
             assert!(
                 pending
@@ -68202,26 +68207,40 @@ fn verification_retirement_replays_predecessor_history() {
             }
             if remove_payload {
                 pending.as_object_mut().unwrap().remove("managed_files");
-                pending["work_item"]["transitions"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|transition| {
+                let transitions = pending["work_item"]["transitions"].as_array_mut().unwrap();
+                if retain_transition {
+                    let mut superseded_count = 0;
+                    for transition in transitions.iter_mut().filter(|transition| {
+                        transition["reason"] == "retire resolved canceled verification Writers"
+                    }) {
+                        superseded_count += usize::from(transition["new_state"] == "superseded");
+                        let transition = transition.as_object_mut().unwrap();
+                        transition.remove("reason").unwrap();
+                        transition.remove("evidence_ref").unwrap();
+                    }
+                    assert_eq!(superseded_count, 1);
+                } else {
+                    transitions.retain(|transition| {
                         transition["reason"] != "retire resolved canceled verification Writers"
                     });
+                }
             }
             fs::write(&journal, serde_json::to_vec(&pending).unwrap()).unwrap();
             let before = snapshot_tree(&root);
+            let error = if retain_transition {
+                "pending verification Writer supersession has no retirement transition"
+            } else {
+                "pending verification retirement is unverifiable"
+            };
             fixture
                 .command("run")
                 .assert()
                 .failure()
-                .stderr(predicate::str::contains(
-                    "pending verification retirement is unverifiable",
-                ));
+                .stderr(predicate::str::contains(error));
             assert_eq!(
                 snapshot_tree(&root),
                 before,
-                "stripped retirement metadata (remove payload {remove_payload}, remove operation {remove_operation}) at {interruption}"
+                "stripped retirement metadata (remove payload {remove_payload}, remove operation {remove_operation}, retain transition {retain_transition}) at {interruption}"
             );
         }
         fs::write(&journal, journal_bytes).unwrap();

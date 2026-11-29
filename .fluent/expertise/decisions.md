@@ -1253,8 +1253,9 @@ the published authority or replay an interrupted transaction.
 
 Journal the full predecessor only when a transaction introduces a retirement
 operation. Before replaying an ordinary journal, match its retirement
-operations and audit files to the published Superseded transitions. A pending
-verification Writer supersession must also retain its own transition. While a
+operations and audit files to the published Superseded transitions. A new
+verification Writer supersession must retain a transition attributed to
+retirement so replay validates its audit before publishing. While a
 retirement root is unpublished, replay checks live eligibility and
 compares the full resulting Work Item with the authorized change and the
 transitions it should record. This includes accepted evidence records and

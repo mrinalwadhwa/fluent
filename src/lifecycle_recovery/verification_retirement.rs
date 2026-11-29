@@ -312,7 +312,7 @@ fn is_native_verification_writer(task: &Task) -> bool {
             })
 }
 
-/// Detect a supersession that only survives in the pending Task record.
+/// Require a new verification Writer supersession to enter audited replay.
 pub(crate) fn validate_known_writer_supersessions(
     target: &WorkItem,
     published: &[DurableWorkTransition],
@@ -334,9 +334,11 @@ pub(crate) fn validate_known_writer_supersessions(
                 transitions_for(target, "task", &task.id)
                     .next_back()
                     .is_some_and(|transition| {
-                        transition.sequence > prior.sequence && transition.new_state == "superseded"
+                        transition.sequence > prior.sequence
+                            && transition.new_state == "superseded"
+                            && is_retirement_transition(transition)
                     }),
-                "pending verification Writer supersession lost its transition"
+                "pending verification Writer supersession has no retirement transition"
             );
         }
     }
