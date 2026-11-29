@@ -12555,67 +12555,76 @@ impl WorkModelStore {
         let target = &transaction.work_item;
         let fenced = transaction.schema_version
             == WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION;
+        let published = current_root
+            .into_iter()
+            .flat_map(|root| &root.transitions)
+            .filter(|transition| retirement::is_retirement_transition(transition))
+            .collect::<Vec<_>>();
+        let proposed = target
+            .transitions
+            .iter()
+            .filter(|transition| retirement::is_retirement_transition(transition))
+            .collect::<Vec<_>>();
+        let manages_audit = transaction
+            .managed_files
+            .iter()
+            .any(|file| retirement::is_audit_path(&file.path));
+        let base = transaction.verification_retirement_base.as_ref();
+        if let Some(root) = current_root {
+            retirement::validate_known_writer_supersessions(target, &root.transitions)?;
+        }
         anyhow::ensure!(
             has_verification_retirement(target) == fenced,
             "verification retirement journal lost its authority or version fence"
         );
         if !fenced {
             anyhow::ensure!(
-                transaction.verification_retirement_base.is_none(),
-                "verification retirement journal has an unexpected base"
+                base.is_none()
+                    && published.is_empty()
+                    && proposed.is_empty()
+                    && !manages_audit
+                    && current_root
+                        .is_none_or(|root| root.schema_version
+                            != VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION),
+                "unfenced journal contains or discards retirement authority"
             );
             return Ok(false);
         }
         let root = current_root
             .ok_or_else(|| anyhow::anyhow!("retirement history requires a published Work root"))?;
         let root_committed = root.storage_revision == transaction.target_revision;
-        let published_audits = root
-            .transitions
-            .iter()
-            .filter_map(|transition| {
-                (transition.object_kind == "task" && transition.new_state == "superseded")
-                    .then_some(transition.evidence_ref.as_deref())
-                    .flatten()
-            })
-            .collect::<HashSet<_>>();
-        let publishes_audit = target
-            .attempts
-            .iter()
-            .flat_map(|attempt| &attempt.artifacts)
-            .filter(|artifact| artifact.producer_id == retirement::PRODUCER)
-            .any(|artifact| {
-                !published_audits.contains(artifact.path.as_str())
-                    || transaction
-                        .managed_files
-                        .iter()
-                        .any(|file| file.path == artifact.path)
-            });
-        let base = transaction.verification_retirement_base.as_ref();
-        if !publishes_audit
-            && !base.is_some_and(|base| retirement::introduces_operation(base, target))
-        {
-            return Ok(false);
+        // Managed audit bytes and the durable ledger are independent signals.
+        // An ordinary journal can carry only retirement history already bound
+        // by the published Work root.
+        let publishes_retirement = manages_audit
+            || proposed != published
+            || base.is_some_and(|base| retirement::introduces_operation(base, target));
+        if publishes_retirement {
+            let base = base
+                .ok_or_else(|| anyhow::anyhow!("verification retirement journal lost its base"))?;
+            anyhow::ensure!(
+                base.id == transaction.id
+                    && transaction.base_children_digest.as_deref()
+                        == Some(work_item_children_digest(base)?.as_str()),
+                "verification retirement journal base changed"
+            );
+            base.validate()?;
+            anyhow::ensure!(
+                retirement::validate_publication(
+                    &self.project_root,
+                    base,
+                    target,
+                    &transaction.managed_files,
+                    root_committed,
+                )?,
+                "verification retirement journal does not introduce an audited operation"
+            );
+        } else {
+            retirement::validate_published_history(&self.project_root, target, &published)?;
+            if !root_committed {
+                return Ok(false);
+            }
         }
-
-        let base =
-            base.ok_or_else(|| anyhow::anyhow!("verification retirement journal lost its base"))?;
-        anyhow::ensure!(
-            base.id == transaction.id
-                && transaction.base_children_digest.as_deref()
-                    == Some(work_item_children_digest(base)?.as_str()),
-            "verification retirement journal base changed"
-        );
-        base.validate()?;
-        anyhow::ensure!(
-            retirement::validate_publication(
-                &self.project_root,
-                base,
-                target,
-                &transaction.managed_files,
-                root_committed,
-            )?,
-            "verification retirement journal does not introduce an audited operation"
-        );
         let current = self.assemble_split_work_item(root.clone(), false)?;
         if root_committed {
             let mut expected_root = WorkItemRecord::from(target);
@@ -12627,7 +12636,7 @@ impl WorkModelStore {
                     && self.managed_files_are_published(&transaction.managed_files)?,
                 "committed verification retirement target or immutable audit changed"
             );
-        } else {
+        } else if let Some(base) = base {
             anyhow::ensure!(
                 current.transitions == base.transitions,
                 "published Work transitions differ from the retirement predecessor"

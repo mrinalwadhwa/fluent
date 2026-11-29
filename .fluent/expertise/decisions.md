@@ -1252,7 +1252,10 @@ compatibility fences on later ordinary writes so an older Fluent cannot mutate
 the published authority or replay an interrupted transaction.
 
 Journal the full predecessor only when a transaction introduces a retirement
-operation. While the root is unpublished, replay checks live eligibility and
+operation. Before replaying an ordinary journal, match its retirement
+operations and audit files to the published Superseded transitions. A pending
+verification Writer supersession must also retain its own transition. While a
+retirement root is unpublished, replay checks live eligibility and
 compares the full resulting Work Item with the authorized change and the
 transitions it should record. This includes accepted evidence records and
 history from other Attempts. Once the root commits, verify the stored root,

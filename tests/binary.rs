@@ -68069,10 +68069,28 @@ fn check_retirement_ordinary_mutation_needs_no_retirement_base() {
         )
         .assert()
         .failure();
-    let transaction: serde_json::Value =
-        serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+    let bytes = fs::read(&journal).unwrap();
+    let mut transaction: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(transaction.get("verification_retirement_base").is_none());
     assert_eq!(transaction["schema_version"], 17);
+    // A journal with established authority must retain its link to the
+    // committed retirement even when this mutation needs no predecessor.
+    transaction["work_item"]["attempts"][0]["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|artifact| artifact["producer_id"] != "verification-writer-retirement");
+    fs::write(&journal, serde_json::to_vec(&transaction).unwrap()).unwrap();
+    let root = fixture.project.join(".fluent/work");
+    let before = snapshot_tree(&root);
+    fixture
+        .command("cancel")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "verification retirement operation lost its audit",
+        ));
+    assert_eq!(snapshot_tree(&root), before);
+    fs::write(&journal, bytes).unwrap();
     fixture.command("cancel").assert().success();
     assert!(!journal.exists());
     assert_eq!(fixture.writer().status, TaskStatus::Superseded);
@@ -68154,6 +68172,56 @@ fn verification_retirement_replays_predecessor_history() {
                 snapshot_tree(&root),
                 before,
                 "{tampering} scope at {interruption}"
+            );
+        }
+        for (remove_payload, remove_operation) in [(false, false), (true, false), (true, true)] {
+            let mut pending: serde_json::Value = serde_json::from_slice(&journal_bytes).unwrap();
+            assert!(
+                pending
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("verification_retirement_base")
+                    .is_some()
+            );
+            let target = &mut pending["work_item"];
+            target["title"] = "Unauthorized retirement title".into();
+            let attempt = &mut target["attempts"][0];
+            let artifacts = attempt["artifacts"].as_array_mut().unwrap();
+            let old_len = artifacts.len();
+            artifacts
+                .retain(|artifact| artifact["producer_id"] != "verification-writer-retirement");
+            assert_eq!(artifacts.len(), old_len - 1);
+            if remove_operation {
+                let operations = attempt["recovery_operations"].as_array_mut().unwrap();
+                let old_len = operations.len();
+                operations.retain(|operation| {
+                    operation["operation-kind"] != "verification-writer-retirement"
+                });
+                assert_eq!(operations.len(), old_len - 1);
+                pending["schema_version"] = 14.into();
+            }
+            if remove_payload {
+                pending.as_object_mut().unwrap().remove("managed_files");
+                pending["work_item"]["transitions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|transition| {
+                        transition["reason"] != "retire resolved canceled verification Writers"
+                    });
+            }
+            fs::write(&journal, serde_json::to_vec(&pending).unwrap()).unwrap();
+            let before = snapshot_tree(&root);
+            fixture
+                .command("run")
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "pending verification retirement is unverifiable",
+                ));
+            assert_eq!(
+                snapshot_tree(&root),
+                before,
+                "stripped retirement metadata (remove payload {remove_payload}, remove operation {remove_operation}) at {interruption}"
             );
         }
         fs::write(&journal, journal_bytes).unwrap();

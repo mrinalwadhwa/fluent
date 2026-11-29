@@ -13,9 +13,34 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const PRODUCER: &str = "verification-writer-retirement";
+const TRANSITION_REASON: &str = "retire resolved canceled verification Writers";
+
+pub(crate) fn is_audit_path(path: &str) -> bool {
+    matches!(
+        path.split('/').collect::<Vec<_>>().as_slice(),
+        [
+            ".fluent",
+            "work",
+            "artifacts",
+            _,
+            _,
+            "verification-writer-retirements",
+            _,
+            "retirement.json"
+        ]
+    )
+}
+
+pub(crate) fn is_retirement_transition(transition: &DurableWorkTransition) -> bool {
+    transition.reason.as_deref() == Some(TRANSITION_REASON)
+        || transition
+            .evidence_ref
+            .as_deref()
+            .is_some_and(is_audit_path)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -268,6 +293,56 @@ fn superseded(task: &Task, resumed_at: &str) -> Task {
     after
 }
 
+fn is_native_verification_writer(task: &Task) -> bool {
+    task.kind == TaskKind::Write
+        && task.role == "author"
+        && task.output.is_none()
+        && task.started_at.is_some()
+        && task
+            .writer_correction_assignment
+            .as_ref()
+            .is_some_and(|assignment| {
+                !assignment.findings.is_empty()
+                    && assignment.findings.iter().all(|finding| {
+                        finding.role == "verification"
+                            && finding
+                                .id
+                                .starts_with("finding:verification:tester-failure:")
+                    })
+            })
+}
+
+/// Detect a supersession that only survives in the pending Task record.
+pub(crate) fn validate_known_writer_supersessions(
+    target: &WorkItem,
+    published: &[DurableWorkTransition],
+) -> Result<()> {
+    for task in target
+        .attempts
+        .iter()
+        .flat_map(|attempt| &attempt.tasks)
+        .filter(|task| task.status == TaskStatus::Superseded && is_native_verification_writer(task))
+    {
+        let prior = published
+            .iter()
+            .rev()
+            .find(|transition| transition.object_kind == "task" && transition.object_id == task.id);
+        if let Some(prior) = prior
+            .filter(|transition| matches!(transition.new_state.as_str(), "planned" | "needsuser"))
+        {
+            ensure!(
+                transitions_for(target, "task", &task.id)
+                    .next_back()
+                    .is_some_and(|transition| {
+                        transition.sequence > prior.sequence && transition.new_state == "superseded"
+                    }),
+                "pending verification Writer supersession lost its transition"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn inspect(
     project: &Path,
     item: &WorkItem,
@@ -288,23 +363,8 @@ fn inspect(
     let tasks = attempt.tasks[source_index + 1..]
         .iter()
         .filter(|task| {
-            task.kind == TaskKind::Write
-                && task.role == "author"
-                && task.output.is_none()
-                && task.started_at.is_some()
+            is_native_verification_writer(task)
                 && matches!(task.status, TaskStatus::NeedsUser | TaskStatus::Planned)
-                && task
-                    .writer_correction_assignment
-                    .as_ref()
-                    .is_some_and(|assignment| {
-                        !assignment.findings.is_empty()
-                            && assignment.findings.iter().all(|finding| {
-                                finding.role == "verification"
-                                    && finding
-                                        .id
-                                        .starts_with("finding:verification:tester-failure:")
-                            })
-                    })
         })
         .collect::<Vec<_>>();
     if tasks.is_empty() {
@@ -510,7 +570,7 @@ pub(crate) fn resume_ready(project: &Path, item: &WorkItem, id: &str) -> Result<
 fn transition_metadata(audit: &ArtifactRef) -> DurableTransitionMetadata {
     DurableTransitionMetadata {
         origin: DurableTransitionOrigin::AttemptExecutor,
-        reason: Some("retire resolved canceled verification Writers".into()),
+        reason: Some(TRANSITION_REASON.into()),
         evidence_ref: Some(audit.path.clone()),
     }
 }
@@ -742,7 +802,52 @@ pub(crate) fn has_authority(attempt: &Attempt) -> bool {
 /// Recheck the immutable audit and resulting Tasks before using retirement as
 /// terminal history. Historical proof can age after the candidate qualifies.
 pub(crate) fn terminal_tasks(project: &Path, attempt: &Attempt) -> Result<BTreeSet<String>> {
-    let mut tasks = BTreeSet::new();
+    Ok(retirement_task_audits(project, attempt)?
+        .into_keys()
+        .collect())
+}
+
+/// Reconcile immutable retirement history before an ordinary transaction replays.
+pub(crate) fn validate_published_history(
+    project: &Path,
+    target: &WorkItem,
+    published: &[&DurableWorkTransition],
+) -> Result<()> {
+    let mut bindings = BTreeSet::new();
+    for transition in published {
+        let path = transition
+            .evidence_ref
+            .as_deref()
+            .filter(|path| is_audit_path(path))
+            .context("published retirement transition lost its audit path")?;
+        if transition.object_kind == "task" && transition.new_state == "superseded" {
+            ensure!(
+                bindings.insert((transition.object_id.clone(), path)),
+                "published verification retirement Task transition is duplicated"
+            );
+        }
+    }
+
+    for attempt in &target.attempts {
+        for (task_id, audit) in retirement_task_audits(project, attempt)? {
+            ensure!(
+                bindings.remove(&(task_id, audit)),
+                "retirement audit has no published Superseded transition"
+            );
+        }
+    }
+    ensure!(
+        bindings.is_empty(),
+        "published Superseded transition lost its retirement audit"
+    );
+    Ok(())
+}
+
+fn retirement_task_audits<'a>(
+    project: &Path,
+    attempt: &'a Attempt,
+) -> Result<BTreeMap<String, &'a str>> {
+    let mut tasks = BTreeMap::new();
     let mut operations = BTreeSet::new();
     for reference in attempt
         .artifacts
@@ -777,7 +882,9 @@ pub(crate) fn terminal_tasks(project: &Path, attempt: &Attempt) -> Result<BTreeS
                     && writer.before.output.is_none()
                     && writer.after == superseded(&writer.before, &audit.recorded_at)
                     && attempt.tasks.contains(&writer.after)
-                    && tasks.insert(writer.after.id.clone()),
+                    && tasks
+                        .insert(writer.after.id.clone(), reference.path.as_str())
+                        .is_none(),
                 "verification retirement Task changed or was retired twice"
             );
         }
