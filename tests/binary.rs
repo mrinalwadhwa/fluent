@@ -67227,7 +67227,9 @@ fn release_unstarted_correction_after_no_change() {
     assert_eq!(transition.to_commit, rebased_tip);
     assert!(attempt.recovery_operations.contains(audit));
 
-    let settle_landing_proof = |failed: &fluent::work_model::WorkItem, tip: &str, evidence: &Path| {
+    let settle_landing_proof = |failed: &fluent::work_model::WorkItem,
+                                tip: &str,
+                                evidence: &Path| {
         let checks =
             fluent::host_evidence::failed_landing_required_checks(&fixture.project, failed, merge)
                 .unwrap();
