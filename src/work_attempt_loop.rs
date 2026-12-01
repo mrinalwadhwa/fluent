@@ -1411,10 +1411,17 @@ fn run_attempt_inner(config: WorkAttemptRunConfig<'_>) -> Result<WorkAttemptRunR
             .find(|attempt| attempt.id == config.attempt_id)
             .ok_or_else(|| anyhow::anyhow!("Attempt {:?} not found", config.attempt_id))?;
         attempt.ensure_not_canceled()?;
-        let retired_writers = crate::lifecycle_recovery::verification_retirement::terminal_tasks(
-            config.project_root,
-            attempt,
-        )?;
+        let mut retired_writers =
+            crate::lifecycle_recovery::verification_retirement::terminal_tasks(
+                config.project_root,
+                attempt,
+            )?;
+        retired_writers.extend(
+            crate::recovery_contracts::writer_completion::released_reservations(
+                config.project_root,
+                attempt,
+            )?,
+        );
         crate::recovery_contracts::validate_planning_resume(config.project_root, &item, attempt)?;
         if let Some(task) = attempt
             .tasks

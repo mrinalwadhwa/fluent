@@ -1648,6 +1648,27 @@ fn cmd_attempt(
                 );
             }
         }
+        AttemptCommands::ReleaseWriterReservation {
+            work_item_id,
+            attempt_id,
+            task_id,
+            candidate,
+            resolution,
+        } => {
+            let operation = fluent::host_evidence::release_writer_reservation(
+                project_root,
+                &store,
+                &work_item_id,
+                &attempt_id,
+                &task_id,
+                &candidate,
+                &resolution,
+            )?;
+            println!(
+                "Released Writer reservation {task_id}. Recovery operation {}",
+                operation.operation_id
+            );
+        }
         AttemptCommands::Watch {
             work_item_id,
             attempt_id,

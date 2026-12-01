@@ -66758,6 +66758,197 @@ fn corrective_writer_preserves_assignment_after_no_change() {
     );
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn release_unstarted_correction_after_no_change() {
+    use NoChangeReservationFixture as Fixture;
+    use fluent::work_model::{AttemptStatus, TaskStatus, now_iso8601};
+
+    let fixture = Fixture::new();
+    fixture.seed_inherited_assignment();
+    let store = fixture.store();
+    let initial = store.read_work_item(Fixture::WORK).unwrap();
+    let tasks = &initial.attempts[0].tasks;
+    let reservation = tasks.last().unwrap();
+    let tester = tasks
+        .iter()
+        .find(|task| task.kind == fluent::work_model::TaskKind::Tester)
+        .unwrap();
+    let tester_dir = fixture
+        .project
+        .join(&tester.artifact_area.as_ref().unwrap().path);
+    let tester_artifacts = snapshot_tree(&tester_dir);
+    let prior_dir = fixture
+        .project
+        .join(&tasks[tasks.len() - 2].artifact_area.as_ref().unwrap().path);
+    let prior_artifacts = snapshot_tree(&prior_dir);
+    let release = |candidate: &str, resolution: &str| {
+        let mut command = fluent_cmd();
+        command.current_dir(&fixture.project).args([
+            "attempt",
+            "release-writer-reservation",
+            Fixture::WORK,
+            Fixture::ATTEMPT,
+            Fixture::RESERVATION,
+            "--candidate",
+            candidate,
+            "--resolution",
+            resolution,
+        ]);
+        command
+    };
+    let resolution = "Release the unused correction so the host can supply the required check.";
+    release(&fixture.candidate, resolution)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("settled cancellation"));
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), initial);
+    fluent_cmd()
+        .current_dir(&fixture.project)
+        .args(["attempt", "cancel", Fixture::WORK, Fixture::ATTEMPT])
+        .assert()
+        .success();
+    let canceled = store.read_work_item(Fixture::WORK).unwrap();
+    assert_eq!(canceled.attempts[0].tasks.last(), Some(reservation));
+    assert!(
+        canceled.attempts[0]
+            .cancellation
+            .as_ref()
+            .unwrap()
+            .settled_at
+            .is_some()
+    );
+
+    let evidence = fixture.temp.path().join("proof.json");
+    let mut proof = serde_json::json!({
+        "schema_version": 1, "producer": "fixture host", "check": "false",
+        "working_directory": ".", "result": "pass", "run_at": "2026-09-09T12:00:00Z",
+        "output": "The exact check passed on its host."
+    });
+    write_json_path(&evidence, &proof);
+    let attach = || {
+        canonical_attachment_command(
+            &fixture.project,
+            Fixture::WORK,
+            &fixture.candidate,
+            &evidence,
+        )
+    };
+    attach()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("another reserved Task"));
+
+    let stale = "0000000000000000000000000000000000000000";
+    release(stale, resolution)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("candidate changed"));
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), canceled);
+    let set_start = |started_at: Option<String>| {
+        store
+            .mutate_work_item(Fixture::WORK, |item| {
+                item.attempts[0].tasks.last_mut().unwrap().started_at = started_at;
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_start(Some(now_iso8601()));
+    let started = store.read_work_item(Fixture::WORK).unwrap();
+    release(&fixture.candidate, resolution)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unstarted"));
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), started);
+    set_start(None);
+
+    let reservation_area = fixture
+        .project
+        .join(&reservation.artifact_area.as_ref().unwrap().path);
+    fs::create_dir(&reservation_area).unwrap();
+    for name in [
+        "execution.json",
+        "execution-receipt",
+        "transcript.jsonl",
+        "no-change.json",
+        "writer-completion.json",
+    ] {
+        let artifact = reservation_area.join(name);
+        fs::write(&artifact, "retained Writer output").unwrap();
+        release(&fixture.candidate, resolution)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("no materialized artifacts"));
+        assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), canceled);
+        assert_eq!(
+            fs::read_to_string(&artifact).unwrap(),
+            "retained Writer output"
+        );
+        fs::remove_file(artifact).unwrap();
+    }
+    let commands = reservation_area.join("commands");
+    fs::create_dir(&commands).unwrap();
+    release(&fixture.candidate, resolution)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no materialized artifacts"));
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), canceled);
+    fs::remove_dir(commands).unwrap();
+
+    release(&fixture.candidate, resolution).assert().success();
+    let released = store.read_work_item(Fixture::WORK).unwrap();
+    let attempt = &released.attempts[0];
+    assert_eq!(attempt.status, AttemptStatus::NeedsUser);
+    assert_eq!(attempt.cancellation, canceled.attempts[0].cancellation);
+    assert_eq!(&attempt.tasks[..tasks.len() - 1], &tasks[..tasks.len() - 1]);
+    let superseded = attempt.tasks.last().unwrap();
+    let mut expected = reservation.clone();
+    expected.status = TaskStatus::Superseded;
+    expected.completed_at.clone_from(&superseded.completed_at);
+    assert!(expected.completed_at.is_some());
+    assert_eq!(superseded, &expected);
+    let audit = attempt.recovery_operations.last().unwrap();
+    assert_eq!(audit.operation_kind, "writer-reservation-release");
+    assert_eq!(audit.task_id.as_deref(), Some(Fixture::RESERVATION));
+    assert_eq!(
+        audit.candidate_commit.as_deref(),
+        Some(fixture.candidate.as_str())
+    );
+    assert_eq!(audit.authorization.as_deref(), Some(resolution));
+    assert!(audit.input_digest.is_some());
+    assert!(attempt.evidence_recoveries.is_empty());
+
+    release(&fixture.candidate, "Use another resolution")
+        .assert()
+        .failure();
+    proof["check"] = serde_json::json!("true");
+    write_json_path(&evidence, &proof);
+    attach()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("exact required command"));
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), released);
+    proof["check"] = serde_json::json!("false");
+    write_json_path(&evidence, &proof);
+    attach().assert().success();
+    let attached = store.read_work_item(Fixture::WORK).unwrap();
+    let attempt = &attached.attempts[0];
+    assert_eq!(
+        attempt.evidence_recoveries[0].state,
+        fluent::work_model::EvidenceRecoveryState::Reviewing
+    );
+    assert_eq!(
+        &attempt.tasks[..tasks.len()],
+        released.attempts[0].tasks.as_slice()
+    );
+    assert_eq!(attempt.tasks.last().unwrap().role, "tests");
+    assert_eq!(attempt.tasks.last().unwrap().status, TaskStatus::Planned);
+    assert_eq!(snapshot_tree(&tester_dir), tester_artifacts);
+    assert_eq!(snapshot_tree(&prior_dir), prior_artifacts);
+    release(&fixture.candidate, resolution).assert().success();
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), attached);
+}
+
 const RECHECK_NO_CHANGE_WRITER: &str = r#"#!/bin/bash
 python3 - <<'PY'
 import hashlib, json, os, subprocess

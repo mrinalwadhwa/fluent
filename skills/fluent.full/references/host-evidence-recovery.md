@@ -26,6 +26,7 @@ schedules a Writer on the existing Attempt.
 - [Recover a usage-limit-interrupted Writer](#recover-a-usage-limit-interrupted-writer)
 - [Diagnose a reported process leak](#diagnose-a-reported-process-leak)
 - [Attach host-only evidence](#attach-host-only-evidence)
+- [Release an unstarted Writer reservation](#release-an-unstarted-writer-reservation)
 - [Attach proof for a carried finding](#attach-proof-for-a-carried-finding)
 - [Resume after a verification Writer was canceled](#resume-after-a-verification-writer-was-canceled)
 - [Declare when a command result applies](#declare-when-a-command-result-applies)
@@ -33,6 +34,26 @@ schedules a Writer on the existing Attempt.
 - [Classify a candidate-bound source correction](#classify-a-candidate-bound-source-correction)
 - [Approve responsibility for a saved mixed Plan row](#approve-responsibility-for-a-saved-mixed-plan-row)
 - [Recover an interrupted Writer awaiting a host check](#recover-an-interrupted-writer-awaiting-a-host-check)
+
+## Release an unstarted Writer reservation
+
+If a completed Writer declared no change and its reserved successor has the
+same correction assignment and inputs, that unused reservation can block
+attachment. Cancel the Attempt to settle its owners, then release the exact
+reservation with an explicit decision.
+
+```sh
+fluent attempt cancel <work-item> <attempt>
+fluent attempt release-writer-reservation <work-item> <attempt> <writer-task> \
+  --candidate <exact-commit> --resolution "<reason for releasing the Writer>"
+```
+
+Fluent requires the unchanged clean candidate, an unstarted Writer, and an
+artifact directory that is absent or empty. It keeps the Writer record and
+assignment, marks the reservation superseded, and
+records the decision in the Attempt’s recovery history. The Attempt stays
+stopped until an authorized recovery resumes it. Use the exact attachment
+command below to submit existing host proof for targeted Tests Review.
 
 ## Attach host-only evidence
 

@@ -776,6 +776,22 @@ pub enum AttemptCommands {
         attempt_id: String,
     },
 
+    /// Release an unstarted Writer after a settled cancellation
+    ReleaseWriterReservation {
+        /// Work Item ID
+        work_item_id: String,
+        /// Attempt ID
+        attempt_id: String,
+        /// Reserved Writer Task ID
+        task_id: String,
+        /// Exact unchanged candidate commit
+        #[arg(long)]
+        candidate: String,
+        /// Human decision authorizing release of this reservation
+        #[arg(long)]
+        resolution: String,
+    },
+
     /// Watch a Fargate-executed Attempt's ECS task until it stops.
     Watch {
         /// Work Item ID

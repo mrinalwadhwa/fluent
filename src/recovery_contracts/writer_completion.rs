@@ -3,8 +3,9 @@ use crate::{
     follow_up::content_digest,
     git,
     work_model::{
-        ArtifactRef, Attempt, NoChangeOutput, NoChangeVerification, RecoveryOperationRequest, Task,
-        TaskKind, TaskStatus, resolve_managed_sibling_workspace_path, work_artifact_path,
+        ArtifactRef, Attempt, AttemptStatus, NoChangeOutput, NoChangeVerification, PauseKind,
+        RecoveryOperationRecord, RecoveryOperationRequest, Task, TaskKind, TaskStatus,
+        resolve_managed_sibling_workspace_path, work_artifact_path,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -20,6 +21,7 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 pub(crate) const PRODUCER: &str = "writer-completion-recovery";
 const MAX_RESOLUTION_BYTES: usize = 4_096;
 const INSTRUCTIONS_MARKER: &str = "Fluent writer-completion recovery";
+pub(crate) const RESERVATION_RELEASE: &str = "writer-reservation-release";
 
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct NoChangeDeclaration {
@@ -181,6 +183,112 @@ fn validate_failed_tester_no_change_inspection_with(
     Ok(())
 }
 
+pub(crate) fn reservation_release_request(
+    root: &Path,
+    attempt: &Attempt,
+    task: &Task,
+    candidate: &str,
+    resolution: &str,
+) -> Result<RecoveryOperationRequest> {
+    let index = attempt
+        .tasks
+        .iter()
+        .position(|saved| saved.id == task.id)
+        .context("released Writer is missing")?;
+    let previous = attempt.tasks[..index]
+        .iter()
+        .rev()
+        .find(|saved| saved.kind == TaskKind::Write && saved.status == TaskStatus::Complete)
+        .context("released Writer has no preceding completed Writer")?;
+    let output = previous
+        .output
+        .as_ref()
+        .context("preceding Writer has no output")?;
+    let no_change = output
+        .no_change
+        .as_ref()
+        .context("preceding Writer has no no-change output")?;
+    anyhow::ensure!(
+        task.kind == TaskKind::Write
+            && task.role == "author"
+            && task.status == TaskStatus::Superseded
+            && task.started_at.is_none()
+            && task.completed_at.is_some()
+            && task.output.is_none()
+            && task.input_artifacts == previous.input_artifacts
+            && output.base_commit.as_deref() == Some(candidate)
+            && task
+                .writer_correction_assignment
+                .as_ref()
+                .is_some_and(|assignment| {
+                    assignment.source_candidate_commit == candidate
+                        && assignment.source_task_id != previous.id
+                }),
+        "released Writer reservation or candidate binding changed"
+    );
+    let declaration = super::assignment_input_digest(root, &no_change.declaration_path)?;
+    let digest = content_digest(&serde_json::to_vec(&(task, &previous.id, declaration))?);
+    Ok(RecoveryOperationRequest::new(
+        RESERVATION_RELEASE,
+        &attempt.work_item_id,
+        &attempt.id,
+        Some(candidate.into()),
+        Some(task.id.clone()),
+        None,
+        Some(output.workspace_path.clone()),
+        Some(normalize_resolution(resolution)?),
+        Some(digest),
+    ))
+}
+
+pub(crate) fn validate_reservation_release(
+    root: &Path,
+    attempt: &Attempt,
+    record: &RecoveryOperationRecord,
+) -> Result<()> {
+    let task = attempt
+        .tasks
+        .iter()
+        .find(|task| Some(task.id.as_str()) == record.task_id.as_deref())
+        .context("release audit has no Writer reservation")?;
+    let request = reservation_release_request(
+        root,
+        attempt,
+        task,
+        record
+            .candidate_commit
+            .as_deref()
+            .context("release audit has no candidate")?,
+        record
+            .authorization
+            .as_deref()
+            .context("release audit has no resolution")?,
+    )?;
+    anyhow::ensure!(
+        record.matches_request(&request)
+            && record.next_status == AttemptStatus::NeedsUser
+            && record.next_pause_kind == Some(PauseKind::Interrupted),
+        "Writer reservation release audit changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn released_reservations(root: &Path, attempt: &Attempt) -> Result<BTreeSet<String>> {
+    let mut released = BTreeSet::new();
+    for record in attempt
+        .recovery_operations
+        .iter()
+        .filter(|record| record.operation_kind == RESERVATION_RELEASE)
+    {
+        validate_reservation_release(root, attempt, record)?;
+        anyhow::ensure!(
+            released.insert(record.task_id.clone().unwrap()),
+            "Writer reservation has multiple release operations"
+        );
+    }
+    Ok(released)
+}
+
 /// Validate remaining Superseded Tasks against the exact authority and
 /// operation retained by their completed Writer replacements.
 /// The caller supplies Task IDs already verified against other recovery audits.
@@ -190,6 +298,7 @@ pub(crate) fn validate_terminal_superseded_history(
     work_item_id: &str,
     mut authorized: BTreeSet<String>,
 ) -> Result<()> {
+    authorized.extend(released_reservations(project_root, attempt)?);
     let actual = attempt
         .tasks
         .iter()

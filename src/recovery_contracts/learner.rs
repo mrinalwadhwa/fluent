@@ -25,7 +25,11 @@ pub(crate) fn verify_retired_correction_sources(
         .filter(|transition| verification_retirement::is_retirement_transition(transition))
         .collect::<Vec<_>>();
     verification_retirement::validate_published_history(project_root, item, &published)?;
-    let retired = verification_retirement::terminal_tasks(project_root, attempt)?;
+    let mut retired = verification_retirement::terminal_tasks(project_root, attempt)?;
+    retired.extend(super::writer_completion::released_reservations(
+        project_root,
+        attempt,
+    )?);
     anyhow::ensure!(
         attempt
             .corrections_bound_to(writer)

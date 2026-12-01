@@ -5966,6 +5966,192 @@ mod tests {
     }
 }
 
+fn validate_unused_reservation_artifacts(project_root: &Path, area: &str) -> Result<()> {
+    let mut directory = project_root.to_path_buf();
+    for component in Path::new(area) {
+        directory.push(component);
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => bail!("Writer reservation artifact area must use ordinary directories"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("inspect Writer reservation artifact area"),
+        }
+    }
+    anyhow::ensure!(
+        fs::read_dir(&directory)?.next().transpose()?.is_none(),
+        "release requires an unstarted Writer with no materialized artifacts"
+    );
+    Ok(())
+}
+
+/// Release a canceled, unused correction without consuming the stop or
+/// attaching evidence. The recovery operation and Task transition share one
+/// Work Item transaction.
+pub fn release_writer_reservation(
+    project_root: &Path,
+    store: &WorkModelStore,
+    work_item_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+    candidate: &str,
+    resolution: &str,
+) -> Result<work_model::RecoveryOperationRecord> {
+    use crate::recovery_contracts::writer_completion::{
+        RESERVATION_RELEASE, normalize_resolution, reservation_release_request,
+        validate_reservation_release,
+    };
+    use work_model::{Attempt, AttemptStatus, PauseKind, RecoveryOperationRecord, WorkItem};
+
+    let resolution = normalize_resolution(resolution)?;
+    let reject = |error: anyhow::Error| WorkModelError::RecoveryOperationIneligible {
+        attempt_id: attempt_id.into(),
+        reason: format!("{error:#}"),
+    };
+    let replay = |attempt: &Attempt| -> Result<Option<RecoveryOperationRecord>> {
+        let mut records = attempt.recovery_operations.iter().filter(|record| {
+            record.operation_kind == RESERVATION_RELEASE
+                && record.task_id.as_deref() == Some(task_id)
+        });
+        let Some(record) = records.next() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            records.next().is_none()
+                && record.candidate_commit.as_deref() == Some(candidate)
+                && record.authorization.as_deref() == Some(resolution.as_str()),
+            "Writer reservation was released under a different candidate or resolution"
+        );
+        validate_reservation_release(project_root, attempt, record)?;
+        Ok(Some(record.clone()))
+    };
+    let attempt_index = |item: &WorkItem| {
+        item.attempts
+            .iter()
+            .position(|attempt| attempt.id == attempt_id)
+            .with_context(|| format!("Attempt {attempt_id:?} is missing"))
+    };
+    let _land = crate::land_lock::acquire(&crate::land_lock::lock_path(project_root))?;
+    Ok(store.mutate_work_item_from_external_with_recovery_check(
+        work_item_id,
+        "release unstarted Writer reservation",
+        None,
+        |pending| {
+            let index = attempt_index(pending).map_err(reject)?;
+            replay(&pending.attempts[index])
+                .map_err(reject)?
+                .context("pending Work publication does not release this reservation")
+                .map_err(reject)?;
+            Ok(())
+        },
+        |item| {
+            item.ensure_not_abandoned()?;
+            let index = attempt_index(item).map_err(reject)?;
+            let attempt = &item.attempts[index];
+            if let Some(record) = replay(attempt).map_err(reject)? {
+                return Ok(record);
+            }
+            let inspect = || -> Result<(Task, work_model::RecoveryOperationRequest)> {
+                anyhow::ensure!(
+                    attempt.status == AttemptStatus::NeedsUser
+                        && attempt.pause_kind == Some(PauseKind::Interrupted)
+                        && attempt.cancellation_requested()
+                        && attempt
+                            .cancellation
+                            .as_ref()
+                            .is_some_and(|stop| stop.settled_at.is_some()),
+                    "Writer reservation release requires a settled cancellation"
+                );
+                anyhow::ensure!(
+                    index + 1 == item.attempts.len()
+                        && !item
+                            .merge_candidates
+                            .iter()
+                            .any(|saved| saved.attempt_id == attempt_id)
+                        && attempt.active_evidence_recovery().is_none(),
+                    "Writer reservation is outside the current stopped Attempt"
+                );
+                anyhow::ensure!(
+                    attempt.current_candidate_commit() == Some(candidate),
+                    "candidate changed before Writer reservation release"
+                );
+                let task = attempt
+                    .tasks
+                    .last()
+                    .context("Attempt has no reserved Writer")?;
+                anyhow::ensure!(
+                    task.id == task_id
+                        && task.kind == TaskKind::Write
+                        && task.role == "author"
+                        && task.status == TaskStatus::Planned
+                        && task.started_at.is_none()
+                        && task.completed_at.is_none()
+                        && task.output.is_none()
+                        && !item.transitions.iter().any(|entry| {
+                            entry.object_kind == "task"
+                                && entry.object_id == task.id
+                                && entry.new_state != "planned"
+                        }),
+                    "release requires the exact unstarted corrective Writer reservation"
+                );
+                let area = work_artifact_path(work_item_id, attempt_id, task_id);
+                anyhow::ensure!(
+                    task.artifact_area
+                        .as_ref()
+                        .is_some_and(|saved| saved.path == area),
+                    "Writer reservation artifact area changed"
+                );
+                validate_unused_reservation_artifacts(project_root, &area)?;
+                for saved in &attempt.tasks {
+                    anyhow::ensure!(
+                        saved.status != TaskStatus::Executing,
+                        "the Attempt has an executing Task"
+                    );
+                    crate::usage_limit_contracts::unlocked(
+                        &crate::lease::task_lock_path(project_root, work_item_id, &saved.id),
+                        false,
+                    )?;
+                    if let Some(area) = &saved.artifact_area {
+                        let path =
+                            crate::execution::record_path_for_artifact(project_root, &area.path);
+                        crate::usage_limit_contracts::unlocked(
+                            &path.with_file_name("execution-owner.lock"),
+                            false,
+                        )?;
+                        anyhow::ensure!(
+                            !crate::execution::execution_is_live(&path)?,
+                            "the Attempt has a live execution owner"
+                        );
+                    }
+                }
+                crate::usage_limit_contracts::unlocked(
+                    &crate::lease::learner_lock_path(project_root, work_item_id, attempt_id),
+                    false,
+                )?;
+                crate::recovery_contracts::validate_writer_continuation_lineage(
+                    project_root,
+                    item,
+                    task,
+                )?;
+                let mut released = task.clone();
+                work_model::set_task_terminal(&mut released, TaskStatus::Superseded);
+                let request = reservation_release_request(
+                    project_root,
+                    attempt,
+                    &released,
+                    candidate,
+                    &resolution,
+                )?;
+                item.validate_recovery_operation(project_root, &request)?;
+                Ok((released, request))
+            };
+            let (released, request) = inspect().map_err(reject)?;
+            let attempt = &mut item.attempts[index];
+            *attempt.tasks.last_mut().unwrap() = released;
+            attempt.record_recovery_operation(&request, None)
+        },
+    )?)
+}
+
 /// Attach one exact canonical command result through the existing targeted
 /// Tests Review lifecycle. Declaring a selector never authorizes execution.
 pub fn attach_required_check(
