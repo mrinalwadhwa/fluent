@@ -67227,73 +67227,79 @@ fn release_unstarted_correction_after_no_change() {
     assert_eq!(transition.to_commit, rebased_tip);
     assert!(attempt.recovery_operations.contains(audit));
 
-    let checks =
-        fluent::host_evidence::failed_landing_required_checks(&fixture.project, &rebased, merge)
+    let settle_landing_proof = |failed: &fluent::work_model::WorkItem, tip: &str, evidence: &Path| {
+        let checks =
+            fluent::host_evidence::failed_landing_required_checks(&fixture.project, failed, merge)
+                .unwrap();
+        let [check] = checks.as_slice() else {
+            panic!("expected one candidate-bound landing check, got {checks:?}");
+        };
+        cli()
+            .args([
+                "attempt",
+                "evidence",
+                "attach",
+                Fixture::WORK,
+                Fixture::ATTEMPT,
+                "--candidate",
+                tip,
+                "--merge-candidate",
+                merge,
+                "--required-check",
+                &check.id,
+                "--evidence-file",
+                evidence.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        let attached = store.read_work_item(Fixture::WORK).unwrap();
+        let recovery = attached.attempts[0].active_evidence_recovery().unwrap();
+        assert_eq!(recovery.candidate_commit, tip);
+        let review_id = recovery.targets[0].review_task_id.as_deref().unwrap();
+        cli()
+            .args(["task", "run", Fixture::WORK, Fixture::ATTEMPT, review_id])
+            .assert()
+            .success();
+        let reviewed = store.read_work_item(Fixture::WORK).unwrap();
+        let attempt = &reviewed.attempts[0];
+        assert_eq!(attempt.active_evidence_recovery().unwrap(), recovery);
+        let review = attempt
+            .tasks
+            .iter()
+            .find(|task| task.id == review_id)
             .unwrap();
-    let [check] = checks.as_slice() else {
-        panic!("expected one candidate-bound landing check, got {checks:?}");
+        assert_eq!(review.status, TaskStatus::Complete);
+        let report = fixture
+            .project
+            .join(&review.artifact_area.as_ref().unwrap().path)
+            .join("review.md");
+        assert_eq!(
+            fluent::review::extract_verdict(&fs::read_to_string(report).unwrap()),
+            fluent::review::Verdict::Pass
+        );
+        resume()
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("is ready"));
+        let settled = store.read_work_item(Fixture::WORK).unwrap();
+        let attempt = &settled.attempts[0];
+        assert_eq!(attempt.status, AttemptStatus::Complete);
+        let accepted = attempt
+            .evidence_recoveries
+            .iter()
+            .find(|entry| entry.id == recovery.id)
+            .unwrap();
+        assert_eq!(accepted.state, EvidenceRecoveryState::Complete);
+        assert_eq!(accepted.candidate_commit, tip);
+        assert!(accepted.targets[0].review_digest.is_some());
+        assert_eq!(
+            attempt.recovery_operations,
+            reviewed.attempts[0].recovery_operations
+        );
+        assert!(attempt.recovery_operations.contains(audit));
+        (settled, recovery.id.clone())
     };
-    cli()
-        .args([
-            "attempt",
-            "evidence",
-            "attach",
-            Fixture::WORK,
-            Fixture::ATTEMPT,
-            "--candidate",
-            rebased_tip,
-            "--merge-candidate",
-            merge,
-            "--required-check",
-            &check.id,
-            "--evidence-file",
-            evidence.to_str().unwrap(),
-        ])
-        .assert()
-        .success();
-    let attached = store.read_work_item(Fixture::WORK).unwrap();
-    let recovery = attached.attempts[0].active_evidence_recovery().unwrap();
-    assert_eq!(recovery.candidate_commit, rebased_tip);
-    let review_id = recovery.targets[0].review_task_id.as_deref().unwrap();
-    cli()
-        .args(["task", "run", Fixture::WORK, Fixture::ATTEMPT, review_id])
-        .assert()
-        .success();
-    let reviewed = store.read_work_item(Fixture::WORK).unwrap();
-    let attempt = &reviewed.attempts[0];
-    assert_eq!(attempt.active_evidence_recovery().unwrap(), recovery);
-    let review = attempt
-        .tasks
-        .iter()
-        .find(|task| task.id == review_id)
-        .unwrap();
-    assert_eq!(review.status, TaskStatus::Complete);
-    let report = fixture
-        .project
-        .join(&review.artifact_area.as_ref().unwrap().path)
-        .join("review.md");
-    assert_eq!(
-        fluent::review::extract_verdict(&fs::read_to_string(report).unwrap()),
-        fluent::review::Verdict::Pass
-    );
-    resume()
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("is ready"));
-    let settled = store.read_work_item(Fixture::WORK).unwrap();
-    let attempt = &settled.attempts[0];
-    assert_eq!(attempt.status, AttemptStatus::Complete);
-    let accepted = attempt
-        .evidence_recoveries
-        .iter()
-        .find(|entry| entry.id == recovery.id)
-        .unwrap();
-    assert_eq!(accepted.state, EvidenceRecoveryState::Complete);
-    assert!(accepted.targets[0].review_digest.is_some());
-    assert_eq!(
-        attempt.recovery_operations,
-        reviewed.attempts[0].recovery_operations
-    );
+    let (settled, rebased_recovery_id) = settle_landing_proof(&rebased, rebased_tip, &evidence);
 
     release(&fixture.candidate, resolution)
         .assert()
@@ -67368,6 +67374,23 @@ fn release_unstarted_correction_after_no_change() {
         .success()
         .stdout(predicate::str::contains(&audit.operation_id));
     assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), appended);
+
+    let appended_evidence = fixture.temp.path().join("appended-proof.json");
+    proof["output"] = "The exact check passed on the hook commit.".into();
+    write_json_path(&appended_evidence, &proof);
+    let (appended_settled, appended_recovery_id) =
+        settle_landing_proof(&appended, &appended_tip, &appended_evidence);
+    assert_ne!(appended_recovery_id, rebased_recovery_id);
+    assert_eq!(
+        appended_settled.attempts[0]
+            .evidence_recoveries
+            .iter()
+            .find(|entry| entry.id == rebased_recovery_id),
+        settled.attempts[0]
+            .evidence_recoveries
+            .iter()
+            .find(|entry| entry.id == rebased_recovery_id)
+    );
 
     let mut altered = original.clone();
     altered.push(b'\n');
