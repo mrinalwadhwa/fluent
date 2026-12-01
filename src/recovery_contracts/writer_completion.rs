@@ -3,19 +3,183 @@ use crate::{
     follow_up::content_digest,
     git,
     work_model::{
-        ArtifactRef, Attempt, RecoveryOperationRequest, TaskKind, TaskStatus,
-        resolve_managed_sibling_workspace_path, work_artifact_path,
+        ArtifactRef, Attempt, NoChangeOutput, NoChangeVerification, RecoveryOperationRequest, Task,
+        TaskKind, TaskStatus, resolve_managed_sibling_workspace_path, work_artifact_path,
     },
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 pub(crate) const PRODUCER: &str = "writer-completion-recovery";
 const MAX_RESOLUTION_BYTES: usize = 4_096;
 const INSTRUCTIONS_MARKER: &str = "Fluent writer-completion recovery";
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct NoChangeDeclaration {
+    pub(crate) schema_version: u32,
+    pub(crate) reason: String,
+    pub(crate) verification: Vec<NoChangeVerification>,
+    #[serde(default)]
+    pub(crate) inspected_artifacts: Vec<NoChangeInspectedArtifact>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct NoChangeInspectedArtifact {
+    pub(crate) path: String,
+    pub(crate) digest: String,
+}
+
+/// Revalidate the declaration that a completed Writer used to retain its candidate.
+pub(crate) fn validate_saved_no_change_declaration<'a>(
+    project_root: &Path,
+    task: &'a Task,
+    no_change: &NoChangeOutput,
+) -> Result<Vec<&'a ArtifactRef>> {
+    task.validate()?;
+    let bytes = crate::recovery_contracts::assignment_input_bytes(
+        project_root,
+        &no_change.declaration_path,
+    )?;
+    let declaration: NoChangeDeclaration =
+        serde_json::from_slice(&bytes).context("parse saved Writer no-change declaration")?;
+    anyhow::ensure!(
+        declaration.schema_version == no_change.schema_version
+            && declaration.reason == no_change.reason
+            && declaration.verification == no_change.verification,
+        "saved Writer no-change declaration differs from its accepted output"
+    );
+    validate_failed_tester_no_change_inspection_with(
+        task,
+        &declaration.inspected_artifacts,
+        &project_root.join(&no_change.declaration_path),
+        |path| crate::recovery_contracts::assignment_input_digest(project_root, path),
+    )?;
+    Ok(required_failed_tester_inspection_inputs(task))
+}
+
+fn is_failed_tester_evidence_artifact(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name == "tester-results.json" || name == crate::candidate_gate::CANDIDATE_GATE_FILE
+    }) || crate::tester::is_command_log_path(path)
+}
+
+pub(crate) fn required_failed_tester_inspection_inputs(task: &Task) -> Vec<&ArtifactRef> {
+    if !task
+        .input_artifacts
+        .iter()
+        .any(|artifact| crate::tester::is_command_log_path(Path::new(&artifact.path)))
+    {
+        return Vec::new();
+    }
+    task.input_artifacts
+        .iter()
+        .filter(|artifact| is_failed_tester_evidence_artifact(Path::new(&artifact.path)))
+        .collect()
+}
+
+pub(crate) fn validate_failed_tester_no_change_inspection(
+    project_root: &Path,
+    task: &Task,
+    inspected_artifacts: &[NoChangeInspectedArtifact],
+    declaration_path: &Path,
+) -> Result<()> {
+    validate_failed_tester_no_change_inspection_with(
+        task,
+        inspected_artifacts,
+        declaration_path,
+        |path| {
+            let path = super::resolve_input_artifact_path(project_root, path)?;
+            let bytes = fs::read(&path).with_context(|| {
+                format!(
+                    "read failed Tester correction artifact for no-change validation: {}",
+                    path.display()
+                )
+            })?;
+            Ok(crate::follow_up::content_digest(&bytes))
+        },
+    )
+}
+
+fn validate_failed_tester_no_change_inspection_with(
+    task: &Task,
+    inspected_artifacts: &[NoChangeInspectedArtifact],
+    declaration_path: &Path,
+    digest: impl Fn(&str) -> Result<String>,
+) -> Result<()> {
+    let required = required_failed_tester_inspection_inputs(task);
+    if required.is_empty() {
+        return Ok(());
+    }
+
+    let mut expected_paths = BTreeSet::new();
+    for artifact in &required {
+        if !expected_paths.insert(artifact.path.as_str()) {
+            bail!(
+                "Task {:?} has duplicate failed Tester correction input {}",
+                task.id,
+                artifact.path
+            );
+        }
+    }
+
+    let mut declared = BTreeMap::new();
+    for artifact in inspected_artifacts {
+        if declared
+            .insert(artifact.path.as_str(), artifact.digest.as_str())
+            .is_some()
+        {
+            bail!(
+                "Task {:?} produced no commit; {} contains duplicate inspected_artifacts path {}",
+                task.id,
+                declaration_path.display(),
+                artifact.path
+            );
+        }
+    }
+
+    for artifact in required {
+        let Some(declared_digest) = declared.get(artifact.path.as_str()) else {
+            bail!(
+                "Task {:?} produced no commit after failed Tester evidence; {} must declare the inspected SHA-256 digest for {}",
+                task.id,
+                declaration_path.display(),
+                artifact.path
+            );
+        };
+        let expected_digest = digest(&artifact.path)?;
+        if *declared_digest != expected_digest {
+            bail!(
+                "Task {:?} produced no commit after failed Tester evidence; {} declares digest {} for {}, but the attached bytes are {}",
+                task.id,
+                declaration_path.display(),
+                declared_digest,
+                artifact.path,
+                expected_digest
+            );
+        }
+    }
+
+    if let Some(unexpected) = declared
+        .keys()
+        .find(|path| !expected_paths.contains(**path))
+    {
+        bail!(
+            "Task {:?} produced no commit after failed Tester evidence; {} declares unexpected inspected_artifacts path {}",
+            task.id,
+            declaration_path.display(),
+            unexpected
+        );
+    }
+
+    Ok(())
+}
 
 /// Validate remaining Superseded Tasks against the exact authority and
 /// operation retained by their completed Writer replacements.

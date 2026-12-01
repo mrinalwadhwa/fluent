@@ -2573,6 +2573,78 @@ fn validate_writer_assignment_with_context_proof(
     Ok(())
 }
 
+fn repeats_no_change_correction(previous: &Task, receiver: &Task) -> bool {
+    is_corrective_writer_task(receiver)
+        && receiver.role == previous.role
+        && receiver.input_artifacts == previous.input_artifacts
+        && previous
+            .output
+            .as_ref()
+            .is_some_and(|output| output.no_change.is_some())
+}
+
+/// Prove the exact correction inputs and unchanged candidate across one link.
+fn validate_repeated_writer_correction(
+    root: &Path,
+    previous: &Task,
+    receiver: &Task,
+) -> Result<()> {
+    anyhow::ensure!(
+        repeats_no_change_correction(previous, receiver),
+        "an inherited corrective assignment requires identical inputs after a no-change Writer"
+    );
+    let assignment = previous
+        .writer_correction_assignment
+        .as_ref()
+        .context("no-change Writer has no preserved correction assignment")?;
+    let output = previous.output.as_ref().unwrap();
+    anyhow::ensure!(
+        output.learner_canonicalization.is_none()
+            && output.commit == assignment.source_candidate_commit
+            && receiver.workspace_access.writes
+                == [work_model::WorkspaceRef {
+                    id: output.workspace_id.clone(),
+                    path: output.workspace_path.clone(),
+                }],
+        "repeated correction changed its candidate or workspace binding"
+    );
+    if receiver.status == TaskStatus::Planned {
+        work_model::resolve_expected_candidate_workspace_path(
+            root,
+            &output.workspace_path,
+            &receiver.work_item_id,
+            receiver
+                .attempt_id
+                .as_deref()
+                .context("Writer has no Attempt")?,
+            "repeated Writer correction",
+        )?;
+        anyhow::ensure!(
+            candidate_workspace_is_clean_at_managed(root, output, &output.commit),
+            "repeated correction requires the unchanged clean candidate"
+        );
+    }
+    let inspected = writer_completion::validate_saved_no_change_declaration(
+        root,
+        previous,
+        output.no_change.as_ref().unwrap(),
+    )?;
+    for input in &previous.input_artifacts {
+        if crate::writer_context::is_correction_artifact(Path::new(&input.path)) {
+            anyhow::ensure!(
+                inspected.contains(&input)
+                    || assignment
+                        .evidence
+                        .iter()
+                        .any(|bound| bound.artifact == *input),
+                "no-change Writer did not bind correction input {}",
+                input.path
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Follow preserved assignments back to their original Writer. Only a proven
 /// frozen context reference may replace a historical mutable input; immutable
 /// evidence, findings, and source identities retain exact equality.
@@ -2623,10 +2695,9 @@ pub(crate) fn validate_writer_continuation_lineage(
             );
             return Ok(());
         }
-        anyhow::ensure!(
-            !is_corrective_writer_task(receiver),
-            "an inherited assignment requires a pre-review continuation"
-        );
+        if is_corrective_writer_task(receiver) {
+            validate_repeated_writer_correction(root, previous, receiver)?;
+        }
         let mut expected = previous
             .writer_correction_assignment
             .clone()
@@ -2739,8 +2810,14 @@ pub(crate) fn prepare_writer_correction_assignments(
     }
 
     for (attempt_index, task_index, task, source) in plans {
+        let repeated_correction = source.writer_correction_assignment.is_some()
+            && repeats_no_change_correction(&source, &task);
+        if repeated_correction {
+            validate_writer_continuation_lineage(project_root, item, &source)?;
+            validate_repeated_writer_correction(project_root, &source, &task)?;
+        }
         let mut assignment = if source.writer_correction_assignment.is_some()
-            && !is_corrective_writer_task(&task)
+            && (!is_corrective_writer_task(&task) || repeated_correction)
         {
             let previous = source
                 .writer_correction_assignment

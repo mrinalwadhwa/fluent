@@ -13,12 +13,18 @@ use crate::git;
 use crate::hooks;
 use crate::os;
 use crate::prep;
+#[cfg(test)]
+use crate::recovery_contracts::writer_completion::NoChangeInspectedArtifact;
+use crate::recovery_contracts::writer_completion::{
+    NoChangeDeclaration, required_failed_tester_inspection_inputs,
+    validate_failed_tester_no_change_inspection,
+};
 use crate::review_diff_command::render_review_diff_command;
 use crate::work_model::{
     ArtifactRef, AttemptKind, AttemptStatus, DurableTransitionMetadata, DurableTransitionOrigin,
-    NoChangeOutput, NoChangeVerification, NoChangeVerificationResult, PauseKind, PauseRecovery,
-    Task, TaskKind, TaskOutput, TaskStatus, WorkItem, WorkModelError, WorkModelStorageError,
-    WorkModelStore, WorkspaceRef, resolve_expected_candidate_workspace_path,
+    NoChangeOutput, NoChangeVerificationResult, PauseKind, PauseRecovery, Task, TaskKind,
+    TaskOutput, TaskStatus, WorkItem, WorkModelError, WorkModelStorageError, WorkModelStore,
+    WorkspaceRef, resolve_expected_candidate_workspace_path,
     resolve_managed_sibling_workspace_path, to_json_pretty, work_artifact_path,
 };
 use crate::worktree;
@@ -224,21 +230,6 @@ struct ExecutionContextFinding {
 struct ExecutionContextEvidence {
     path: String,
     summary: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct NoChangeDeclaration {
-    schema_version: u32,
-    reason: String,
-    verification: Vec<NoChangeVerification>,
-    #[serde(default)]
-    inspected_artifacts: Vec<NoChangeInspectedArtifact>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct NoChangeInspectedArtifact {
-    path: String,
-    digest: String,
 }
 
 /// A Task start lost the precedence race: a peer already took the Attempt
@@ -9322,107 +9313,6 @@ fn correction_artifacts_only(input_artifacts: &[PathBuf]) -> Vec<PathBuf> {
         .filter(|path| crate::writer_context::is_correction_artifact(path))
         .cloned()
         .collect()
-}
-
-fn is_failed_tester_evidence_artifact(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| {
-        name == "tester-results.json" || name == crate::candidate_gate::CANDIDATE_GATE_FILE
-    }) || crate::tester::is_command_log_path(path)
-}
-
-fn required_failed_tester_inspection_inputs(task: &Task) -> Vec<&ArtifactRef> {
-    if !task
-        .input_artifacts
-        .iter()
-        .any(|artifact| crate::tester::is_command_log_path(Path::new(&artifact.path)))
-    {
-        return Vec::new();
-    }
-    task.input_artifacts
-        .iter()
-        .filter(|artifact| is_failed_tester_evidence_artifact(Path::new(&artifact.path)))
-        .collect()
-}
-
-fn validate_failed_tester_no_change_inspection(
-    project_root: &Path,
-    task: &Task,
-    inspected_artifacts: &[NoChangeInspectedArtifact],
-    declaration_path: &Path,
-) -> Result<()> {
-    let required = required_failed_tester_inspection_inputs(task);
-    if required.is_empty() {
-        return Ok(());
-    }
-
-    let mut expected_paths = BTreeSet::new();
-    for artifact in &required {
-        if !expected_paths.insert(artifact.path.as_str()) {
-            bail!(
-                "Task {:?} has duplicate failed Tester correction input {}",
-                task.id,
-                artifact.path
-            );
-        }
-    }
-
-    let mut declared = BTreeMap::new();
-    for artifact in inspected_artifacts {
-        if declared
-            .insert(artifact.path.as_str(), artifact.digest.as_str())
-            .is_some()
-        {
-            bail!(
-                "Task {:?} produced no commit; {} contains duplicate inspected_artifacts path {}",
-                task.id,
-                declaration_path.display(),
-                artifact.path
-            );
-        }
-    }
-
-    for artifact in required {
-        let Some(declared_digest) = declared.get(artifact.path.as_str()) else {
-            bail!(
-                "Task {:?} produced no commit after failed Tester evidence; {} must declare the inspected SHA-256 digest for {}",
-                task.id,
-                declaration_path.display(),
-                artifact.path
-            );
-        };
-        let path = resolve_input_artifact_path(project_root, &artifact.path)?;
-        let bytes = fs::read(&path).with_context(|| {
-            format!(
-                "read failed Tester correction artifact for no-change validation: {}",
-                path.display()
-            )
-        })?;
-        let expected_digest = crate::follow_up::content_digest(&bytes);
-        if *declared_digest != expected_digest {
-            bail!(
-                "Task {:?} produced no commit after failed Tester evidence; {} declares digest {} for {}, but the attached bytes are {}",
-                task.id,
-                declaration_path.display(),
-                declared_digest,
-                artifact.path,
-                expected_digest
-            );
-        }
-    }
-
-    if let Some(unexpected) = declared
-        .keys()
-        .find(|path| !expected_paths.contains(**path))
-    {
-        bail!(
-            "Task {:?} produced no commit after failed Tester evidence; {} declares unexpected inspected_artifacts path {}",
-            task.id,
-            declaration_path.display(),
-            unexpected
-        );
-    }
-
-    Ok(())
 }
 
 fn readable_input_artifacts_only(input_artifacts: &[PathBuf]) -> Vec<PathBuf> {

@@ -64763,6 +64763,7 @@ fn canonical_evidence_fixture_with_sources(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CanonicalEvidenceMode {
     Serial,
+    Sandboxed,
     Permission,
     Parallel,
     RustHistory,
@@ -64956,7 +64957,15 @@ fn configured_canonical_evidence_fixture(
     command
         .current_dir(&project)
         .args(["task", "run", work, "attempt-1", &tester]);
-    if permission {
+    if mode == CanonicalEvidenceMode::Sandboxed {
+        let bin = tmp.path().join("tester-bin");
+        write_mock_sandbox_exec(&bin);
+        configure_native_permission_launcher(&mut command);
+        command.env(
+            "FLUENT_TEST_FOCUSED_EVIDENCE_SANDBOX_EXEC",
+            bin.join("sandbox-exec"),
+        );
+    } else if permission {
         configure_native_permission_launcher(&mut command);
     } else {
         command.arg("--no-sandbox");
@@ -66507,6 +66516,247 @@ fn canonical_tester_replacement_covers_attributed_failure() {
 }
 
 const ATTRIBUTED_CANONICAL_FAILURE: &str = "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"command-1:false\",\"test_harness\":\"shell-harness\",\"status\":\"fail\"}]'\n";
+
+#[cfg(feature = "test-support")]
+struct NoChangeReservationFixture {
+    _workspace: ManagedWorktreeCleanup,
+    temp: TempDir,
+    project: PathBuf,
+    candidate: String,
+}
+
+#[cfg(feature = "test-support")]
+impl NoChangeReservationFixture {
+    const WORK: &str = "writer-reservation";
+    const ATTEMPT: &str = "attempt-1";
+    const RESERVATION: &str = "attempt-1-write-3";
+
+    fn new() -> Self {
+        use fluent::work_model::*;
+
+        let temp = TempDir::new().unwrap();
+        let (project, candidate, results) = configured_canonical_evidence_fixture(
+            &temp,
+            Self::WORK,
+            &["true", "false"],
+            serde_json::json!({}),
+            Some(ATTRIBUTED_CANONICAL_FAILURE),
+            &[],
+            CanonicalEvidenceMode::Sandboxed,
+        );
+        let workspace = bind_candidate_to_managed_sibling(&project, Self::WORK, &candidate);
+        let fixture = Self {
+            _workspace: workspace,
+            temp,
+            project,
+            candidate,
+        };
+        let store = fixture.store();
+        let mut item = store.read_work_item(Self::WORK).unwrap();
+        let previous = item.attempts[0].tasks[0].output.clone().unwrap();
+        let tester = item.attempts[0].tasks.last().unwrap().id.clone();
+        let results = results.strip_prefix(&fixture.project).unwrap();
+        let results_dir = results.parent().unwrap();
+        let inputs = [
+            results.to_path_buf(),
+            results_dir.join("commands/1-stdout.log"),
+            results_dir.join("commands/1-stderr.log"),
+        ]
+        .into_iter()
+        .map(|path| ArtifactRef {
+            producer_id: tester.clone(),
+            path: path.to_str().unwrap().into(),
+        })
+        .collect::<Vec<_>>();
+        let correction = item
+            .add_next_write_round(Self::ATTEMPT, inputs.clone())
+            .unwrap();
+        fluent::prepare_writer_correction_assignments_for_test(&fixture.project, &mut item)
+            .unwrap();
+        let writer = item.attempts[0].tasks.last_mut().unwrap();
+        assert_eq!(writer.id, correction);
+        assert!(
+            !writer
+                .writer_correction_assignment
+                .as_ref()
+                .unwrap()
+                .findings
+                .is_empty()
+        );
+        let path = format!(
+            "{}/no-change.json",
+            writer.artifact_area.as_ref().unwrap().path
+        );
+        let declaration = NoChangeOutput {
+            schema_version: 1,
+            declaration_path: path.clone(),
+            reason: "The failed command requires independent host evidence.".into(),
+            verification: vec![NoChangeVerification {
+                command: "true".into(),
+                result: NoChangeVerificationResult::Pass,
+            }],
+        };
+        let inspected = inputs.iter().map(|input| serde_json::json!({
+            "path": input.path,
+            "digest": format!("sha256:{:x}", Sha256::digest(fs::read(fixture.project.join(&input.path)).unwrap()))
+        })).collect::<Vec<_>>();
+        let mut document = serde_json::to_value(&declaration).unwrap();
+        document["inspected_artifacts"] = serde_json::json!(inspected);
+        fs::create_dir_all(fixture.project.join(&path).parent().unwrap()).unwrap();
+        write_json_path(&fixture.project.join(&path), &document);
+        mark_task_started(writer);
+        set_task_terminal(writer, TaskStatus::Complete);
+        writer.output = Some(TaskOutput {
+            no_change: Some(declaration),
+            ..previous
+        });
+        assert_eq!(
+            item.add_next_write_round(Self::ATTEMPT, inputs).unwrap(),
+            Self::RESERVATION
+        );
+        store.write_work_item(&item).unwrap();
+        fixture
+    }
+
+    fn store(&self) -> WorkModelStore {
+        WorkModelStore::new(&self.project)
+    }
+
+    fn run_reservation(&self) -> LoggedCommand {
+        let bin = self.temp.path().join("writer-bin");
+        // Reuse the ordinary mock provider and keep Writer sandbox admission on.
+        write_sandboxed_mock_claude(&bin, "#!/bin/bash\nexit 0\n");
+        let mut command = fluent_cmd();
+        command
+            .current_dir(&self.project)
+            .env("PATH", mock_path(&bin))
+            .args(["task", "run", Self::WORK, Self::ATTEMPT, Self::RESERVATION]);
+        command
+    }
+
+    fn seed_inherited_assignment(&self) {
+        self.store()
+            .mutate_work_item(Self::WORK, |item| {
+                let tasks = &mut item.attempts[0].tasks;
+                let previous = &tasks[tasks.len() - 2];
+                let mut assignment = previous.writer_correction_assignment.clone().unwrap();
+                assignment.writer_task_id = Self::RESERVATION.into();
+                tasks.last_mut().unwrap().writer_correction_assignment = Some(assignment);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn corrective_writer_preserves_assignment_after_no_change() {
+    use fluent::work_model::TaskStatus;
+
+    let fixture = NoChangeReservationFixture::new();
+    let work = NoChangeReservationFixture::WORK;
+    let store = fixture.store();
+    let initial = store.read_work_item(work).unwrap();
+    let tasks = &initial.attempts[0].tasks;
+    let prior = &tasks[tasks.len() - 2];
+    let mut expected = prior.writer_correction_assignment.clone().unwrap();
+    expected.writer_task_id = NoChangeReservationFixture::RESERVATION.into();
+
+    let mut repeated = initial.clone();
+    fluent::prepare_writer_correction_assignments_for_test(&fixture.project, &mut repeated)
+        .unwrap();
+    assert_eq!(
+        repeated.attempts[0]
+            .tasks
+            .last()
+            .unwrap()
+            .writer_correction_assignment
+            .as_ref(),
+        Some(&expected)
+    );
+
+    let mut fresh = initial.clone();
+    fresh.attempts[0]
+        .tasks
+        .last_mut()
+        .unwrap()
+        .input_artifacts
+        .pop()
+        .unwrap();
+    fluent::prepare_writer_correction_assignments_for_test(&fixture.project, &mut fresh).unwrap();
+    let assignment = fresh.attempts[0]
+        .tasks
+        .last()
+        .unwrap()
+        .writer_correction_assignment
+        .as_ref()
+        .unwrap();
+    assert_eq!(assignment.source_task_id, prior.id);
+    assert_eq!(assignment.source_candidate_commit, fixture.candidate);
+    assert_eq!(
+        assignment.source_task_inputs.len(),
+        prior.input_artifacts.len()
+    );
+
+    fixture.seed_inherited_assignment();
+    store
+        .mutate_work_item(work, |item| {
+            item.attempts[0]
+                .tasks
+                .last_mut()
+                .unwrap()
+                .input_artifacts
+                .pop()
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+    fixture
+        .run_reservation()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("identical inputs"));
+    store
+        .mutate_work_item(work, |item| {
+            item.attempts[0].tasks.last_mut().unwrap().input_artifacts =
+                prior.input_artifacts.clone();
+            Ok(())
+        })
+        .unwrap();
+
+    let log = fixture.project.join(&prior.input_artifacts[2].path);
+    let original = fs::read(&log).unwrap();
+    fs::write(&log, "changed log").unwrap();
+    fixture
+        .run_reservation()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("digest"));
+    let rejected = store.read_work_item(work).unwrap();
+    let reservation = rejected.attempts[0].tasks.last().unwrap();
+    assert_eq!(reservation.status, TaskStatus::Planned);
+    assert!(reservation.started_at.is_none());
+    fs::write(log, original).unwrap();
+
+    // The mock emits no commit or declaration. Reaching completion validation
+    // proves that the public launch accepted the inherited assignment.
+    fixture
+        .run_reservation()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("valid no-change declaration"));
+    let admitted = store.read_work_item(work).unwrap();
+    assert_eq!(
+        &admitted.attempts[0].tasks[..tasks.len() - 1],
+        &tasks[..tasks.len() - 1]
+    );
+    let reservation = admitted.attempts[0].tasks.last().unwrap();
+    assert!(reservation.started_at.is_some());
+    assert_eq!(
+        reservation.writer_correction_assignment.as_ref(),
+        Some(&expected)
+    );
+}
 
 const RECHECK_NO_CHANGE_WRITER: &str = r#"#!/bin/bash
 python3 - <<'PY'
