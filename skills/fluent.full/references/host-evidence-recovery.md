@@ -53,9 +53,11 @@ artifact directory that is absent or empty. If publication is interrupted,
 Fluent rechecks the release audit, artifact directory, live candidate, and
 correction inputs before publishing the pending release. It keeps the Writer
 record and assignment, marks the reservation superseded, and records the
-decision in the Attempt’s recovery history. The Attempt stays stopped until
-an authorized recovery resumes it. Use the exact attachment command below to
-submit existing host proof for targeted Tests Review.
+decision in the Attempt’s recovery history. The release journal and saved
+records require a Fluent version that supports Writer reservation release.
+The Attempt stays stopped until an authorized recovery resumes it. Use the
+exact attachment command below to submit existing host proof for targeted
+Tests Review.
 
 ## Attach host-only evidence
 

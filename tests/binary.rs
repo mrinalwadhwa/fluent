@@ -66762,11 +66762,28 @@ fn corrective_writer_preserves_assignment_after_no_change() {
 #[test]
 fn release_unstarted_correction_after_no_change() {
     use NoChangeReservationFixture as Fixture;
+    use assert_cmd::assert::OutputAssertExt;
     use fluent::work_model::{AttemptStatus, TaskStatus, now_iso8601};
 
     let fixture = Fixture::new();
     fixture.seed_inherited_assignment();
     let store = fixture.store();
+    // The focused qualification supplies the exact predecessor. The ordinary
+    // suite also checks the persisted version fences without building it.
+    let predecessor = std::env::var_os("FLUENT_WRITER_RELEASE_OLD_BIN").map(|_| {
+        writer_assignment_old_reader(
+            "FLUENT_WRITER_RELEASE_OLD_BIN",
+            "acd4d1d79b5796468f06af0d6d9a2141694c4193",
+        )
+    });
+    let predecessor_upgrade = |binary: &Path| {
+        let mut command = Command::new(binary);
+        command
+            .current_dir(&fixture.project)
+            .env("FLUENT_NO_UPDATE_CHECK", "1")
+            .args(["work-item", "upgrade", Fixture::WORK]);
+        command
+    };
     let initial = store.read_work_item(Fixture::WORK).unwrap();
     let tasks = &initial.attempts[0].tasks;
     let reservation = tasks.last().unwrap();
@@ -66917,6 +66934,28 @@ fn release_unstarted_correction_after_no_change() {
     let orphan = reservation_area.join("no-change.json");
     fs::write(&orphan, b"orphaned Writer declaration").unwrap();
     let obstructed = snapshot_tree(&work_root);
+    if let Some(binary) = &predecessor {
+        predecessor_upgrade(binary)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("work item transaction"));
+        assert_eq!(snapshot_tree(&work_root), obstructed);
+    }
+    let journal_bytes = fs::read(&journal).unwrap();
+    let mut downgraded: serde_json::Value = serde_json::from_slice(&journal_bytes).unwrap();
+    assert_eq!(downgraded["schema_version"], 19);
+    downgraded["schema_version"] = 18.into();
+    write_json_path(&journal, &downgraded);
+    let downgraded_state = snapshot_tree(&work_root);
+    let error = store.read_work_item(Fixture::WORK).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Writer reservation release journal lost its authority or version fence")
+    );
+    assert_eq!(snapshot_tree(&work_root), downgraded_state);
+    fs::write(&journal, journal_bytes).unwrap();
+
     release(&fixture.candidate, resolution)
         .assert()
         .failure()
@@ -67042,6 +67081,22 @@ fn release_unstarted_correction_after_no_change() {
     release(&fixture.candidate, resolution).assert().success();
     assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), attached);
     assert_eq!(fs::read(&orphan).unwrap(), b"artifact left after release");
+    let published = read_json_path(&root_record);
+    assert_eq!(published["schema_version"], 19);
+    assert_eq!(published["model_writer_version"]["schema_version"], 17);
+    let attempt_record = work_root
+        .join("attempts")
+        .join(Fixture::WORK)
+        .join(format!("{}.json", Fixture::ATTEMPT));
+    assert_eq!(read_json_path(&attempt_record)["schema_version"], 19);
+    if let Some(binary) = &predecessor {
+        let before = snapshot_tree(&work_root);
+        predecessor_upgrade(binary)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("schema"));
+        assert_eq!(snapshot_tree(&work_root), before);
+    }
 }
 
 const RECHECK_NO_CHANGE_WRITER: &str = r#"#!/bin/bash

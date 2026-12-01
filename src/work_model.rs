@@ -36,6 +36,7 @@ const NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION: u32 = 15;
 const CLAUDE_SESSION_RECORD_SCHEMA_VERSION: u32 = 16;
 const VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION: u32 = 17;
 const LEARNER_CAPTURE_RECORD_SCHEMA_VERSION: u32 = 18;
+const WRITER_RESERVATION_RELEASE_RECORD_SCHEMA_VERSION: u32 = 19;
 pub const WORK_MODEL_UPGRADE_SCHEMA_VERSION: u32 = 1;
 pub const MIN_ADDITIONAL_WRITE_ROUNDS: usize = 1;
 pub const MAX_ADDITIONAL_WRITE_ROUNDS: usize = 3;
@@ -10235,9 +10236,13 @@ const NO_CHANGE_COMPLETION_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 13;
 const CLAUDE_SESSION_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 14;
 const VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 15;
 const LEARNER_CAPTURE_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 16;
+const WRITER_RESERVATION_RELEASE_WRITER_ENVELOPE_SCHEMA_VERSION: u32 = 17;
 
 fn is_supported_writer_envelope_schema(version: u32) -> bool {
-    matches!(version, 1..=LEARNER_CAPTURE_WRITER_ENVELOPE_SCHEMA_VERSION)
+    matches!(
+        version,
+        1..=WRITER_RESERVATION_RELEASE_WRITER_ENVELOPE_SCHEMA_VERSION
+    )
 }
 
 /// Fence readers that deserialize the existing writer field as Option<String>.
@@ -10371,9 +10376,10 @@ impl WorkItemTransaction {
     const CLAUDE_SESSION_SCHEMA_VERSION: u32 = 16;
     const VERIFICATION_RETIREMENT_SCHEMA_VERSION: u32 = 17;
     const LEARNER_CAPTURE_SCHEMA_VERSION: u32 = 18;
+    const WRITER_RESERVATION_RELEASE_SCHEMA_VERSION: u32 = 19;
 
     fn is_supported_schema(version: u32) -> bool {
-        matches!(version, 1..=Self::LEARNER_CAPTURE_SCHEMA_VERSION)
+        matches!(version, 1..=Self::WRITER_RESERVATION_RELEASE_SCHEMA_VERSION)
     }
 
     /// Keep the base and operation list mandatory when retry authority exists.
@@ -10503,8 +10509,23 @@ fn has_learner_capture_authority(item: &WorkItem) -> bool {
         .any(|attempt| learner_capture_authority(&attempt.artifacts))
 }
 
+fn writer_reservation_release_authority(operations: &[RecoveryOperationRecord]) -> bool {
+    operations.iter().any(|operation| {
+        operation.operation_kind
+            == crate::recovery_contracts::writer_completion::RESERVATION_RELEASE
+    })
+}
+
+fn has_writer_reservation_release_authority(item: &WorkItem) -> bool {
+    item.attempts
+        .iter()
+        .any(|attempt| writer_reservation_release_authority(&attempt.recovery_operations))
+}
+
 fn attempt_record_schema(attempt: &Attempt) -> u32 {
-    if learner_capture_authority(&attempt.artifacts) {
+    if writer_reservation_release_authority(&attempt.recovery_operations) {
+        WRITER_RESERVATION_RELEASE_RECORD_SCHEMA_VERSION
+    } else if learner_capture_authority(&attempt.artifacts) {
         LEARNER_CAPTURE_RECORD_SCHEMA_VERSION
     } else if crate::lifecycle_recovery::verification_retirement::has_authority(attempt) {
         VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
@@ -10549,35 +10570,48 @@ fn has_no_change_completion_authority(work_item: &WorkItem) -> bool {
         .any(attempt_has_no_change_completion_authority)
 }
 
+fn work_item_record_schema(item: &WorkItem) -> u32 {
+    if has_writer_reservation_release_authority(item) {
+        WRITER_RESERVATION_RELEASE_RECORD_SCHEMA_VERSION
+    } else if has_learner_capture_authority(item) {
+        LEARNER_CAPTURE_RECORD_SCHEMA_VERSION
+    } else if has_verification_retirement(item) {
+        VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
+    } else if has_claude_session_authority(item) {
+        CLAUDE_SESSION_RECORD_SCHEMA_VERSION
+    } else if has_no_change_completion_authority(item) {
+        NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION
+    } else {
+        WORK_MODEL_RECORD_SCHEMA_VERSION
+    }
+}
+
 impl From<&WorkItem> for WorkItemRecord {
     fn from(work_item: &WorkItem) -> Self {
-        let no_change_authority = has_no_change_completion_authority(work_item);
+        let schema_version = work_item_record_schema(work_item);
         Self {
-            schema_version: if has_learner_capture_authority(work_item) {
-                LEARNER_CAPTURE_RECORD_SCHEMA_VERSION
-            } else if has_verification_retirement(work_item) {
-                VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
-            } else if has_claude_session_authority(work_item) {
-                CLAUDE_SESSION_RECORD_SCHEMA_VERSION
-            } else if no_change_authority {
-                NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION
-            } else {
-                WORK_MODEL_RECORD_SCHEMA_VERSION
-            },
+            schema_version,
             id: work_item.id.clone(),
             title: work_item.title.clone(),
             model_writer_version: Some(StoredModelWriterVersion::Envelope {
                 format: WORK_MODEL_WRITER_ENVELOPE_FORMAT.to_string(),
-                schema_version: if has_learner_capture_authority(work_item) {
-                    LEARNER_CAPTURE_WRITER_ENVELOPE_SCHEMA_VERSION
-                } else if has_verification_retirement(work_item) {
-                    VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION
-                } else if has_claude_session_authority(work_item) {
-                    CLAUDE_SESSION_WRITER_ENVELOPE_SCHEMA_VERSION
-                } else if no_change_authority {
-                    NO_CHANGE_COMPLETION_WRITER_ENVELOPE_SCHEMA_VERSION
-                } else {
-                    WORK_MODEL_WRITER_ENVELOPE_SCHEMA_VERSION
+                schema_version: match schema_version {
+                    WRITER_RESERVATION_RELEASE_RECORD_SCHEMA_VERSION => {
+                        WRITER_RESERVATION_RELEASE_WRITER_ENVELOPE_SCHEMA_VERSION
+                    }
+                    LEARNER_CAPTURE_RECORD_SCHEMA_VERSION => {
+                        LEARNER_CAPTURE_WRITER_ENVELOPE_SCHEMA_VERSION
+                    }
+                    VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION => {
+                        VERIFICATION_RETIREMENT_WRITER_ENVELOPE_SCHEMA_VERSION
+                    }
+                    CLAUDE_SESSION_RECORD_SCHEMA_VERSION => {
+                        CLAUDE_SESSION_WRITER_ENVELOPE_SCHEMA_VERSION
+                    }
+                    NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION => {
+                        NO_CHANGE_COMPLETION_WRITER_ENVELOPE_SCHEMA_VERSION
+                    }
+                    _ => WORK_MODEL_WRITER_ENVELOPE_SCHEMA_VERSION,
                 },
                 version: WORK_MODEL_WRITER_VERSION.to_string(),
             }),
@@ -11169,17 +11203,7 @@ impl WorkModelStore {
 
         let mut upgraded = item.clone();
         let artifact_migrations = Self::plan_work_artifact_migrations(&mut upgraded);
-        let current_schema = if has_learner_capture_authority(&item) {
-            LEARNER_CAPTURE_RECORD_SCHEMA_VERSION
-        } else if has_verification_retirement(&item) {
-            VERIFICATION_RETIREMENT_RECORD_SCHEMA_VERSION
-        } else if has_claude_session_authority(&item) {
-            CLAUDE_SESSION_RECORD_SCHEMA_VERSION
-        } else if has_no_change_completion_authority(&item) {
-            NO_CHANGE_COMPLETION_RECORD_SCHEMA_VERSION
-        } else {
-            WORK_MODEL_RECORD_SCHEMA_VERSION
-        };
+        let current_schema = work_item_record_schema(&item);
         let legacy_attempts = versions
             .attempts
             .iter()
@@ -12013,7 +12037,9 @@ impl WorkModelStore {
             })?;
         self.validate_managed_files(managed_files)?;
         let transaction = WorkItemTransaction {
-            schema_version: if has_learner_capture_authority(work_item) {
+            schema_version: if has_writer_reservation_release_authority(work_item) {
+                WorkItemTransaction::WRITER_RESERVATION_RELEASE_SCHEMA_VERSION
+            } else if has_learner_capture_authority(work_item) {
                 WorkItemTransaction::LEARNER_CAPTURE_SCHEMA_VERSION
             } else if has_verification_retirement(work_item) {
                 WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION
@@ -12535,6 +12561,20 @@ impl WorkModelStore {
         &self,
         transaction: &WorkItemTransaction,
     ) -> Result<(), WorkModelStorageError> {
+        if (transaction.schema_version
+            == WorkItemTransaction::WRITER_RESERVATION_RELEASE_SCHEMA_VERSION)
+            != has_writer_reservation_release_authority(&transaction.work_item)
+        {
+            return Err(WorkModelStorageError::InvalidModel {
+                path: self.work_transaction_path(&transaction.id)?,
+                source: WorkModelError::InvalidRecoveryOperation {
+                    attempt_id: transaction.id.clone(),
+                    reason:
+                        "Writer reservation release journal lost its authority or version fence"
+                            .into(),
+                },
+            });
+        }
         transaction.validate_context_retry().map_err(|source| {
             WorkModelStorageError::InvalidModel {
                 path: self.work_dir(),
@@ -12784,15 +12824,18 @@ impl WorkModelStore {
             Self::preserve_historical_learner_proof(current, target)?;
             retirement::validate_known_writer_supersessions(current, target)?;
         }
-        let capture_fenced =
-            transaction.schema_version == WorkItemTransaction::LEARNER_CAPTURE_SCHEMA_VERSION;
+        let release_fenced = transaction.schema_version
+            == WorkItemTransaction::WRITER_RESERVATION_RELEASE_SCHEMA_VERSION;
+        let capture_fenced = transaction.schema_version
+            == WorkItemTransaction::LEARNER_CAPTURE_SCHEMA_VERSION
+            || (release_fenced && has_learner_capture_authority(target));
         anyhow::ensure!(
             has_learner_capture_authority(target) == capture_fenced,
             "Learner capture journal lost its authority or version fence"
         );
         let fenced = transaction.schema_version
             == WorkItemTransaction::VERIFICATION_RETIREMENT_SCHEMA_VERSION
-            || (capture_fenced && has_verification_retirement(target));
+            || ((capture_fenced || release_fenced) && has_verification_retirement(target));
         let published = current_root
             .into_iter()
             .flat_map(|root| &root.transitions)
@@ -13032,9 +13075,23 @@ impl WorkModelStore {
         for path in list_optional_json_paths(&attempts_dir)? {
             let mut record = read_json_file::<AttemptRecord>(&path)?;
             ensure_supported_record_schema(&path, "Attempt", record.schema_version)?;
+            let release_fenced =
+                record.schema_version == WRITER_RESERVATION_RELEASE_RECORD_SCHEMA_VERSION;
+            if release_fenced != writer_reservation_release_authority(&record.recovery_operations) {
+                return Err(WorkModelStorageError::InvalidModel {
+                    path,
+                    source: WorkModelError::InvalidRecoveryOperation {
+                        attempt_id: record.id,
+                        reason:
+                            "Writer reservation release Attempt lost its authority or version fence"
+                                .into(),
+                    },
+                });
+            }
             let authority = learner_capture_authority(&record.artifacts);
-            let valid_fence = (record.schema_version == LEARNER_CAPTURE_RECORD_SCHEMA_VERSION)
-                == authority
+            let capture_fenced = record.schema_version == LEARNER_CAPTURE_RECORD_SCHEMA_VERSION
+                || (release_fenced && authority);
+            let valid_fence = capture_fenced == authority
                 && record
                     .learning
                     .as_ref()
@@ -13874,7 +13931,7 @@ fn ensure_supported_record_schema(
     record_kind: &'static str,
     version: u32,
 ) -> Result<(), WorkModelStorageError> {
-    if version <= LEARNER_CAPTURE_RECORD_SCHEMA_VERSION {
+    if version <= WRITER_RESERVATION_RELEASE_RECORD_SCHEMA_VERSION {
         return Ok(());
     }
     Err(WorkModelStorageError::InvalidModel {
@@ -13882,7 +13939,7 @@ fn ensure_supported_record_schema(
         source: WorkModelError::UnsupportedStoredRecordVersion {
             record_kind,
             found: version,
-            supported: LEARNER_CAPTURE_RECORD_SCHEMA_VERSION,
+            supported: WRITER_RESERVATION_RELEASE_RECORD_SCHEMA_VERSION,
         },
     })
 }
