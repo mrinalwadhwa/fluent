@@ -66879,9 +66879,25 @@ fn release_unstarted_correction_after_no_change() {
     assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), started);
     set_start(None);
 
+    let work_root = fixture.project.join(".fluent/work");
     let reservation_area = fixture
         .project
         .join(&reservation.artifact_area.as_ref().unwrap().path);
+    let empty_target = fixture.temp.path().join("empty-reservation-target");
+    fs::create_dir(&empty_target).unwrap();
+    std::os::unix::fs::symlink(&empty_target, &reservation_area).unwrap();
+    let linked_work = snapshot_tree(&work_root);
+    release(&fixture.candidate, resolution)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must use ordinary directories"));
+    assert_eq!(snapshot_tree(&work_root), linked_work);
+    assert_eq!(fs::read_link(&reservation_area).unwrap(), empty_target);
+    assert!(fs::symlink_metadata(&empty_target).unwrap().is_dir());
+    assert!(snapshot_tree(&empty_target).is_empty());
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), canceled);
+    fs::remove_file(&reservation_area).unwrap();
+
     fs::create_dir(&reservation_area).unwrap();
     for name in [
         "execution.json",
@@ -66912,7 +66928,6 @@ fn release_unstarted_correction_after_no_change() {
     assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), canceled);
     fs::remove_dir(commands).unwrap();
 
-    let work_root = fixture.project.join(".fluent/work");
     let root_record = store.work_item_path(Fixture::WORK).unwrap();
     let canceled_root = fs::read(&root_record).unwrap();
     let journal = work_root
