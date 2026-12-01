@@ -327,6 +327,15 @@ pub(crate) fn validate_reservation_release_publication(
             }
             let task = validate_reservation_release(root, attempt, record)?;
             validate_unused_reservation_artifacts(root, task)?;
+            anyhow::ensure!(
+                attempt.current_candidate_commit() == record.candidate_commit.as_deref(),
+                "candidate changed before Writer reservation release"
+            );
+            // The journal already marks the Task Superseded, but publication
+            // still requires the live candidate check used for a Planned Task.
+            super::validate_writer_continuation_lineage_with_candidate_check(
+                root, target, task, true,
+            )?;
         }
     }
     Ok(())

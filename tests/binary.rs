@@ -66941,6 +66941,52 @@ fn release_unstarted_correction_after_no_change() {
     assert_eq!(snapshot_tree(&work_root), changed);
     fs::write(&declaration, declaration_bytes).unwrap();
 
+    let reject_pending_release = |diagnostic: &'static str| {
+        let before = snapshot_tree(&work_root);
+        release(&fixture.candidate, resolution)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(diagnostic));
+        assert_eq!(snapshot_tree(&work_root), before);
+        let error = store.read_work_item(Fixture::WORK).unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert_eq!(snapshot_tree(&work_root), before);
+        assert_eq!(fs::read(&root_record).unwrap(), canceled_root);
+        assert!(journal.is_file());
+    };
+    let tester_log = fixture.project.join(&reservation.input_artifacts[2].path);
+    let log_bytes = fs::read(&tester_log).unwrap();
+    fs::write(
+        &tester_log,
+        b"changed Tester log with the original declaration",
+    )
+    .unwrap();
+    reject_pending_release("digest");
+    fs::write(&tester_log, log_bytes).unwrap();
+
+    let workspace = &fixture._workspace.workspace;
+    git::run(
+        workspace,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Move the fixture candidate",
+        ],
+        "move the pending release fixture off the approved candidate",
+    )
+    .unwrap();
+    let moved = git_head(workspace);
+    assert_ne!(moved, fixture.candidate);
+    reject_pending_release("repeated correction requires the unchanged clean candidate");
+    assert_eq!(git_head(workspace), moved);
+    git::run(
+        workspace,
+        &["switch", "--detach", &fixture.candidate],
+        "restore the approved candidate",
+    )
+    .unwrap();
+
     release(&fixture.candidate, resolution).assert().success();
     assert!(!journal.exists());
     let released = store.read_work_item(Fixture::WORK).unwrap();

@@ -2588,6 +2588,7 @@ fn validate_repeated_writer_correction(
     root: &Path,
     previous: &Task,
     receiver: &Task,
+    require_clean_candidate: bool,
 ) -> Result<()> {
     anyhow::ensure!(
         repeats_no_change_correction(previous, receiver),
@@ -2608,7 +2609,7 @@ fn validate_repeated_writer_correction(
                 }],
         "repeated correction changed its candidate or workspace binding"
     );
-    if receiver.status == TaskStatus::Planned {
+    if require_clean_candidate {
         work_model::resolve_expected_candidate_workspace_path(
             root,
             &output.workspace_path,
@@ -2653,6 +2654,20 @@ pub(crate) fn validate_writer_continuation_lineage(
     item: &work_model::WorkItem,
     task: &Task,
 ) -> Result<()> {
+    validate_writer_continuation_lineage_with_candidate_check(
+        root,
+        item,
+        task,
+        task.status == TaskStatus::Planned,
+    )
+}
+
+fn validate_writer_continuation_lineage_with_candidate_check(
+    root: &Path,
+    item: &work_model::WorkItem,
+    task: &Task,
+    require_clean_candidate: bool,
+) -> Result<()> {
     let attempt = item
         .attempts
         .iter()
@@ -2696,7 +2711,12 @@ pub(crate) fn validate_writer_continuation_lineage(
             return Ok(());
         }
         if is_corrective_writer_task(receiver) {
-            validate_repeated_writer_correction(root, previous, receiver)?;
+            validate_repeated_writer_correction(
+                root,
+                previous,
+                receiver,
+                require_clean_candidate && receiver.id == task.id,
+            )?;
         }
         let mut expected = previous
             .writer_correction_assignment
@@ -2814,7 +2834,7 @@ pub(crate) fn prepare_writer_correction_assignments(
             && repeats_no_change_correction(&source, &task);
         if repeated_correction {
             validate_writer_continuation_lineage(project_root, item, &source)?;
-            validate_repeated_writer_correction(project_root, &source, &task)?;
+            validate_repeated_writer_correction(project_root, &source, &task, true)?;
         }
         let mut assignment = if source.writer_correction_assignment.is_some()
             && (!is_corrective_writer_task(&task) || repeated_correction)
