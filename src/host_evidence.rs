@@ -5979,8 +5979,8 @@ pub fn release_writer_reservation(
     resolution: &str,
 ) -> Result<work_model::RecoveryOperationRecord> {
     use crate::recovery_contracts::writer_completion::{
-        RESERVATION_RELEASE, RESERVATION_RELEASE_REASON, normalize_resolution,
-        reservation_release_request, validate_reservation_release,
+        RESERVATION_RELEASE, RESERVATION_RELEASE_REASON, ReservationReleaseValidation,
+        normalize_resolution, reservation_release_request, validate_reservation_release,
         validate_unused_reservation_artifacts,
     };
     use work_model::{Attempt, AttemptStatus, PauseKind, RecoveryOperationRecord, WorkItem};
@@ -6004,7 +6004,12 @@ pub fn release_writer_reservation(
                 && record.authorization.as_deref() == Some(resolution.as_str()),
             "Writer reservation was released under a different candidate or resolution"
         );
-        validate_reservation_release(project_root, attempt, record)?;
+        validate_reservation_release(
+            project_root,
+            attempt,
+            record,
+            ReservationReleaseValidation::Audit,
+        )?;
         Ok(Some(record.clone()))
     };
     let attempt_index = |item: &WorkItem| {
@@ -6116,6 +6121,7 @@ pub fn release_writer_reservation(
                     &released,
                     candidate,
                     &resolution,
+                    ReservationReleaseValidation::Live,
                 )?;
                 item.validate_recovery_operation(project_root, &request)?;
                 Ok((released, request))

@@ -185,12 +185,19 @@ fn validate_failed_tester_no_change_inspection_with(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReservationReleaseValidation {
+    Audit,
+    Live,
+}
+
 pub(crate) fn reservation_release_request(
     root: &Path,
     attempt: &Attempt,
     task: &Task,
     candidate: &str,
     resolution: &str,
+    validation: ReservationReleaseValidation,
 ) -> Result<RecoveryOperationRequest> {
     let index = attempt
         .tasks
@@ -202,14 +209,39 @@ pub(crate) fn reservation_release_request(
         .rev()
         .find(|saved| saved.kind == TaskKind::Write && saved.status == TaskStatus::Complete)
         .context("released Writer has no preceding completed Writer")?;
-    let output = previous
-        .output
-        .as_ref()
-        .context("preceding Writer has no output")?;
-    let no_change = output
-        .no_change
-        .as_ref()
-        .context("preceding Writer has no no-change output")?;
+    let (declaration_path, workspace_path) = match validation {
+        ReservationReleaseValidation::Live => {
+            let output = previous
+                .output
+                .as_ref()
+                .context("preceding Writer has no output")?;
+            let no_change = output
+                .no_change
+                .as_ref()
+                .context("preceding Writer has no no-change output")?;
+            anyhow::ensure!(
+                output.base_commit.as_deref() == Some(candidate),
+                "released Writer reservation or candidate binding changed"
+            );
+            (no_change.declaration_path.clone(), &output.workspace_path)
+        }
+        ReservationReleaseValidation::Audit => {
+            // Landing can replace the Writer's output and retire its workspace.
+            // Recover the original request from the Tasks and declaration it bound.
+            let area = work_artifact_path(&attempt.work_item_id, &attempt.id, &previous.id);
+            anyhow::ensure!(
+                previous
+                    .artifact_area
+                    .as_ref()
+                    .is_some_and(|saved| saved.path == area),
+                "preceding Writer artifact area changed"
+            );
+            let [workspace] = task.workspace_access.writes.as_slice() else {
+                bail!("released Writer reservation has no single write workspace");
+            };
+            (format!("{area}/no-change.json"), &workspace.path)
+        }
+    };
     anyhow::ensure!(
         task.kind == TaskKind::Write
             && task.role == "author"
@@ -218,7 +250,6 @@ pub(crate) fn reservation_release_request(
             && task.completed_at.is_some()
             && task.output.is_none()
             && task.input_artifacts == previous.input_artifacts
-            && output.base_commit.as_deref() == Some(candidate)
             && task
                 .writer_correction_assignment
                 .as_ref()
@@ -228,7 +259,7 @@ pub(crate) fn reservation_release_request(
                 }),
         "released Writer reservation or candidate binding changed"
     );
-    let declaration = super::assignment_input_digest(root, &no_change.declaration_path)?;
+    let declaration = super::assignment_input_digest(root, &declaration_path)?;
     let digest = content_digest(&serde_json::to_vec(&(task, &previous.id, declaration))?);
     Ok(RecoveryOperationRequest::new(
         RESERVATION_RELEASE,
@@ -237,7 +268,7 @@ pub(crate) fn reservation_release_request(
         Some(candidate.into()),
         Some(task.id.clone()),
         None,
-        Some(output.workspace_path.clone()),
+        Some(workspace_path.clone()),
         Some(normalize_resolution(resolution)?),
         Some(digest),
     ))
@@ -247,6 +278,7 @@ pub(crate) fn validate_reservation_release<'a>(
     root: &Path,
     attempt: &'a Attempt,
     record: &RecoveryOperationRecord,
+    validation: ReservationReleaseValidation,
 ) -> Result<&'a Task> {
     let task = attempt
         .tasks
@@ -265,6 +297,7 @@ pub(crate) fn validate_reservation_release<'a>(
             .authorization
             .as_deref()
             .context("release audit has no resolution")?,
+        validation,
     )?;
     anyhow::ensure!(
         record.matches_request(&request)
@@ -325,7 +358,12 @@ pub(crate) fn validate_reservation_release_publication(
             }) {
                 continue;
             }
-            let task = validate_reservation_release(root, attempt, record)?;
+            let task = validate_reservation_release(
+                root,
+                attempt,
+                record,
+                ReservationReleaseValidation::Live,
+            )?;
             validate_unused_reservation_artifacts(root, task)?;
             anyhow::ensure!(
                 attempt.current_candidate_commit() == record.candidate_commit.as_deref(),
@@ -348,7 +386,7 @@ pub(crate) fn released_reservations(root: &Path, attempt: &Attempt) -> Result<BT
         .iter()
         .filter(|record| record.operation_kind == RESERVATION_RELEASE)
     {
-        validate_reservation_release(root, attempt, record)?;
+        validate_reservation_release(root, attempt, record, ReservationReleaseValidation::Audit)?;
         anyhow::ensure!(
             released.insert(record.task_id.clone().unwrap()),
             "Writer reservation has multiple release operations"

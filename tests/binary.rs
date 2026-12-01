@@ -66553,6 +66553,16 @@ impl NoChangeReservationFixture {
         };
         let store = fixture.store();
         let mut item = store.read_work_item(Self::WORK).unwrap();
+        // The fixture worktree uses the candidate branch, but its source and
+        // landing target are main, as in a normal Writer output.
+        for task in &mut item.attempts[0].tasks {
+            if let Some(output) = &mut task.output {
+                output.source_branch = "main".into();
+            }
+            if let Some(context) = &mut task.review_context {
+                context.source_branch = "main".into();
+            }
+        }
         let previous = item.attempts[0].tasks[0].output.clone().unwrap();
         let tester = item.attempts[0].tasks.last().unwrap().id.clone();
         let results = results.strip_prefix(&fixture.project).unwrap();
@@ -66602,7 +66612,11 @@ impl NoChangeReservationFixture {
         })).collect::<Vec<_>>();
         let mut document = serde_json::to_value(&declaration).unwrap();
         document["inspected_artifacts"] = serde_json::json!(inspected);
-        fs::create_dir_all(fixture.project.join(&path).parent().unwrap()).unwrap();
+        let writer_dir = fixture
+            .project
+            .join(&writer.artifact_area.as_ref().unwrap().path);
+        fs::create_dir_all(&writer_dir).unwrap();
+        fs::write(writer_dir.join("transcript.jsonl"), "{}\n").unwrap();
         write_json_path(&fixture.project.join(&path), &document);
         mark_task_started(writer);
         set_task_terminal(writer, TaskStatus::Complete);
@@ -66763,7 +66777,9 @@ fn corrective_writer_preserves_assignment_after_no_change() {
 fn release_unstarted_correction_after_no_change() {
     use NoChangeReservationFixture as Fixture;
     use assert_cmd::assert::OutputAssertExt;
-    use fluent::work_model::{AttemptStatus, TaskStatus, now_iso8601};
+    use fluent::work_model::{
+        AttemptStatus, EvidenceRecoveryState, TaskKind, TaskStatus, now_iso8601,
+    };
 
     let fixture = Fixture::new();
     fixture.seed_inherited_assignment();
@@ -67112,6 +67128,277 @@ fn release_unstarted_correction_after_no_change() {
             .stderr(predicate::str::contains("schema"));
         assert_eq!(snapshot_tree(&work_root), before);
     }
+
+    let bin = fixture.temp.path().join("release-provider");
+    let script = learner_land_mock_script(r#"{"learning_summary":"Release fixture","follow_ups":[]}"#)
+        .replacen(
+            "  DRAFT=",
+            "  mkdir -p .fluent/expertise\n  printf 'Retain release history\\n' > .fluent/expertise/release.md\n  DRAFT=",
+            1,
+        );
+    write_sandboxed_mock_claude(&bin, &script);
+    let cli = || {
+        let mut command = fluent_cmd();
+        command
+            .current_dir(&fixture.project)
+            .env("PATH", mock_path(&bin))
+            .env(
+                "FLUENT_TEST_FOCUSED_EVIDENCE_SANDBOX_EXEC",
+                bin.join("sandbox-exec"),
+            );
+        command
+    };
+    let resume = || {
+        let mut command = cli();
+        command.args(["attempt", "run", Fixture::WORK, Fixture::ATTEMPT]);
+        command
+    };
+    resume()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("is ready"));
+    let learned = store.read_work_item(Fixture::WORK).unwrap();
+    let attempt = &learned.attempts[0];
+    assert!(attempt.learning.as_ref().unwrap().is_succeeded());
+    let learned_tip = attempt.current_candidate_commit().unwrap();
+    assert_ne!(learned_tip, fixture.candidate);
+
+    // Diverge the fixture target from the candidate's parent so landing
+    // verifies the candidate-only failed command against a passing baseline.
+    git::run(
+        &fixture.project,
+        &["reset", "--hard", &format!("{}^", fixture.candidate)],
+        "restore the fixture target before the candidate's Tester change",
+    )
+    .unwrap();
+    write_executable_hook(
+        &fixture.project,
+        "check-pre-merge",
+        "#!/bin/sh\n[ \"${FIXTURE_APPEND_LANDING:-}\" != 1 ] || test -f conformed.txt\n",
+    );
+    write_executable_hook(
+        &fixture.project,
+        "fix-pre-merge",
+        "#!/bin/sh\nprintf 'Fixed before merge\\n' > conformed.txt\n",
+    );
+    let target = advance_tester_target(&fixture.project);
+    let merge = &learned.merge_candidates[0].id;
+    cli()
+        .args([
+            "merge-candidate",
+            "land",
+            Fixture::WORK,
+            merge,
+            "--no-post-merge-review",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Exact post-rebase Tester verification failed",
+        ));
+    let rebased = store.read_work_item(Fixture::WORK).unwrap();
+    let attempt = &rebased.attempts[0];
+    let rebased_tip = attempt.current_candidate_commit().unwrap();
+    assert_ne!(rebased_tip, learned_tip);
+    assert_eq!(git_head(workspace), rebased_tip);
+    assert_eq!(git_head(&fixture.project), target);
+    let rebase = attempt
+        .tasks
+        .iter()
+        .find(|task| task.kind == TaskKind::Rebase)
+        .unwrap();
+    assert_eq!(rebase.status, TaskStatus::Complete);
+    assert_eq!(
+        rebase.output.as_ref().unwrap().base_commit.as_deref(),
+        Some(learned_tip)
+    );
+    let preceding_writer = &attempt.tasks[tasks.len() - 2];
+    let output = preceding_writer.output.as_ref().unwrap();
+    let parent = git::run_stdout(
+        workspace,
+        &["rev-parse", "HEAD^"],
+        "resolve the rebased Learner parent",
+    )
+    .unwrap();
+    assert_ne!(parent, fixture.candidate);
+    assert_eq!(output.base_commit.as_deref(), Some(parent.as_str()));
+    let transition = output.learner_canonicalization.as_ref().unwrap();
+    assert_eq!(transition.from_commit, parent);
+    assert_eq!(transition.to_commit, rebased_tip);
+    assert!(attempt.recovery_operations.contains(audit));
+
+    let checks =
+        fluent::host_evidence::failed_landing_required_checks(&fixture.project, &rebased, merge)
+            .unwrap();
+    let [check] = checks.as_slice() else {
+        panic!("expected one candidate-bound landing check, got {checks:?}");
+    };
+    cli()
+        .args([
+            "attempt",
+            "evidence",
+            "attach",
+            Fixture::WORK,
+            Fixture::ATTEMPT,
+            "--candidate",
+            rebased_tip,
+            "--merge-candidate",
+            merge,
+            "--required-check",
+            &check.id,
+            "--evidence-file",
+            evidence.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let attached = store.read_work_item(Fixture::WORK).unwrap();
+    let recovery = attached.attempts[0].active_evidence_recovery().unwrap();
+    assert_eq!(recovery.candidate_commit, rebased_tip);
+    let review_id = recovery.targets[0].review_task_id.as_deref().unwrap();
+    cli()
+        .args(["task", "run", Fixture::WORK, Fixture::ATTEMPT, review_id])
+        .assert()
+        .success();
+    let reviewed = store.read_work_item(Fixture::WORK).unwrap();
+    let attempt = &reviewed.attempts[0];
+    assert_eq!(attempt.active_evidence_recovery().unwrap(), recovery);
+    let review = attempt
+        .tasks
+        .iter()
+        .find(|task| task.id == review_id)
+        .unwrap();
+    assert_eq!(review.status, TaskStatus::Complete);
+    let report = fixture
+        .project
+        .join(&review.artifact_area.as_ref().unwrap().path)
+        .join("review.md");
+    assert_eq!(
+        fluent::review::extract_verdict(&fs::read_to_string(report).unwrap()),
+        fluent::review::Verdict::Pass
+    );
+    resume()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("is ready"));
+    let settled = store.read_work_item(Fixture::WORK).unwrap();
+    let attempt = &settled.attempts[0];
+    assert_eq!(attempt.status, AttemptStatus::Complete);
+    let accepted = attempt
+        .evidence_recoveries
+        .iter()
+        .find(|entry| entry.id == recovery.id)
+        .unwrap();
+    assert_eq!(accepted.state, EvidenceRecoveryState::Complete);
+    assert!(accepted.targets[0].review_digest.is_some());
+    assert_eq!(
+        attempt.recovery_operations,
+        reviewed.attempts[0].recovery_operations
+    );
+
+    release(&fixture.candidate, resolution)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&audit.operation_id));
+    for (candidate, authorization) in [
+        (rebased_tip, resolution),
+        (fixture.candidate.as_str(), "Use another resolution"),
+    ] {
+        release(candidate, authorization)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "different candidate or resolution",
+            ));
+    }
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), settled);
+
+    let declaration = fixture
+        .project
+        .join(&output.no_change.as_ref().unwrap().declaration_path);
+    let original = fs::read(&declaration).unwrap();
+    // Retry capture landing with a hook that appends a tracked tree change.
+    // The earlier proof covers the rebase, so the appended tip needs fresh proof.
+    cli()
+        .env("FIXTURE_APPEND_LANDING", "1")
+        .args([
+            "merge-candidate",
+            "land",
+            Fixture::WORK,
+            merge,
+            "--no-post-merge-review",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Exact post-rebase Tester verification failed",
+        ));
+    let appended = store.read_work_item(Fixture::WORK).unwrap();
+    let attempt = &appended.attempts[0];
+    let appended_output = attempt.tasks[tasks.len() - 2].output.as_ref().unwrap();
+    let appended_tip = git_head(workspace);
+    assert_eq!(appended_output.commit, appended_tip);
+    assert_eq!(
+        git::run_stdout(
+            workspace,
+            &["rev-parse", "HEAD^"],
+            "resolve hook commit parent",
+        )
+        .unwrap(),
+        rebased_tip
+    );
+    assert_eq!(
+        git::run_stdout(
+            workspace,
+            &["show", "HEAD:conformed.txt"],
+            "read committed hook change",
+        )
+        .unwrap(),
+        "Fixed before merge"
+    );
+    assert_eq!(git_head(&fixture.project), target);
+    assert!(appended_output.no_change.is_none());
+    assert!(appended_output.learner_canonicalization.is_none());
+    assert_eq!(fs::read(&declaration).unwrap(), original);
+    assert_eq!(
+        attempt.recovery_operations,
+        settled.attempts[0].recovery_operations
+    );
+    release(&fixture.candidate, resolution)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&audit.operation_id));
+    assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), appended);
+
+    let mut altered = original.clone();
+    altered.push(b'\n');
+    fs::write(&declaration, altered).unwrap();
+    let reject_changed_audit = || {
+        let before = snapshot_tree(&work_root);
+        release(&fixture.candidate, resolution)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("release audit changed"));
+        resume()
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("release audit changed"));
+        assert_eq!(snapshot_tree(&work_root), before);
+    };
+    reject_changed_audit();
+    fs::write(&declaration, original).unwrap();
+
+    store
+        .mutate_work_item(Fixture::WORK, |item| {
+            let reserved = item.attempts[0]
+                .tasks
+                .iter_mut()
+                .find(|task| task.id == Fixture::RESERVATION)
+                .unwrap();
+            reserved.completed_at = Some("2000-01-01T00:00:00Z".into());
+            Ok(())
+        })
+        .unwrap();
+    reject_changed_audit();
 }
 
 const RECHECK_NO_CHANGE_WRITER: &str = r#"#!/bin/bash
