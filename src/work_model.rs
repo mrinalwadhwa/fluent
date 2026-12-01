@@ -12585,6 +12585,26 @@ impl WorkModelStore {
             });
         }
 
+        if current_revision != Some(transaction.target_revision) {
+            let published = current_root
+                .as_ref()
+                .map_or(&[][..], |root| root.transitions.as_slice());
+            crate::recovery_contracts::writer_completion::validate_reservation_release_publication(
+                &self.project_root,
+                &transaction.work_item,
+                published,
+            )
+            .map_err(|error| WorkModelStorageError::InvalidModel {
+                path: path.clone(),
+                source: WorkModelError::InvalidRecoveryOperation {
+                    attempt_id: transaction.id.clone(),
+                    reason: format!(
+                        "pending Writer reservation release is unverifiable: {error:#}"
+                    ),
+                },
+            })?;
+        }
+
         let current = current_root
             .as_ref()
             .map(|_| self.read_work_item_file_unlocked(&path, false))

@@ -49,11 +49,13 @@ fluent attempt release-writer-reservation <work-item> <attempt> <writer-task> \
 ```
 
 Fluent requires the unchanged clean candidate, an unstarted Writer, and an
-artifact directory that is absent or empty. It keeps the Writer record and
-assignment, marks the reservation superseded, and
-records the decision in the Attempt’s recovery history. The Attempt stays
-stopped until an authorized recovery resumes it. Use the exact attachment
-command below to submit existing host proof for targeted Tests Review.
+artifact directory that is absent or empty. If publication is interrupted,
+Fluent rechecks the release audit and artifact directory before publishing the
+pending release. It keeps the Writer record and assignment, marks the
+reservation superseded, and records the decision in the Attempt’s recovery
+history. The Attempt stays stopped until an authorized recovery resumes it.
+Use the exact attachment command below to submit existing host proof for
+targeted Tests Review.
 
 ## Attach host-only evidence
 

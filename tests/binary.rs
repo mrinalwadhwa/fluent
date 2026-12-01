@@ -66895,7 +66895,54 @@ fn release_unstarted_correction_after_no_change() {
     assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), canceled);
     fs::remove_dir(commands).unwrap();
 
+    let work_root = fixture.project.join(".fluent/work");
+    let root_record = store.work_item_path(Fixture::WORK).unwrap();
+    let canceled_root = fs::read(&root_record).unwrap();
+    let journal = work_root
+        .join("transactions")
+        .join(format!("{}.json", Fixture::WORK));
+    release(&fixture.candidate, resolution)
+        .env(
+            "FLUENT_TEST_WORK_MODEL_INTERRUPT",
+            format!("before-root-publication:{}", Fixture::WORK),
+        )
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "injected Work-model root publication interruption",
+        ));
+    assert!(journal.is_file());
+    assert_eq!(fs::read(&root_record).unwrap(), canceled_root);
+
+    let orphan = reservation_area.join("no-change.json");
+    fs::write(&orphan, b"orphaned Writer declaration").unwrap();
+    let obstructed = snapshot_tree(&work_root);
+    release(&fixture.candidate, resolution)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no materialized artifacts"));
+    assert_eq!(snapshot_tree(&work_root), obstructed);
+    let error = store.read_work_item(Fixture::WORK).unwrap_err();
+    assert!(error.to_string().contains("no materialized artifacts"));
+    assert_eq!(snapshot_tree(&work_root), obstructed);
+    assert_eq!(fs::read(&orphan).unwrap(), b"orphaned Writer declaration");
+    fs::remove_file(&orphan).unwrap();
+
+    let declaration = prior_dir.join("no-change.json");
+    let declaration_bytes = fs::read(&declaration).unwrap();
+    fs::write(&declaration, b"changed preceding Writer declaration").unwrap();
+    let changed = snapshot_tree(&work_root);
+    let error = store.read_work_item(Fixture::WORK).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Writer reservation release audit changed")
+    );
+    assert_eq!(snapshot_tree(&work_root), changed);
+    fs::write(&declaration, declaration_bytes).unwrap();
+
     release(&fixture.candidate, resolution).assert().success();
+    assert!(!journal.exists());
     let released = store.read_work_item(Fixture::WORK).unwrap();
     let attempt = &released.attempts[0];
     assert_eq!(attempt.status, AttemptStatus::NeedsUser);
@@ -66918,6 +66965,7 @@ fn release_unstarted_correction_after_no_change() {
     assert!(audit.input_digest.is_some());
     assert!(attempt.evidence_recoveries.is_empty());
 
+    fs::write(&orphan, b"artifact left after release").unwrap();
     release(&fixture.candidate, "Use another resolution")
         .assert()
         .failure();
@@ -66947,6 +66995,7 @@ fn release_unstarted_correction_after_no_change() {
     assert_eq!(snapshot_tree(&prior_dir), prior_artifacts);
     release(&fixture.candidate, resolution).assert().success();
     assert_eq!(store.read_work_item(Fixture::WORK).unwrap(), attached);
+    assert_eq!(fs::read(&orphan).unwrap(), b"artifact left after release");
 }
 
 const RECHECK_NO_CHANGE_WRITER: &str = r#"#!/bin/bash

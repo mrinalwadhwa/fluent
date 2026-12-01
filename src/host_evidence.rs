@@ -5966,24 +5966,6 @@ mod tests {
     }
 }
 
-fn validate_unused_reservation_artifacts(project_root: &Path, area: &str) -> Result<()> {
-    let mut directory = project_root.to_path_buf();
-    for component in Path::new(area) {
-        directory.push(component);
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => bail!("Writer reservation artifact area must use ordinary directories"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error).context("inspect Writer reservation artifact area"),
-        }
-    }
-    anyhow::ensure!(
-        fs::read_dir(&directory)?.next().transpose()?.is_none(),
-        "release requires an unstarted Writer with no materialized artifacts"
-    );
-    Ok(())
-}
-
 /// Release a canceled, unused correction without consuming the stop or
 /// attaching evidence. The recovery operation and Task transition share one
 /// Work Item transaction.
@@ -5997,8 +5979,9 @@ pub fn release_writer_reservation(
     resolution: &str,
 ) -> Result<work_model::RecoveryOperationRecord> {
     use crate::recovery_contracts::writer_completion::{
-        RESERVATION_RELEASE, normalize_resolution, reservation_release_request,
-        validate_reservation_release,
+        RESERVATION_RELEASE, RESERVATION_RELEASE_REASON, normalize_resolution,
+        reservation_release_request, validate_reservation_release,
+        validate_unused_reservation_artifacts,
     };
     use work_model::{Attempt, AttemptStatus, PauseKind, RecoveryOperationRecord, WorkItem};
 
@@ -6033,7 +6016,7 @@ pub fn release_writer_reservation(
     let _land = crate::land_lock::acquire(&crate::land_lock::lock_path(project_root))?;
     Ok(store.mutate_work_item_from_external_with_recovery_check(
         work_item_id,
-        "release unstarted Writer reservation",
+        RESERVATION_RELEASE_REASON,
         None,
         |pending| {
             let index = attempt_index(pending).map_err(reject)?;
@@ -6093,14 +6076,7 @@ pub fn release_writer_reservation(
                         }),
                     "release requires the exact unstarted corrective Writer reservation"
                 );
-                let area = work_artifact_path(work_item_id, attempt_id, task_id);
-                anyhow::ensure!(
-                    task.artifact_area
-                        .as_ref()
-                        .is_some_and(|saved| saved.path == area),
-                    "Writer reservation artifact area changed"
-                );
-                validate_unused_reservation_artifacts(project_root, &area)?;
+                validate_unused_reservation_artifacts(project_root, task)?;
                 for saved in &attempt.tasks {
                     anyhow::ensure!(
                         saved.status != TaskStatus::Executing,

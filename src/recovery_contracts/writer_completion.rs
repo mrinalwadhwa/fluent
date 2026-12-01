@@ -3,8 +3,9 @@ use crate::{
     follow_up::content_digest,
     git,
     work_model::{
-        ArtifactRef, Attempt, AttemptStatus, NoChangeOutput, NoChangeVerification, PauseKind,
-        RecoveryOperationRecord, RecoveryOperationRequest, Task, TaskKind, TaskStatus,
+        ArtifactRef, Attempt, AttemptStatus, DurableTransitionOrigin, DurableWorkTransition,
+        NoChangeOutput, NoChangeVerification, PauseKind, RecoveryOperationRecord,
+        RecoveryOperationRequest, Task, TaskKind, TaskStatus, WorkItem,
         resolve_managed_sibling_workspace_path, work_artifact_path,
     },
 };
@@ -22,6 +23,7 @@ pub(crate) const PRODUCER: &str = "writer-completion-recovery";
 const MAX_RESOLUTION_BYTES: usize = 4_096;
 const INSTRUCTIONS_MARKER: &str = "Fluent writer-completion recovery";
 pub(crate) const RESERVATION_RELEASE: &str = "writer-reservation-release";
+pub(crate) const RESERVATION_RELEASE_REASON: &str = "release unstarted Writer reservation";
 
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct NoChangeDeclaration {
@@ -241,11 +243,11 @@ pub(crate) fn reservation_release_request(
     ))
 }
 
-pub(crate) fn validate_reservation_release(
+pub(crate) fn validate_reservation_release<'a>(
     root: &Path,
-    attempt: &Attempt,
+    attempt: &'a Attempt,
     record: &RecoveryOperationRecord,
-) -> Result<()> {
+) -> Result<&'a Task> {
     let task = attempt
         .tasks
         .iter()
@@ -270,6 +272,63 @@ pub(crate) fn validate_reservation_release(
             && record.next_pause_kind == Some(PauseKind::Interrupted),
         "Writer reservation release audit changed"
     );
+    Ok(task)
+}
+
+pub(crate) fn validate_unused_reservation_artifacts(root: &Path, task: &Task) -> Result<()> {
+    let attempt_id = task
+        .attempt_id
+        .as_deref()
+        .context("Writer has no Attempt")?;
+    let area = work_artifact_path(&task.work_item_id, attempt_id, &task.id);
+    anyhow::ensure!(
+        task.artifact_area
+            .as_ref()
+            .is_some_and(|saved| saved.path == area),
+        "Writer reservation artifact area changed"
+    );
+    let mut directory = root.to_path_buf();
+    for component in Path::new(&area) {
+        directory.push(component);
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => bail!("Writer reservation artifact area must use ordinary directories"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("inspect Writer reservation artifact area"),
+        }
+    }
+    anyhow::ensure!(
+        fs::read_dir(&directory)?.next().transpose()?.is_none(),
+        "release requires an unstarted Writer with no materialized artifacts"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_reservation_release_publication(
+    root: &Path,
+    target: &WorkItem,
+    published: &[DurableWorkTransition],
+) -> Result<()> {
+    for attempt in &target.attempts {
+        for record in &attempt.recovery_operations {
+            if record.operation_kind != RESERVATION_RELEASE {
+                continue;
+            }
+            // The split children may already carry the release. Only the
+            // root's published transition proves that it committed.
+            if published.iter().any(|transition| {
+                transition.object_kind == "task"
+                    && Some(transition.object_id.as_str()) == record.task_id.as_deref()
+                    && transition.new_state == "superseded"
+                    && transition.origin == DurableTransitionOrigin::External
+                    && transition.reason.as_deref() == Some(RESERVATION_RELEASE_REASON)
+            }) {
+                continue;
+            }
+            let task = validate_reservation_release(root, attempt, record)?;
+            validate_unused_reservation_artifacts(root, task)?;
+        }
+    }
     Ok(())
 }
 
