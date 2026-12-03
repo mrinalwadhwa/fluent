@@ -48,3 +48,9 @@ The hero animation uses the static hero SVG as its background. `FLOW_TRACKS` in 
 Each track completes a positive whole number of cycles during the 72-frame loop. Keep that invariant so particles return to their starting positions without jumping when the GIF repeats. Use animation to clarify the flow; keep labels, cards, and human-intervention arrows static.
 
 Raster output can vary when rendering libraries change. When `--check` reports drift after a toolchain change, compare the images visually before accepting regenerated files. Do not update tracked outputs only to make the check pass.
+
+## Workflow animation
+
+Run `python3 documentation/readme-diagrams/render-workflow.py` from the
+repository root to regenerate `.github/assets/fluent-workflow.gif`. The renderer
+uses the five stages of the presentation and sizes the labels for the README.
