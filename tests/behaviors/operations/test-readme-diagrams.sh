@@ -6,7 +6,7 @@ PROJECT_DIR="$(dirname "$(dirname "$(dirname "$SCRIPT_DIR")")")"
 SOURCE_DIR="${PROJECT_DIR}/documentation/readme-diagrams/sources"
 ASSET_DIR="${PROJECT_DIR}/.github/assets"
 RENDERER="${PROJECT_DIR}/scripts/render-readme-diagrams.py"
-README="${PROJECT_DIR}/README.md"
+DIAGRAM_GUIDE="${PROJECT_DIR}/documentation/README.md"
 
 source "${PROJECT_DIR}/tests/lib/run_test.sh"
 LOG_DIR="${PROJECT_DIR}/tests/output/$(basename "$0" .sh)"
@@ -64,8 +64,8 @@ test_tracks_each_output_and_readme_reference() {
         printf '    FAIL: generated README asset is missing or empty: %s\n' "$asset"
         return 1
       fi
-      if ! grep -Fq "$asset" "$README"; then
-        printf '    FAIL: README does not reference generated asset: %s\n' "$asset"
+      if ! grep -Fq "$asset" "$DIAGRAM_GUIDE"; then
+        printf '    FAIL: Documentation README does not reference generated asset: %s\n' "$asset"
         return 1
       fi
     done
