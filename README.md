@@ -4,6 +4,7 @@ Fluent is a self-improving software factory. It autonomously turns your team's v
 
 It is open source so you can learn from it. Every developer and every team should build a software factory that fits how they work and collaborate. Fluent is a good reference for patterns and approaches that you should consider.
 
-👉 [Join our conversation on building software factories, on Discord.](https://discord.gg/dygEVzG3gf) | [Learn more](documentation/README.md)
-
 ![Fluent turns observations into work items, builds and reviews changes, and applies lessons to future work.](.github/assets/fluent.png)
+
+- 👉 [Join our conversation on building software factories, on Discord.](https://discord.gg/dygEVzG3gf)
+- 📖 [Learn more about how Fluent works.](documentation/README.md)
