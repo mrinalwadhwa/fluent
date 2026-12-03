@@ -1,7 +1,7 @@
 # Fluent
 
-Fluent is a self-improving software factory. It turns ideas and feedback into tested, reviewed code and records lessons agents can use on future work.
+Fluent is a factory that autonomously turns your team's vision, ideas, bug reports, user feedback, production logs, and agent traces into working software.
 
-[Join the Discord](https://discord.gg/dygEVzG3gf) | [Documentation](documentation/README.md)
+👉 [Join our conversation on building software factories, on Discord.](https://discord.gg/dygEVzG3gf) | [Learn more](documentation/README.md)
 
 ![Fluent turns observations into work items, builds and reviews changes, and applies lessons to future work.](.github/assets/fluent-workflow.gif)
