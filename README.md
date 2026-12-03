@@ -6,4 +6,4 @@ It is open source so you can learn from it. All software developers and teams sh
 
 👉 [Join our conversation on building software factories, on Discord.](https://discord.gg/dygEVzG3gf) | [Learn more](documentation/README.md)
 
-![Fluent turns observations into work items, builds and reviews changes, and applies lessons to future work.](.github/assets/fluent-workflow.gif)
+![Fluent turns observations into work items, builds and reviews changes, and applies lessons to future work.](.github/assets/fluent.png)
