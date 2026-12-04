@@ -51,9 +51,11 @@ describe what you want to explore, build, fix, or improve.
 The first invocation sets up Fluent for that project and starts shaping the work with you. You can also invoke the skill explicitly: `$fluent` in Codex, `/fluent` in Claude Code, or `/skill:fluent` in Pi.
 
 For local OpenCode work, install OpenCode 2 or newer and select
-`fluent init --coder-profile opencode-default --follow-up-mode propose`. Use
-headless Attempts and configure a provider in OpenCode before running work.
-Select a model through `FLUENT_OPENCODE_MODEL` or the project OpenCode
+`fluent init --coder-profile opencode-default --follow-up-mode propose`. If
+your terminal defaults to native mode, create the Attempt with
+`fluent attempt create <work-item-id> --terminal-mode headless`. Set a supported
+provider API key in the environment, or use an existing OpenCode `auth.json`.
+Set the model through `FLUENT_OPENCODE_MODEL` or the project OpenCode
 configuration.
 
 For autonomous Codex work, Fluent accepts a standalone `codex` executable or
