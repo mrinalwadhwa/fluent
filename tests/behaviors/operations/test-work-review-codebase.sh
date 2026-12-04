@@ -94,7 +94,8 @@ assert_fails() {
 }
 
 run_review_codebase() {
-  "$FLUENT_BIN" review codebase work-1 attempt-review --from-working-tree
+  FLUENT_WRITE_CODER=claude FLUENT_REVIEW_CODER=claude \
+    "$FLUENT_BIN" review codebase work-1 attempt-review --from-working-tree
 }
 
 run_attempt_loop() {

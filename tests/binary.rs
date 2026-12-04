@@ -815,6 +815,13 @@ fn released_predecessor_refuses_pending_current_publication() {
     );
 }
 
+fn claude_review_fixture_cmd() -> LoggedCommand {
+    let mut cmd = fluent_cmd();
+    cmd.env("FLUENT_WRITE_CODER", "claude");
+    cmd.env("FLUENT_REVIEW_CODER", "claude");
+    cmd
+}
+
 fn fluent_cmd() -> LoggedCommand {
     let mut cmd = LoggedCommand::cargo_bin("fluent");
     cmd.env_remove("FLUENT_TASK_KIND");
@@ -32686,7 +32693,7 @@ fn work_task_run_review_materializes_bundled_skill_without_project_skills() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33012,7 +33019,7 @@ fn work_attempt_run_review_only_passes_without_merge_candidate() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33065,7 +33072,7 @@ fn work_attempt_run_review_only_rejects_source_changes() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33123,7 +33130,7 @@ fn work_attempt_run_review_only_restores_changed_source_head() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33181,7 +33188,7 @@ fn work_attempt_run_review_only_requires_recorded_source_commit() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33257,7 +33264,7 @@ fn work_attempt_run_review_only_rejects_fluent_state_changes() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33313,7 +33320,7 @@ fn work_attempt_run_review_only_rejects_work_state_changes() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33393,7 +33400,7 @@ fn work_attempt_run_review_only_restores_mixed_source_and_fluent_changes() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33457,7 +33464,7 @@ fn work_attempt_run_review_only_fails_without_followup() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -33508,7 +33515,7 @@ fn work_attempt_run_review_only_uncertain_needs_user() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
@@ -58055,7 +58062,7 @@ fn attempt_run_review_only_names_artifact() {
         ])
         .assert()
         .success();
-    fluent_cmd()
+    claude_review_fixture_cmd()
         .current_dir(&main_dir)
         .args([
             "review",
