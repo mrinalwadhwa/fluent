@@ -11774,6 +11774,8 @@ the canonical glob.
 
 ## OpenCode coder
 
+### B1
+
 THE SYSTEM SHALL recognize `opencode` as a valid Coder kind alongside
 `claude`, `codex`, and `pi`. Specifying `opencode` via `--coder`,
 `FLUENT_CODER`, or a coder mapping entry SHALL be accepted. Error messages,
@@ -12036,15 +12038,3 @@ WHEN `fluent skills add` runs without `--agent`,
 THE SYSTEM SHALL discover an existing managed OpenCode installation at
 `~/.config/opencode/skills` and leave it current.
 Test: tests/binary.rs (skills_add_bare_refreshes_opencode_installation)
-
-## OpenCode coder cross-cutting
-
-### B1
-
-WHEN this Work Item lands,
-THE SYSTEM SHALL contain `Test:` references in `documentation/behaviors.md` for
-each new EARS statement here, covering coder recognition, invocation, readiness,
-isolation, transcript identity, review evidence, the init profile, and skills
-installation.
-Test: all EARS statements in the OpenCode coder sections above carry `Test:`
-references
