@@ -5703,6 +5703,16 @@ fn run_task_coder_with_coder_with_feedback(
     }
     if let Some(home) = managed_home {
         if coder_kind == CoderKind::Opencode {
+            let parent = home.parent().context("OpenCode home has no parent")?;
+            let mut directory = project_root.to_path_buf();
+            for component in parent.strip_prefix(project_root)?.components() {
+                anyhow::ensure!(
+                    matches!(component, std::path::Component::Normal(_)),
+                    "OpenCode home must be inside the Attempt artifact tree"
+                );
+                directory.push(component);
+                ensure_opencode_directory(&directory)?;
+            }
             prepare_opencode_home(home)?;
         }
         fs::create_dir_all(home)
