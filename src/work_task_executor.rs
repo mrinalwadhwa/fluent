@@ -24415,7 +24415,9 @@ while time.monotonic() < deadline:
         let context: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(context_path).unwrap()).unwrap();
         assert_eq!(context["schema-version"], 1);
-        assert_eq!(context["candidate-commit"].as_str().unwrap().len(), 40);
+        assert!(crate::git::is_full_object_id(
+            context["candidate-commit"].as_str().unwrap()
+        ));
         assert_eq!(
             context["changed-files"],
             serde_json::json!(["candidate.txt"])
@@ -24866,8 +24868,8 @@ while time.monotonic() < deadline:
         .unwrap();
         let candidate = head_commit(project.path()).unwrap();
         assert_ne!(candidate, protected_base);
-        assert_eq!(candidate.len(), 40);
-        assert_eq!(protected_base.len(), 40);
+        assert!(crate::git::is_full_object_id(&candidate));
+        assert!(crate::git::is_full_object_id(&protected_base));
         let gate_path = project.path().join(
             ".fluent/work/artifacts/work-1/attempt-1/candidate-gates/attempt-1-write-1/candidate-gate.json",
         );

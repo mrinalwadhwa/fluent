@@ -747,7 +747,7 @@ fn parse_commit_body_length_finding(
     let commits = review_source
         .lines()
         .filter(|line| line.to_ascii_lowercase().contains("commit"))
-        .flat_map(extract_full_commit_ids)
+        .flat_map(|line| extract_full_commit_ids(line, candidate.len()))
         .filter(|commit| commit != candidate)
         .collect::<Vec<_>>();
     let mut commits = commits;
@@ -797,28 +797,20 @@ fn parse_commit_body_length_finding(
     Ok(parents[1].to_string())
 }
 
-fn extract_full_commit_ids(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let mut ids = Vec::new();
-    for start in 0..bytes.len().saturating_sub(39) {
-        let end = start + 40;
-        if end > bytes.len()
-            || !bytes[start..end]
-                .iter()
-                .all(|byte| byte.is_ascii_hexdigit())
-            || (start > 0 && bytes[start - 1].is_ascii_hexdigit())
-            || (end < bytes.len() && bytes[end].is_ascii_hexdigit())
-        {
-            continue;
-        }
-        // The review is normally ASCII, but do not slice a UTF-8 string at a
-        // byte offset that falls inside a non-ASCII character.
-        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
-            continue;
-        }
-        ids.push(line[start..end].to_ascii_lowercase());
-    }
-    ids
+/// Extract the words of `line` that are `id_len` hex digits long. Pass the
+/// candidate's length so that only IDs in the repository's format count.
+fn extract_full_commit_ids(line: &str, id_len: usize) -> Vec<String> {
+    line.split("sha256:")
+        .enumerate()
+        // A `sha256:` prefix marks a content digest, not a commit.
+        .map(|(index, part)| match index {
+            0 => part,
+            _ => part.trim_start_matches(|c: char| c.is_ascii_hexdigit()),
+        })
+        .flat_map(|part| part.split(|c: char| !c.is_ascii_hexdigit()))
+        .filter(|word| word.len() == id_len)
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 fn inspect_candidate_frontier(
@@ -3477,11 +3469,20 @@ mod tests {
         assert_eq!(eligible.source_review_ref.unwrap().path, fixture.review);
         assert_eq!(fixture.historical_commit, {
             let review = fs::read_to_string(fixture.project.join(&fixture.review)).unwrap();
-            extract_full_commit_ids(&review)
+            extract_full_commit_ids(&review, fixture.candidate.len())
                 .into_iter()
                 .find(|commit| commit != &fixture.candidate)
                 .unwrap()
         });
+    }
+
+    #[test]
+    fn commit_id_extraction_follows_the_repository_format() {
+        let sha1 = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        let line = format!("Commit {sha1} and {sha256} cite sha256:{}.", "c".repeat(64));
+        assert_eq!(extract_full_commit_ids(&line, 40), [sha1]);
+        assert_eq!(extract_full_commit_ids(&line, 64), [sha256]);
     }
 
     #[test]
