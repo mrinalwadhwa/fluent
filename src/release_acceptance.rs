@@ -39,10 +39,7 @@ const REQUIRED_HOST_CHECKS: [(&str, &str); 7] = [
 /// Read acceptance without running checks, providers, or lifecycle mutations.
 pub fn verify(root: &Path, work: &str, attempt_id: &str, commit: &str) -> Result<()> {
     ensure!(
-        commit.len() == 40
-            && commit
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        git::is_full_object_id(commit) && !commit.bytes().any(|b| b.is_ascii_uppercase()),
         "release candidate must be a full lowercase commit SHA"
     );
     ensure!(

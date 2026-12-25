@@ -39,6 +39,12 @@ impl Drop for SnapshotObjectReads {
     }
 }
 
+/// Report whether `id` spells a full object ID: 40 hex digits in a SHA-1
+/// repository, 64 in a SHA-256 repository.
+pub(crate) fn is_full_object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn snapshot_object_key(cwd: &Path, args: &[&str]) -> Option<(std::path::PathBuf, Vec<String>)> {
     if !SNAPSHOT_OBJECTS.with(|slot| slot.borrow().is_some()) {
         return None;
@@ -47,10 +53,7 @@ fn snapshot_object_key(cwd: &Path, args: &[&str]) -> Option<(std::path::PathBuf,
     // reads, or environment overrides qualify. Retain the complete arguments.
     let ["show", spec] = args else { return None };
     let (object, path) = spec.split_once(':')?;
-    if !matches!(object.len(), 40 | 64)
-        || !object.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || path.is_empty()
-    {
+    if !is_full_object_id(object) || path.is_empty() {
         return None;
     }
     Some((
@@ -446,6 +449,16 @@ fn format_output(output: &Output) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn full_object_ids_have_sha1_or_sha256_length() {
+        assert!(is_full_object_id(&"a".repeat(40)));
+        assert!(is_full_object_id(&"A".repeat(64)));
+        for length in [0, 7, 39, 41, 63, 65] {
+            assert!(!is_full_object_id(&"a".repeat(length)), "{length}");
+        }
+        assert!(!is_full_object_id(&"g".repeat(40)));
+    }
 
     #[test]
     #[cfg(feature = "snapshot-profile")]

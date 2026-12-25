@@ -96,7 +96,7 @@ pub fn show_request(
     command_index: usize,
 ) -> Result<DisplayedRequest> {
     ensure!(
-        candidate.len() == 40 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        crate::git::is_full_object_id(candidate),
         "candidate must be a full Git SHA"
     );
     ensure!(

@@ -616,7 +616,7 @@ fn sanitize_rejected_progress(workspace: &Path, accepted: &str, source: &str) ->
                 .unwrap_or_default()
                 .trim_matches('`');
             (candidate.len() >= 7
-                && candidate.len() <= 40
+                && candidate.len() <= 64
                 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .then_some(candidate)
         });

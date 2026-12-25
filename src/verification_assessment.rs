@@ -377,10 +377,8 @@ pub(crate) fn committed_object_repository(
     anyhow::ensure!(
         !commits.is_empty()
             && commits.iter().all(|commit| {
-                commit.len() == 40
-                    && commit
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                crate::git::is_full_object_id(commit)
+                    && !commit.bytes().any(|byte| byte.is_ascii_uppercase())
             }),
         "committed object lookup requires full lowercase commit SHAs"
     );
@@ -1687,6 +1685,38 @@ fn reject_unproven_tester_permissions(commands: &[crate::tester::TesterCommand])
 #[cfg(test)]
 mod tester_permission_tests {
     use super::*;
+
+    #[test]
+    fn committed_object_lookup_accepts_sha1_and_sha256_commits() {
+        for format in ["sha1", "sha256"] {
+            let root = tempfile::tempdir().unwrap();
+            crate::git::run(
+                root.path(),
+                &["init", "-q", &format!("--object-format={format}")],
+                "init fixture",
+            )
+            .unwrap();
+            crate::git::run(
+                root.path(),
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "Add fixture",
+                ],
+                "commit fixture",
+            )
+            .unwrap();
+            let commit =
+                crate::git::run_stdout(root.path(), &["rev-parse", "HEAD"], "read commit").unwrap();
+            committed_object_repository(root.path(), ".", &[&commit]).expect(format);
+        }
+    }
 
     #[test]
     fn capability_baseline_cannot_hide_provenance_by_omitting_receipt_fields() {
